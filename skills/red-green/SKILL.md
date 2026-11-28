@@ -11,7 +11,7 @@ tests in two waves, execute tests, and loop until every failure is honestly
 classified and resolved.
 
 Detailed step mechanics live in [references/workflow.md](references/workflow.md);
-factory-specific wiring lives in
+factory PR integration lives in
 [red-green-mode](../factory/references/red-green-mode.md).
 
 ## When To Use and Modes
@@ -21,14 +21,14 @@ side effects, or aggressive happy/sad/edge unit testing with two-pass
 verification.
 
 Do not use for a single targeted test or routine new-behavior/bug-fix test
-(already covered by factory's `red_first: yes` slice sign-off), primarily
+(already covered by `factory`'s `red_first: yes` slice sign-off), primarily
 UI/E2E/integration work, untestable external setups, or repos too broken to
 separate ambient failures.
 
 Choose a mode before auditing:
 
 - **Broad:** coverage push across a known subsystem or package.
-- **Incremental:** bounded change, issue, PR diff, or failing surface.
+- **Incremental:** bounded change, GitHub issue, PR diff, or failing surface.
 
 ## Hard Rules
 
@@ -39,8 +39,8 @@ Choose a mode before auditing:
   and report `Evaluator mode: self-contained cold pass`).
 - **Execution timing:** standalone, do *not* run tests during Wave 1 or Wave 2;
   execute after both passes. Inside [factory](../factory/SKILL.md), authored
-  tests and testability refactors run as slices and execute at
-  [slice sign-off](../factory/references/loop.md#running-a-slice-list)
+  tests and testability refactors land as commits on the PR branch and run at
+  [slice sign-off](../factory/references/loop.md#running-slices)
   ([red-green-mode](../factory/references/red-green-mode.md)).
 - **Red first:** for new behavior or bug fixes, run the test before the fix (for
   new modules, stub the interface first so it fails on behavior, not missing
@@ -51,15 +51,15 @@ Choose a mode before auditing:
   ambient baseline) — never guess, never hide ambient failures, never declare
   success on unexecuted tests.
 
-## Entry Conditions and Artifacts
+## Entry Conditions and Summary Fields
 
-Establish before starting (stop or mark `BLOCKED` if any is missing/broken):
-named `Target Surface`, intended behavior contract (or known limits), test
-runner and command, and baseline status.
+Establish before starting (stop or mark `BLOCKED` if missing/broken): named
+`Target Surface`, intended behavior contract (or known limits), test runner and
+command, and baseline status.
 
-Maintain seven explicit artifacts: `Target Surface`, `Coverage Baseline`,
-`Testability Findings`, `Wave 1 Ownership Map`, `Wave 2 Audit Notes`,
-`Failure Ledger`, and `Clearance Decision`.
+Track concisely (in the PR description/comment when working an issue/PR):
+`Target Surface`, `Coverage Baseline`, `Testability Findings`, `Wave 1
+Ownership`, `Wave 2 Audit`, `Failure Ledger`, and `Clearance Decision`.
 
 ## Workflow
 

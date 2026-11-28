@@ -1,30 +1,25 @@
 # Pressure Test Checklist
 
-Use during `goal-forge` step 4. Answer from code and data before asking the
-user.
+Use during `goal-forge` step 4. Answer from live code, git history, and open
+issues before asking the user.
 
-- **Design tree:** for each branch — what decision is needed, what earlier
-  decision it depends on, how A vs B changes the design, what code/schema/data
-  evidence answers it, and what still requires user preference or authorization.
+- **Design tree:** for each branch — decision needed, parent dependency, how A
+  vs B changes the design, repo/data evidence, and what requires user ruling.
   Do not branch downstream of a vague parent decision.
-- **Problem:** actual problem vs user/operator pain; whether the requested
-  solution is only one option; what would make the work unnecessary.
-- **Scope:** first phase contents, explicit non-goals, tempting adjacent work
-  to defer, existing behavior that must stay unchanged.
-- **Data and truth:** authoritative source (DB, API, event stream, format,
-  generated client); doc/PRD claims contradicting code; real examples/logs;
-  unverified assumptions; every major claim tied to an artifact, command, query,
-  or explicit user statement.
-- **Agent execution:** can an implementer start without rereading the whole
-  repo; exact paths/commands; objective acceptance criteria; clear stop
-  conditions; validation proves the user-facing flow, not only a unit seam.
-- **Risk and exit:** whether a kill switch, flag, rollback, removal plan,
-  opt-out, or monitoring threshold is needed, worth its complexity, and
-  approved; destructive actions, credentials, and production writes gated.
-- **Release posture:** user-visible/contract/schema/migration/package impact;
-  current release convention and last version; whether milestone 1 ends with
-  `release-now`, `release-prep`, `defer-release`, or `not-applicable`; external
+- **Problem:** actual problem vs symptom; whether a simpler solution exists;
+  whether an open issue or recent commit already covers it.
+- **Scope:** first PR/milestone boundary, explicit non-goals, tempting adjacent
+  work to file separately, existing behavior that must stay intact.
+- **Data and truth:** authoritative source (DB, API, schema, format); doc
+  claims contradicting code; every major claim backed by a file, command,
+  query, or explicit user statement.
+- **Agent execution:** can a cold implementer start without rereading the whole
+  repo; exact `path:line` and commands; objective `Done when` checklist; clear
+  stop conditions; validation proves the real flow, not only a mock seam.
+- **Risk and exit:** whether rollback, feature flag, kill switch, or migration
+  order is needed and approved; destructive/production/credential actions gated.
+- **Release posture:** user-visible/API/schema/package impact; canonical token
+  (`release-now`, `release-prep`, `defer-release`, `not-applicable`); external
   publication/deployment gated separately.
 - **Completion:** clear stop signal; resistant to scope creep; impossible to
-  declare victory while the user cannot test the result; single largest
-  remaining ambiguity named.
+  check off `Done when` while the user still cannot verify the result.

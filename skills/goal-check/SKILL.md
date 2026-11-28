@@ -1,115 +1,82 @@
 ---
 name: goal-check
-description: Verify whether a goal document is defined enough to begin using as an implementation target.
+description: Triage and verify whether a GitHub issue is accurate, current, and ready for planning or implementation.
 ---
 
 # Goal Check
 
-Pre-implementation readiness gate for an **existing goal artifact** (`GOAL.md`,
-PRD goal section, or handoff packet). Judges whether a competent implementer who
-was not in the conversation can start without inventing hidden scope, choosing
-the architecture, or guessing the first files to change.
+Read-only triage, readiness check, and stale/parked-issue review for an
+**existing GitHub issue** (`#<n>`). Checks the issue against live `main`, git
+history, and other open issues so agents never start stale, duplicate,
+already-landed, or underspecified work.
 
 Not a post-implementation completion gate (that is
-[poker-face](../poker-face/SKILL.md)). Goal-check holds a stricter handoff bar
-than `goal-forge`. It **never edits the goal's content** — it only records its
-verdict in `## Status` (or the ledger) and lists exact gaps for `goal-forge` or
-the user to fill.
+[poker-face](../poker-face/SKILL.md)). Goal-check **never edits code or the
+issue body** — it posts one terse verdict comment and updates labels/assignee
+per [factory's GitHub Workflow](../factory/SKILL.md#github-workflow).
 
 ## Primary Use Cases
 
-- **Stale pickup:** re-reading an older `GOAL.md` after time away — check
-  material claims against today's code, tests, and docs.
-- **Second opinion:** cold-reading a goal drafted by another agent/model — read
-  the goal artifact before the drafter's summary (summaries are evidence, not
-  authority). Prefer a separate agent/model when delegation allows; otherwise
-  run an explicit cold pass and report `Evaluator mode: self-contained cold
-  pass`.
+- **Triage:** newly filed issue needing routing (`ready`, `plan`, `parked`, or
+  `close`).
+- **Second opinion / pre-flight check:** verify a goal drafted by another agent
+  or model before building. Prefer a separate agent/model; without delegation,
+  run a self-contained cold pass (`Evaluator mode: self-contained cold pass`).
+- **Stale / parked pickup:** re-check an older or parked issue against current
+  `main` and linked PR reviews to see if it landed, was superseded, became
+  unblocked, or still needs a specific human `**Ruling:**`.
 
-Do not use for: writing goals (`goal-forge`), delivery specs (`delivery`),
-execution (`factory`), post-implementation audits (`poker-face`, `correctness`),
-campaign routing (`campaign`, unless pointed at one goal-shaped section), or
-exhaustive repo audits.
+## Grounding Checks
 
-## Hard Constraints
+Inspect the full issue thread (`gh issue view <n> --comments`), any linked PRs,
+live `main` (`Read`/`Grep`), git history of cited paths, and open issues
+(`gh issue list`) to answer these factual questions:
 
-- Time-box context gathering; supporting docs are evidence, not a license to
-  redesign the goal.
-- Do not require line-by-line edits, final code shapes, or mechanical task
-  lists.
-- Do require all material architecture decisions (canonical ownership,
-  data/control flow, API/schema shape where relevant, integration boundaries,
-  migration and compatibility posture) plus the first milestone's starting path
-  (`First Implementation Path`) through concrete files/modules/services when
-  discoverable.
-- Deferral to `delivery` or `factory` is acceptable only when explicit,
-  non-material to the starting architecture, and not forcing a choice between
-  incompatible approaches.
-- Never approve a goal you do not understand; escalate instead of bluffing.
+1. **Already landed?** (`yes` / `partly` / `no`) — cite landing commit SHAs or
+   covering open issues (the current HEAD SHA alone proves nothing).
+2. **Premise still valid?** — invalid if cited files/architecture/rules were
+   retired or contradicted by a newer `**Ruling:**`.
+3. **Duplicates or prerequisites?** — check open issues for exact duplicates or
+   hard ordering prerequisites (`blocked-by #<m>`).
+4. **Clear WHAT?** — concrete end state, scope, non-goals, and verifiable
+   `Done when` items (no hidden chat context needed).
+5. **Clear HOW?** — material architecture decisions, ownership, API/schema
+   posture, and starting `path:line` settled (or explicitly deferrable without
+   choosing between incompatible designs).
+6. **Fits one PR?** — bounded enough for one cohesive PR, or needs splitting
+   into ordered child issues.
+7. **Human decision required?** — genuine product, policy, language, security,
+   or permission decision only a human can rule on (never escalate doubt you
+   can settle by reading the code).
+8. **Priority:** flag urgent/P0 only for live regressions, broken tests/CI,
+   wrong output, or work blocking many other issues.
 
-## Method
+## Routing Verdicts
 
-### 1. Reconstruct and Check
+Route deterministically from the verified facts above (answer what is true, not
+what bucket feels convenient):
 
-Identify the intended outcome, next consumer (`factory`, `delivery`, `campaign`,
-direct implementation, or human review), authoritative vs supporting docs, and
-evaluate these dimensions (preferring concrete blockers over style notes):
-
-| Category | Check |
+| Condition | Verdict & Action |
 | --- | --- |
-| Desired end state | Concrete outcome named, not just activity |
-| Grounding | Claims cite files, docs, data, commands, or user statements |
-| Architecture decisions | Ownership, boundaries, flow, API/schema, compatibility, and migration decided where material |
-| Boundaries | Scope, non-goals, constraints, permissions, and stop conditions explicit |
-| Acceptance criteria | Objective enough to judge without chat context |
-| Validation | Practical commands, manual flows, or review steps named for risky/user-visible outcomes |
-| Implementation handoff | First milestone's starting path, touchpoints, sequencing, and intentional deferrals are clear |
-| Open questions | Listed; blocking only when they materially alter implementation |
-| Staleness *(stale pickup)* | Material claims still match current repo state |
+| Already landed on `main` (with SHAs) or entirely replaced by finer open issues | **Close (completed)** — cite SHAs or replacement issues; remove parked/ready labels |
+| Premise gone / retired / contradicts ruling | **Close (not planned)** — cite evidence |
+| Clear WHAT + clear HOW + fits 1 PR + no blocking human decision | **`READY`** — apply repo's ready label (add `blocked-by #<m>` note if waiting on prerequisites); unassign human if handing to agents |
+| Clear WHAT, but HOW unclear OR exceeds 1 PR | **`NOT READY` (needs plan)** — apply repo's planning label so `delivery` plans or splits it; list exact gaps |
+| Unclear WHAT, or requires a human `**Ruling:**` / permission / missing hardware | **`NEEDS FURTHER REVIEW` (park)** — apply repo's parked/needs-review label, assign the human owner, and state ≤3 concrete decisions with options + recommendation |
 
-### 2. Issue Verdict
+Never unpark an issue waiting on a human ruling until the human replies with a
+`**Ruling:**` or clarifies the blocker. Respect the repo's label conventions
+(`gh label list`) and defer label edits if a reconciler owns transitions.
 
-- **`READY`:** all categories above pass; an implementer can start without
-  guessing end state, architecture, permissions, data shape, order, excluded
-  scope, or first touchpoints; no material stale claims.
-- **`NOT READY`:** any material gap in end state, architecture, implementation
-  path, boundaries/constraints, acceptance criteria, validation, unflagged
-  blocking open questions, or stale repo contradictions. Name each exact gap
-  without fixing it.
-- **`NEEDS FURTHER REVIEW`:** goal remains unclear after reasonable effort,
-  packet is too large/contradictory for a bounded check, or readiness hinges on
-  domain/security/architecture/data/product judgment you cannot verify quickly.
+## Comment Format (Air Traffic Control)
 
-### 3. Record the Verdict
+Keep the posted comment short — fields and one-line bullets, no prose essays:
 
-Write verdict, evaluator mode, date, and blocking gaps into the goal's
-`## Status` section (or the run's ledger when one exists, see
-[factory's Ledger File](../factory/references/loop.md#ledger-file)). Touch no
-other section; leave the edit in place for factory intake to record per
-[factory's Workflow](../factory/SKILL.md#workflow).
-
-## Handoffs
-
-| Verdict | Next step |
-| --- | --- |
-| `READY` → `factory` | Factory ([vision](../factory/references/vision.md) validates entry) |
-| `READY` → `delivery` | Compile one phase into a delivery spec |
-| `READY` → direct | Begin scoped implementation |
-| `READY` → `campaign` | Multi-track routing map if review exposed multiple tracks |
-| `NOT READY` | `goal-forge` (or user) fills exact gaps, then re-run `goal-check` |
-| `NEEDS FURTHER REVIEW` | Escalate to human/specialist decision |
-
-## Output Format
-
-Be concrete — name exact gaps rather than vague "some concerns":
-
-1. **Goal Check Summary** — artifact, evaluator mode (`independent` |
-   `self-contained cold pass`), next consumer, verdict
-2. **Reasoning** — one short paragraph
-3. **Key Points** — flat bullets covering readiness, architecture, and
-   starting-path clarity
-4. **Blocking Gaps** — *(only when `NOT READY`)*
-5. **Escalation Reason** — *(only when `NEEDS FURTHER REVIEW`)*
-6. **Recorded in** — file path (`Status` section or ledger)
-7. **Recommended Next Step** — `factory`, `delivery`, `campaign`, `goal-forge`
-   (fill gaps then re-check), or direct implementation
+```markdown
+**Goal check (`<verdict>` · `<evaluator mode>` · at `<short-sha>`):** <one-line summary>
+- **On main:** <no | partly (<shas>) | yes (<shas>)>
+- **Blockers / duplicates:** <none | blocked-by #<m> | dup of #<m>>
+- **Gaps / scope note:** <exact gaps, split hint, or "none">
+- **Decision needed:** <concrete question + options + recommendation, or "none">
+- **Next:** <ready for factory | route to delivery | park for @<owner> | close>
+```

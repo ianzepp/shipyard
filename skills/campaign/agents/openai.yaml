@@ -1,4 +1,4 @@
 interface:
   display_name: "Campaign"
-  short_description: "Plan or run multi-workstream delivery campaigns"
-  default_prompt: "Use $campaign to draft or run one multi-track completion contract. Verify live state, preserve every admitted item, and lower the next eligible stage through delivery or factory."
+  short_description: "Coordinate multi-track work through a GitHub epic issue"
+  default_prompt: "Use $campaign to create or run one GitHub epic tracking issue linking ordered child issues. Verify live repo and PR state, preserve all admitted scope, and lower the next unblocked child through $delivery or $factory."

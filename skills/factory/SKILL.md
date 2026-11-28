@@ -1,362 +1,229 @@
 ---
 name: factory
-description: Execute multi-phase or correctness-heavy implementation work through scoped planning, implementation, verification, review, and integration.
+description: Execute issue-backed implementation work through repo-aware planning, sliced commits, pull request gates, review, polish, and closeout.
 ---
 
 # Factory
 
-Factory owns sustained implementation from an execution-ready goal or campaign
-stage through verified, accepted changes.
+Factory owns sustained implementation from an execution-ready GitHub issue (or
+campaign tracking issue) to a verified, reviewed pull request. Git holds code;
+GitHub issues, comments, labels, and pull requests hold process state.
 
 ```text
-confirm intent → settle workflow → select phase → compile delivery → slice → implement and accept → phase gate → polish → audit when due → continue → closeout
+intake issue → plan & slice → branch & commits → open/update PR → PR gate (CI + poker-face + review) → polish → audit when due → ready for review / closeout
 ```
 
-Use `delivery` when the user wants planning without implementation, `campaign`
-when several tracks need a routing contract, and read-only diagnosis when the
-user has not asked for repair. A simple scoped change can skip Factory unless
-the user asks for the lifecycle.
+Use `delivery` when the user wants a plan comment without code, `campaign` when
+multiple tracks need an epic/tracking issue, and read-only diagnosis when repair
+was not requested. A trivial scoped change can skip Factory unless the user
+wants the full lifecycle.
 
 ## Authority and Scope
 
-Establish target repo, authoritative goal or campaign, phase frontier, artifact
-paths, [workflow](#workflow), and checkpoint from repo evidence and prior
-instructions; ask only for material unresolved decisions.
+Confirm the target repo, authoritative issue (plus its full comment thread and
+any linked epic), base branch, and repo workflow rules before editing. Ask only
+for material decisions that neither the repo nor the issue thread settles.
 
-Campaign scope is a completion contract: every admitted item stays mandatory
-until implemented and verified. Phases sequence work; they never silently narrow
-it. Out-of-scope discoveries go to separate intake. Preserve unrelated and
-foreign work. Production effects, credentials, destructive data operations,
-deployments, payments, and outbound actions remain behind explicit gates.
+- **Scope is a contract:** every `Done when` item on the issue stays mandatory
+  unless amended by a human `**Ruling:**` comment. Out-of-scope discoveries
+  become separate issues (`gh issue create`), never silent scope expansion.
+- **Assignee lock:** never take over an issue assigned to a human without their
+  instruction.
+- **Hard gates:** production changes, deployments, credentials, payments,
+  destructive data operations, and outbound effects require explicit authority.
 
-## Phase Loop
+## Execution Loop
 
-Run one coherent phase at a time:
+Run one issue (one phase / one PR) at a time:
 
-1. **Intake.** Confirm goal readiness ([vision](references/vision.md)). Create
-   the run's single ledger, settle the [workflow](#workflow) in `## Workflow`,
-   and record existing planning artifacts per that workflow
-   ([loop](references/loop.md#factory-intake)).
-2. **Select phase.** Pick one phase candidate from the frontier
-   ([production](references/production.md)).
-3. **Specify.** Compile through `delivery` unless boundaries, dependencies, and
-   validation are already explicit. One delivery spec is one factory phase by
-   default; multi-phase goals get one spec and one slice file per phase. Small,
-   already-specified phases may use the existing issue or goal as their plan;
-   the ledger is still required. Record plan artifacts per the workflow.
-4. **Slice.** Cut multi-slice phases with `slicer` (ending with `<prefix>-tidy`
-   unless no source files change). Record the [phase base](#workflow) in the
-   ledger after the spec and slice file are written.
-5. **Implement and accept.** Run slices in `deps` order; sign off and accept
-   each per the workflow ([loop](references/loop.md#running-a-slice-list)).
-   Parallelize workers only on disjoint write scopes when the workflow isolates
-   each slice's changes.
-6. **Phase gate.** Over the phase change set, run verification → `poker-face` →
-   read-only review and future-work discovery → checkpoint
-   ([loop](references/loop.md#phase-gate)).
-7. **Integrate phase.** Confirm accepted work is durable and integrate at any
-   phase-end point the workflow names.
-8. **Polish.** Run `polish` on accepted primary source files changed by the
-   phase, with no slice in progress ([loop](references/loop.md#polish)).
-9. **Mid-goal audit.** Run `auditor` if a risk signal makes one due, and resolve
-   it per [After Audit](#after-audit). (The goal-completion audit runs in
-   [Closeout](#closeout), after housekeeping.)
-10. **Record and decide.** Update goal/campaign `## Status` and ledger with
-    evidence per the workflow. Record the release decision
-    ([loop](references/loop.md#release-and-version-checkpoints)).
-11. **Continue or close.** Advance to the next eligible phase while scope,
-    authority, and gates are clear; otherwise pause at the exact boundary. Once
-    all phases are accepted, run [Closeout](#closeout).
+1. **Intake:** read the issue in full (body, all comments, linked PRs/issues).
+   Treat the latest `**Ruling:**` comment as governing over earlier prose or
+   superseded plans. Verify the issue is grounded and ready (if vague or stale,
+   route to `goal-check` or `goal-forge` rather than guessing).
+2. **Plan if needed:** if no approved implementation plan comment exists and
+   boundaries/validation are not already explicit, run `delivery` to post a
+   terse plan comment (`Read at <sha>`). If the work exceeds one cohesive PR,
+   split into ordered child issues (`slicer`) and mark the parent as an epic.
+3. **Slice:** break multi-step work into an ordered slice plan in the issue or
+   PR description (ending with a tidy commit unless docs-only).
+4. **Branch and implement:** branch from base (`agent/issue-<n>` or repo
+   convention). Implement slices in `deps` order as clean commits on the PR
+   branch, passing [slice sign-off](references/loop.md#running-slices) on each
+   (`red_first: yes` for new behavior or bug fixes).
+5. **Open or update PR:** push the branch and open (or update) one PR carrying
+   the verbatim `Done when` checklist with one-line executed evidence per item:
+   - `Fixes #<n>` only when **every** item is met with executed evidence;
+   - `Refs #<n>` for honest, cohesive partial progress (builds, tests pass,
+     nothing half-built reachable) so the issue stays open for the next pass.
+6. **PR gate:** wait for required CI checks, run `poker-face` against the issue
+   + `**Ruling:**` + approved plan, and run read-only review (correctness, test
+   integrity, scope). Post one terse gate comment; route blockers to rework
+   commits on the PR branch.
+7. **Polish:** once the PR gate passes, run `polish` over the PR's changed
+   primary source files as separate commits (`Polish-Primary:` trailer).
+8. **Audit when due:** run `auditor` before merge for high-risk or release-gate
+   PRs, or rely on post-merge holistic auditing per [After Audit](#after-audit).
+9. **Closeout:** file deferred findings as new issues, record the release
+   decision, mark the PR ready for review, and update labels per
+   [Closeout](#closeout).
 
 ## Order
 
-Canonical sequence inside and around a phase (other skills point here rather
-than restating it):
+Canonical sequence for one issue/PR (other skills point here rather than
+restating it):
 
 ```text
-per slice (deps order): implement → slice sign-off → accept (durable per workflow)
-phase gate (phase change set): verification → poker-face → review → checkpoint
-phase passes → polish (no slice in progress; edits separate from slice work)
-mid-goal audit when a risk signal makes one due (After Audit)
-housekeeping only between phases, at inflection points, on a clean tree
-all phases accepted → closeout (housekeeping → goal-completion audit → integration)
+per slice (deps order): implement → slice sign-off → commit on PR branch
+tidy commit (cleanliness, no behavior change) when source files changed
+PR gate: narrow/CI verification → poker-face → read-only review
+gate passes → polish (separate commits on PR branch)
+pre-merge audit when high-risk / release-gate (else post-merge holistic audit)
+housekeeping only in a dedicated maintenance PR on a clean tree
+closeout → ready for review (merge only when authorized) → post-merge audit when due
 ```
 
-- **Tidy slice:** in-phase structural cleanup is `<prefix>-tidy`, cut by
-  `slicer` using `cleanliness` with no behavior change, accepted like any slice.
-- **Housekeeping:** between phases or at closeout only, on a clean tree
-  (bookkeeping excluded), never while a slice is in progress.
-- **Polish:** accepted work only, no slice in progress, separate from slice
-  work. A bug found after the gate passed reopens the checkpoint
-  ([loop](references/loop.md#polish)).
-- **Poker-face:** mandatory at the phase gate whenever a goal, spec, or
-  acceptance criteria exist; skip only when none exist and record why. Without
-  delegation, run a self-contained cold pass (`Evaluator mode: self-contained
-  cold pass`); unavailable delegation is never a skip reason.
-- **Skipping a lens:** requires a recorded reason.
-- **Gate blockers:** route to `slicer` rework mode (a), accept the repair slices
-  through sign-off, and rerun affected gate checks. Never stop at a plan when
-  implementation was requested, and never mark a failed phase complete unless
-  the user explicitly accepts the named risk.
+- **Tidy commit:** in-phase structural cleanup (`cleanliness`, no behavior
+  change) runs as the final implementation commit before the PR gate.
+- **Housekeeping:** never mixed into feature PRs; runs in its own maintenance
+  PR on a clean tree between features or before a release.
+- **Polish:** runs after the PR gate passes, in separate commits. A bug found
+  during polish pauses polish, lands as a repair commit, and reruns the
+  affected PR gate checks ([loop](references/loop.md#polish)).
+- **Poker-face:** mandatory at the PR gate whenever the issue has acceptance
+  criteria or a plan; unavailable delegation uses a self-contained cold pass
+  (`Evaluator mode: self-contained cold pass`), never a skip.
 
-## Workflow
+## GitHub Workflow
 
-The **workflow** defines how changes are isolated, made durable, and integrated.
-Factory does not impose a VCS layout. Settle it at intake and record it in the
-ledger's `## Workflow` section:
+State lives in GitHub, not in repo bookkeeping files (no `docs/goals/`,
+`ledger.md`, or slice files).
 
-- source (repo instructions, user preference, or agent choice);
-- branch layout, if any;
-- how a slice's own changes are isolated for sign-off;
-- durability mechanism (commit, merge, or [checkpoint](#checkpoints));
-- integration points (merge, pull request);
-- who records changes (agent or user);
-- vocabulary mapping when repo instructions use local terms ("unit", "task",
-  "story") for slice or phase.
-
-**Precedence:** repo instructions (`AGENTS.md`, `CLAUDE.md`, `CONTRIBUTING`,
-branch protection, existing practice) → user preference → agent choice from
-[Workflow Structures](references/loop.md#workflow-structures).
-
-**Requirements:**
-
-1. Accepted work is durable before anything depending on it starts.
-2. Each slice's changes can be isolated for sign-off, including new untracked
-   files (`git status --porcelain -uall` or equivalent). If not, run slices
-   serially and record changed paths at slice start and acceptance.
-3. Each phase has a recorded base and reviewable change set for the phase gate.
-4. Audits receive a frozen ref or range that nobody mutates during the audit.
-5. Polish and housekeeping run only on accepted work with no slice in progress.
-
-**Git safety (hard rule):** never destroy or overwrite work you did not make
-(`reset --hard`, `checkout -- .`, `restore`, `clean` over foreign changes);
-never rewrite accepted, integrated, or shared history; never force-push a shared
-branch. Fix forward. History edits on a private WIP branch are a workflow
-choice.
-
-**Accepted and slice status:** a slice is **accepted** once it passes
-[sign-off](references/loop.md#running-a-slice-list) and becomes durable per the
-workflow. Slice status lives only in the slice file; the ledger points to it:
-
-```text
-- status: pending | in-progress | accepted <ref> | blocked-scope | split into <ids> | reworked by <ids>
-```
-
-`<ref>` is a commit hash, feature-branch tip after merge, `tree:<id>` for a
-checkpoint, or `-` when the workflow records none. `deps` wait for `accepted`.
-
-**Bookkeeping files and default layout:** the goal, campaign, delivery spec,
-slice file, ledger, audit reports, and `.polish-inspected.json`. Repo
-conventions win; record the paths used. Default layout:
-
-```text
-docs/goals/<goal-name>/
-  GOAL.md                   goal artifact (short kebab-case <goal-name>)
-  ledger.md                 one ledger per run, with per-phase checkpoints
-  phase-<n>.md              delivery spec for phase n
-  phase-<n>.slices.md       slice list for phase n
-  repair-<n>.slices.md      slice list for repair phase n (after audit)
-  audit.md, audit-<n>.md    audit reports (re-audits never overwrite)
-docs/campaigns/<campaign-name>/
-  CAMPAIGN.md               campaign routing artifact
-  ledger.md                 when factory runs the campaign
-```
-
-Ad-hoc audits without a goal use `audits/<base>..<head>.md`;
-`.polish-inspected.json` stays at the repo root. Bookkeeping files are excluded
-from slice scope checks and clean-tree checks, travel with the work they
-document (unless repo or user says otherwise), and must be durable before
-closeout ends.
-
-**Clean tree:** no unaccepted changes outside bookkeeping files (in committing
-workflows: nothing uncommitted except bookkeeping; in checkpoint workflows: no
-changes since the latest accepted checkpoint).
-
-**Phase base:** the ref or checkpoint recorded in the ledger after the phase's
-plan artifacts are written. The **phase change set** runs from phase base to the
-current accepted state.
-
-### Checkpoints
-
-In workflows where the agent does not commit (structure C in
-[Workflow Structures](references/loop.md#workflow-structures)), a **checkpoint**
-is a saved working-tree snapshot id (distinct from the phase gate's Checkpoint
-ledger section). Suggested mechanism:
-
-```bash
-idx="$(git rev-parse --git-dir)/shipyard-index"
-rm -f "$idx" && GIT_INDEX_FILE="$idx" git add -A && GIT_INDEX_FILE="$idx" git write-tree
-```
-
-This leaves the real index, branches, and working files untouched, includes
-untracked non-ignored files, and prints a tree id recorded as `accepted
-tree:<id>`.
-
-- **Phase base:** checkpoint taken after writing the phase's plan artifacts.
-- **Slice diff:** `git diff <previous checkpoint> <new checkpoint>`.
-- **Commits:** the user may commit anytime; the agent never waits for a commit.
-- **Resume & audits:** checkpoint ids in the slice file and ledger are
-  authoritative and serve as audit `base` / `head`.
-- **Lifetime:** unreferenced tree objects can be garbage-collected after a few
-  weeks, so the ledger also stores each slice's changed-path list as fallback.
-
-## Commits
-
-Factory imposes no commit granularity or message format; repo conventions win.
-In committing workflows, the suggested slice commit message is:
-
-```text
-<type>(<scope>): <slice title>
-
-Slice: <id>
-```
-
-The `Slice:` trailer enables resumption from `git log`.
+- **Labels (adaptive):** inspect `AGENTS.md` / `CLAUDE.md` and `gh label list`
+  first. Apply the repo's appropriate label for each state (triage, planning,
+  ready, parked/blocked, epic/parent, audited, deferred/cleanliness) — never
+  hardcode label names when the repo already has conventions. Create a missing
+  label only if repo policy permits. Agents mutate labels directly by default;
+  if repo instructions state that a reconciler or CI owns label transitions,
+  post the repo's structured outcome marker instead.
+- **Comments (air traffic control):** keep comments terse — fields and one-line
+  bullets, no narrative prose, no restating the issue. Edit one status comment
+  in place (`<!-- agent-status -->`) for progress; append concise verdict
+  comments for plans, gates, and pauses.
+- **`**Ruling:**` comments:** a human comment starting with `**Ruling:**`
+  supersedes conflicting prose in the issue body or earlier plans.
+- **Git & PR safety (hard rule):** never destroy or overwrite foreign work;
+  never rebase or force-push a shared or reviewed PR branch — merge base or fix
+  forward. Guard out-of-scope paths (e.g. `.github/`, local benchmark receipts)
+  unless explicitly named by the issue.
+- **Self-review guard:** GitHub rejects `--approve` and `--request-changes`
+  from the PR author's own account. Post structured `COMMENT` reviews (or PR
+  comments) with explicit `Evaluator mode: independent | self-audit |
+  self-contained cold pass`.
+- **Merge authority:** stop at a **green, ready-for-review PR** by default.
+  Merge (preferring squash pinned to the reviewed head SHA) only when repo
+  policy or the user explicitly authorizes it.
 
 ## Verdicts and Severity
 
-| Skill | Verdicts | Maps to factory gate |
+| Skill | Verdicts | Maps to PR gate |
 | --- | --- | --- |
-| `goal-check` | `READY` / `NOT READY` / `NEEDS FURTHER REVIEW` | `PASS` / `FAIL` / `NEEDS FURTHER REVIEW` |
+| `goal-check` | `READY` / `NOT READY` / `NEEDS FURTHER REVIEW` | Ready / Plan or Triage / Parked |
 | `poker-face` | `CLEARED` / `NOT CLEARED` | `PASS` / `FAIL` |
 | `red-green` | `CLEARED` / `NOT CLEARED` / `BLOCKED` | `PASS` / `FAIL` / `NEEDS FURTHER REVIEW` |
-| `auditor` | `clean_pass` / `residual` / `block_ship` | `PASS` / `PASS` with deferred findings / `FAIL` |
+| `auditor` | `clean_pass` / `residual` / `block_ship` | `PASS` / `PASS` with filed issues / `FAIL` |
 
 **Severity:** `auditor`'s `P0` / `P1` / `P2` is canonical (`correctness`
-`CRITICAL` ≈ `P0`, `HIGH` ≈ `P1`, `MEDIUM`/`LOW` ≈ `P2`). At slice sign-off,
-`CRITICAL`/`HIGH` returns the slice to its implementer; `MEDIUM`/`LOW` become
-ledger notes.
+`CRITICAL` ≈ `P0`, `HIGH` ≈ `P1`, `MEDIUM`/`LOW` ≈ `P2`).
 
-**Poker-face blocking rules:** `HIGH` misses always block. `MEDIUM` misses block
-unless the user approves deferring them (surfaced before the gate passes and
-recorded as deferred findings with owner and done-when) or the plan already
-names them as deferred; a `MEDIUM` miss breaking an acceptance criterion is
-never deferrable. `LOW` misses are noted.
-
-**Deferred-finding priorities:**
-
-- `P0` / `P1`: never deferred — fail the gate and go to rework unless the user
-  explicitly accepts the named risk.
-- `P2`: `important` by default; `blocking-later` when a named later phase,
-  release, or closeout requires it.
-- Noted-only (`poker-face` `LOW`, cosmetic `P2`): `opportunistic`.
-- **Independent-review items** (self-audit or critical-risk security review):
-  always `blocking-later` for release gates and goal/campaign closeout. Closeout
-  waits until an independent reviewer signs off or the user accepts the item by
-  name (recorded in the ledger).
+- **Slice sign-off:** `CRITICAL`/`HIGH` returns the slice to its implementer;
+  `MEDIUM`/`LOW` are noted.
+- **Poker-face:** `HIGH` misses and any `MEDIUM` miss breaking a `Done when`
+  item always block. Other `MEDIUM` misses block unless the user approves
+  deferring them (filed as a follow-up issue) or the issue/plan already defers
+  them. `LOW` misses are noted.
+- **Deferred findings:** `P0`/`P1` are never deferred without explicit human
+  risk acceptance (`**Ruling:**`). Valid `P2` and out-of-scope findings are
+  filed as new GitHub issues with owner/area label and `Done when` (never left
+  to rot in comments).
+- **Independent-review items** (self-audit trust-boundary cap or critical-risk
+  security review): block merge/closeout until an independent reviewer signs
+  off or the user explicitly accepts the named surface in a `**Ruling:**`
+  comment.
 
 ## After Audit
 
-**Audit-due triggers:** goal or campaign completion, release gates, user
-request, or risk signals (**auth, permissions, tenancy, data migration,
-persistence, money or destructive-data paths, concurrency, public API or schema
-change, security-sensitive input**). Optional per phase otherwise.
+**Audit triggers:** release gates, user request, post-merge continuous audit,
+or risk signals (**auth, permissions, tenancy, data migration, persistence,
+money or destructive-data paths, concurrency, public API or schema change,
+security-sensitive input**).
 
-Risk-signal audits run in the phase loop; the goal-completion audit runs in
-[Closeout](#closeout) after housekeeping. Goal-level range runs from the first
-phase's base to the integrated tip or final checkpoint. The auditor writes only
-its report file (`audit.md`, then `audit-<n>.md` starting at 2; never
-overwrites); factory records it per the workflow.
-
-- `block_ship` → `slicer` rework → **repair phase** → re-audit original base to
-  new head/checkpoint.
-- `residual` → defer each finding to the ledger with owner and observable
-  done-when (user decides when). Fixing a residual now runs as a repair phase;
-  re-audit is due if the fix touches a risk-signal surface.
-- `clean_pass` → record in ledger.
-
-**Repair phase rules:** plan is the audit findings (no new delivery spec); slice
-file is `repair-<n>.slices.md` with ids `repair<n>-<k>`; no tidy slice; polish
-runs only if requested; `poker-face` checks against the findings' done-when; two
-`block_ship` verdicts on the same finding pause with `NEEDS FURTHER REVIEW`.
+- **Pre-merge audit** (high-risk PR or release gate): `block_ship` → rework
+  commits on the PR branch → re-audit pinned to the new head SHA (two
+  `block_ship` verdicts on the same finding park for human input). `residual` →
+  file follow-up issues (or fix on the PR now; re-audit if a risk-signal
+  surface changed). `clean_pass` → proceed to closeout.
+- **Post-merge holistic audit** (merged PRs against live `main`): zero nits;
+  checks cross-PR interactions and `**Ruling:**` compliance. Substantive
+  findings become new sanitized triage issues (escaping `@mentions` and
+  replacing `Fixes #n` with `relates to #n`); comment on the PR only when
+  findings are filed; apply the repo's audited label.
 
 ## Closeout
 
-Close a goal or campaign in order:
+Close out an issue/PR in order:
 
-1. All phases accepted.
-2. Run `housekeeping` if due (default scope: paths the goal changed), before the
-   audit so the audit covers it; freeze the audit range afterward.
-3. Resolve the goal-completion audit (`clean_pass`, or residuals deferred with
-   owner and done-when; all independent-review items closed or accepted by the
-   user by name in the ledger).
-4. Integrate per the workflow (merge; open a PR only when the workflow or user
-   asks).
-5. Set `## Status` in `GOAL.md` to `complete <ref>` (integrated ref or final
-   checkpoint).
-6. Close the ledger with integration state recorded and make all bookkeeping
-   durable per the workflow.
-
-Factory is complete when closeout is done.
-
-## Decomposition and Review Modes
-
-Batch homogeneous work after proving the first pattern; split only at a named
-dependency, risk, ownership, validation, migration, external-effect,
-shared-write, or unresolved-design boundary. Avoid mega-phases mixing unrelated
-gates and micro-phases where ceremony exceeds code.
-
-Factory owns integration, phase validation, checkpoints, durability, and
-reporting; workers own only their slice briefs and record changes only where the
-workflow permits (e.g. inside their slice branch).
-
-Use [correctness-mode](references/correctness-mode.md) for bug-fixing or
-invariant-hardening phases and [red-green-mode](references/red-green-mode.md)
-when testability or coverage is itself a deliverable. Inside factory, both feed
-`slicer` and run through slice sign-off at narrow test scope, widening at
-checkpoints. Treat worker and reviewer reports as evidence to challenge.
+1. All planned slices and tidy commit are on the PR branch; `Done when`
+   checklist is complete and honest (`Fixes #<n>` or `Refs #<n>`).
+2. Required CI checks, `poker-face`, and read-only review are green.
+3. Polish is complete (if applicable) and any required pre-merge audit is
+   resolved (including any independent-review items).
+4. Deferred findings are filed as linked GitHub issues; release posture
+   (`release-now`, `release-prep`, `defer-release`, `not-applicable`) is noted
+   in the PR summary.
+5. Mark the PR **ready for review** (remove draft). Merge only if explicitly
+   authorized by repo policy or the user; otherwise hand off cleanly.
+6. Update issue/epic labels appropriately (or emit the repo's outcome marker
+   when a reconciler owns transitions).
 
 ## Resumption and Failure
 
-Resume from the ledger (including `## Workflow`), slice-file `status` lines, and
-workflow history (`git log` `Slice:` trailers, or checkpoint ids in structure
-C) — never from chat history.
+Resume from GitHub and Git state (`gh issue view --comments`, `gh pr view
+--comments`, `gh pr checks`, `git log`) — never from chat history.
 
-On gate failure, preserve evidence, route blocking findings to `slicer` rework
-mode (a), and continue unaffected work. Caps:
+- **Two sign-off failures** on a slice (or a slice exceeding its brief) →
+  one-level `slicer` split; a split slice hitting the trigger again escalates.
+- **Two failed PR gate cycles** on the same finding (or two `block_ship`
+  audits on it) → **park the issue**: apply the repo's parked/needs-review
+  label, remove ready label, assign the human owner, and post one terse comment
+  with the PR link, failure summary, and options:
+  1. accept the named risk (`**Ruling:**`);
+  2. amend scope/design (`**Ruling:**` or issue edit);
+  3. give direction for another rework attempt (resets that finding's count);
+  4. close or stop.
 
-- **Two failed gate cycles** on the same finding (or two `block_ship` audits on
-  it) → `NEEDS FURTHER REVIEW` and pause.
-- **Split is one level only:** a replacement slice hitting the split trigger
-  escalates to `NEEDS FURTHER REVIEW` rather than splitting again.
-- Also pause only for missing authority, unavailable infrastructure, conflicting
-  contracts, or material unresolved decisions.
-
-**Resuming after `NEEDS FURTHER REVIEW`:** offer the user four options and
-record the ruling once, in the phase's Checkpoint section of the ledger:
-
-- accept the named risk;
-- amend scope or plan (`goal-forge` or `delivery`);
-- give direction for another rework attempt (resets that finding's cycle count;
-  becomes `slicer` rework input (d) and settles the design for that finding);
-- stop.
+Unassigning and moving the issue back to ready/plan resumes the loop.
 
 ## Completion Report
 
-Point to durable artifacts rather than pasting them into chat. Report: completed
-phases and specs, behavior delivered, verification and review evidence, accepted
-refs (for commits: count, short hash, subject), audit verdicts and disposition,
-goal/campaign status updates, integration state, release decision, deferred
-follow-ups, and pending phases or blockers.
+Keep chat output to a short pointer (do not paste diffs or full specs): PR URL,
+linked issue (`Fixes` vs `Refs`), `Done when` summary, verification/CI and
+review/audit verdicts, filed follow-up issues, release decision, and merge or
+parked status.
 
 ## References
 
-Load only when the situation arises:
-
-- [references/loop.md](references/loop.md) — ledger schema, workflow structures,
-  phase granularity, slice runner, phase gate, polish/reopen, release decisions
-- [references/vision.md](references/vision.md) — entry readiness check
-- [references/production.md](references/production.md) — selecting and
-  sequencing phase candidates
+- [references/loop.md](references/loop.md) — intake, issue/PR granularity,
+  slice runner, `Done when` verification, PR gate, polish reopen, release
+  decisions
 - [references/subagent.md](references/subagent.md) — delegating bounded work or
   independent reviews
 - [references/correctness-mode.md](references/correctness-mode.md) — factory
-  delta for bug-fix / hardening phases
+  delta for bug-fix / hardening issues
 - [references/red-green-mode.md](references/red-green-mode.md) — factory delta
-  for testability / coverage phases
-- Sibling skills: [slicer](../slicer/SKILL.md),
-  [correctness](../correctness/SKILL.md),
-  [cleanliness](../cleanliness/SKILL.md),
-  [poker-face](../poker-face/SKILL.md), [polish](../polish/SKILL.md),
-  [housekeeping](../housekeeping/SKILL.md), [red-green](../red-green/SKILL.md),
-  [auditor](../auditor/SKILL.md)
+  for testability / coverage issues
+- Sibling skills: [goal-check](../goal-check/SKILL.md),
+  [campaign](../campaign/SKILL.md), [delivery](../delivery/SKILL.md),
+  [slicer](../slicer/SKILL.md), [correctness](../correctness/SKILL.md),
+  [cleanliness](../cleanliness/SKILL.md), [poker-face](../poker-face/SKILL.md),
+  [polish](../polish/SKILL.md), [housekeeping](../housekeeping/SKILL.md),
+  [red-green](../red-green/SKILL.md), [auditor](../auditor/SKILL.md)

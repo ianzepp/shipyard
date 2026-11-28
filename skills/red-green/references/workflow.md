@@ -1,7 +1,7 @@
 # Red-Green Workflow
 
 Step-by-step mechanics for [red-green](../SKILL.md). Mode selection, hard rules,
-and clearance definitions live in `SKILL.md`; factory slice integration lives in
+and clearance definitions live in `SKILL.md`; factory PR wiring lives in
 [red-green-mode](../../factory/references/red-green-mode.md).
 
 ## 1. Audit Current Test Coverage
@@ -9,7 +9,8 @@ and clearance definitions live in `SKILL.md`; factory slice integration lives in
 Build a factual `Coverage Baseline` before editing:
 
 - **Broad:** map the subsystem/package and identify major blind spots.
-- **Incremental:** map the changed surface and immediate neighboring tests.
+- **Incremental:** map the changed PR/issue surface and immediate neighboring
+  tests.
 
 Check runners, coverage tooling, tested vs untested critical paths, and whether
 existing coverage data is trustworthy (infer from repo layout if none exists).
@@ -28,8 +29,8 @@ logic from effects, injecting dependencies, and isolating state transitions.
 
 ## 3. Wave 1: Author Aggressive Unit Tests
 
-Define `Wave 1 Ownership Map` with disjoint file/module boundaries (smallest
-agent count preserving independence in Incremental mode). Each worker:
+Define `Wave 1 Ownership` with disjoint file/module boundaries (smallest agent
+count preserving independence in Incremental mode). Each worker:
 
 - owns a clear module/package/file set (never overlapping seams);
 - adds deterministic unit tests covering success paths, invalid inputs,
@@ -42,8 +43,8 @@ agent count preserving independence in Incremental mode). Each worker:
 
 Independent reviewers (never auditing their own surface; without delegation, a
 self-contained cold pass reporting `Evaluator mode: self-contained cold pass` in
-`Wave 2 Audit Notes`) inspect Wave 1 tests against the behavior contract — no
-test execution standalone:
+`Wave 2 Audit`) inspect Wave 1 tests against the behavior contract — no test
+execution standalone:
 
 - catch invented behavior, brittle or shallow assertions, and unreachable setup;
 - tighten naming/structure and fix malformed tests;
@@ -52,7 +53,7 @@ test execution standalone:
 ## 5. Run Tests and Record Failures
 
 Execute tests after both waves (inside factory, targeted tests ran at slice
-sign-off and this step widens at the phase gate).
+sign-off and this step widens at the PR gate).
 
 For new behavior or bug fixes, confirm the test fails against unfixed code for
 the stated reason first (stubbing interfaces for brand-new modules); if it
@@ -85,11 +86,11 @@ are proven pre-existing, or a scope boundary blocks progress.
 
 ## Output Format
 
-1. **Mode and Target Surface** — broad or incremental; named surface
-2. **Coverage Audit** — surface, blind spots, candidate modules, baseline
-3. **Decomposition Audit** — testability blockers and seams
-4. **Wave 1** — agents, owned surfaces, tests added
-5. **Wave 2** — evaluator mode/agents, findings, test repairs
-6. **Test Run** — commands, pass/fail, notable failures
-7. **Loop Result** — fixes applied and remaining blockers
-8. **Clearance Decision** — `CLEARED` | `NOT CLEARED` | `BLOCKED` + short reason
+Keep output terse (for PR descriptions/comments or chat):
+
+1. **Mode & Target Surface** — broad or incremental; named surface
+2. **Coverage & Decomposition** — blind spots, baseline, testability seams
+3. **Wave 1 & Wave 2** — evaluator mode/agents, tests added, Wave 2 repairs
+4. **Test Run & Loop Result** — commands, pass/fail, fixes, remaining blockers
+5. **Clearance Decision** — `CLEARED` | `NOT CLEARED` | `BLOCKED` + 1-line
+   reason

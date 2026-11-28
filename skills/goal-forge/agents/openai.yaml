@@ -1,4 +1,4 @@
 interface:
   display_name: "Goal Forge"
-  short_description: "Forge problem intent into a grounded goal document"
-  default_prompt: "Use $goal-forge to talk through the problem, verify live evidence, lock the problem shape, and produce a grounded GOAL.md with architecture direction, boundaries, first milestone, validation, and stop conditions."
+  short_description: "Forge fuzzy intent into a grounded GitHub goal issue"
+  default_prompt: "Use $goal-forge to talk through the problem, verify live repo evidence and open issues, lock the problem shape, and file or update a grounded GitHub issue with architecture direction, Done when, validation, and stop conditions."

@@ -1,4 +1,4 @@
 interface:
   display_name: "Polish"
-  short_description: "Run a disciplined per-file polish pass"
-  default_prompt: "Use $polish to improve each accepted primary source file one at a time with correctness checks, subtractive cleanliness, tests, grounded source presentation, targeted validation, and per-file recording."
+  short_description: "Run a per-file subtractive polish pass in separate commits"
+  default_prompt: "Use $polish to improve each changed primary source file one at a time (correctness check, subtractive cleanliness, tests, grounded comments, narrow validation) in separate commits with Polish-Primary trailers."

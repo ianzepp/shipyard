@@ -1,6 +1,6 @@
 ---
 name: poker-face
-description: Audit completed work against promised requirements and missed items.
+description: Audit a pull request or completed work against the linked GitHub issue, rulings, and approved plan.
 ---
 
 # Poker Face
@@ -8,96 +8,78 @@ description: Audit completed work against promised requirements and missed items
 Post-implementation completion gate for **requirement truth** (not behavioral
 correctness, style, or architecture critique — see
 [correctness](../correctness/SKILL.md) and
-[cleanliness](../cleanliness/SKILL.md)). Compares actual repository state
-against the original plan rather than trusting the implementer's summary.
+[cleanliness](../cleanliness/SKILL.md)). Compares the PR diff and live checkout
+against the original GitHub issue, `**Ruling:**` comments, and approved plan
+rather than trusting the PR author's summary.
 
 | Skill | Question |
 | --- | --- |
-| `delivery` | Is there an implementation-ready spec? |
+| `delivery` | Is there a sound, repo-grounded implementation plan? |
 | `correctness` | Does the code behave correctly? |
-| `poker-face` | Does the work satisfy every promised requirement? |
+| `poker-face` | Does the PR satisfy every promised requirement and `Done when` item? |
 | `cleanliness` | Is complexity shaped into maintainable structure? |
-| `factory` | Did the phase pass its checkpoint gate? |
+| `factory` | Did the PR pass its gate? |
 
 ## When To Use
 
-Use when an implementation pass reaches a stopping point and a written target
-exists (goal, issue, delivery spec, acceptance criteria, checkpoint target, or
-audit findings' done-when in a repair phase).
+Use at a PR gate or whenever completed work has a written target (GitHub issue,
+`**Ruling:**` comments, approved `delivery` plan, or audit findings). Do not
+use when scope is still shifting, no written requirement exists, or the request
+is for bug hunting, root-cause diagnosis, or architecture review.
 
-Do not use when scope is still changing, no concrete requirement exists, work
-has not reached a stopping point, or the request is for behavioral bug hunting,
-root-cause diagnosis, or architecture review.
+## PR Gate Use (Inside Factory)
 
-## Factory Phase Use
-
-Mandatory at the phase gate inside [factory](../factory/SKILL.md#order)
-whenever a goal, spec, or acceptance criteria exist (equally usable standalone).
-Skip **only** when none exist, recording the reason in the ledger's Checkpoint.
+Mandatory at the [factory](../factory/SKILL.md#order) PR gate whenever the
+linked issue has `Done when` items or a plan (equally usable standalone).
 Unavailable delegation is never a skip reason: run a self-contained cold pass
-and report `Evaluator mode: self-contained cold pass`.
+(`Evaluator mode: self-contained cold pass`).
 
-- Runs over the phase change set (phase base to current accepted state) after
-  verification and before review.
-- In a repair phase (`repair-<n>.slices.md`), judges repairs against the audit
-  findings' `done_when`.
+- Compares the PR diff and live code against the issue body, every human
+  `**Ruling:**` comment, the approved plan comment (if any), and the PR's
+  `Done when` checklist.
+- **`Fixes #<n>` vs `Refs #<n>`:** under `Fixes #<n>`, every `Done when` item
+  must be met with executed evidence (missing, dropped, shrunk, skipped, or
+  unrun items block). Under `Refs #<n>`, partial delivery is valid when
+  cohesive, green, nothing half-built is reachable, and open items remain
+  honestly unchecked.
 - Verdict mapping (`CLEARED` / `NOT CLEARED`) and `HIGH` / `MEDIUM` / `LOW`
   blocking and deferral rules are canonical in
   [factory's Verdicts and Severity](../factory/SKILL.md#verdicts-and-severity).
-- Blocking misses route to [slicer](../slicer/SKILL.md) rework mode (a) inside
-  factory (standalone: return to implementation). After repair slices are
-  accepted, rerun verification (full phase change set), `poker-face` (re-judge
-  missing/affected items against the original target and confirm no regression
-  on prior items; accepted polish is not re-judged), and review per
-  [factory's Phase Gate](../factory/references/loop.md#phase-gate).
+- Blocking misses route to rework commits on the PR branch (`slicer` rework);
+  after repairs, rerun verification and re-judge missing/affected items against
+  the original issue/rulings (confirming no regression on prior items; accepted
+  polish commits are not re-judged).
 
 ## Hard Rules
 
-- Require the original plan, issue, spec, acceptance criteria, or checkpoint
-  target before starting; it is the sole source of truth (implementer
-  summaries, commit messages, and changed-file lists are claims, not authority).
-- Reconstruct a complete checklist of promised behaviors, files, commands,
-  workflows, migrations, tests, docs, and explicit non-goals *before* reading
-  summaries or judging implementation.
-- Inspect live repo state directly for every item (code, tests, configs,
-  schemas, routes, CLI output, generated artifacts); changed files are clues,
-  not proof.
+- Read the full issue thread (`gh issue view <n> --comments`), `**Ruling:**`
+  comments, and approved plan *before* reading the PR description or summary.
+- Reconstruct the complete requirement checklist from the issue/plan before
+  judging code.
+- Verify live code, tests, configs, schemas, routes, CLI behavior, and executed
+  command output directly — changed filenames are clues, not proof.
 - Mark every item: `SATISFIED`, `PARTIAL`, `MISSING`, `UNVERIFIED`, or
   `NOT APPLICABLE`.
 - Classify every `PARTIAL`, `MISSING`, and `UNVERIFIED` item:
-  - **HIGH:** core promised outcome absent, broken, misplaced, or unverified
-    where verification was required.
-  - **MEDIUM:** supporting behavior, edge case, test, doc, integration, or
-    cleanup absent enough that a fresh reviewer would call the work incomplete.
+  - **HIGH:** core promised outcome absent, broken, misplaced, violating a
+    `**Ruling:**`, or unverified where verification was required.
+  - **MEDIUM:** supporting behavior, edge case, test, doc, or integration gap
+    that makes a fresh reviewer call the PR incomplete.
   - **LOW:** minor wording, polish, or non-blocking gap.
-- List every miss individually (never collapse into "largest miss").
-- **Miss classification is authoritative:** completion percentage is secondary
-  and never clears a gate with blocking `HIGH` or unapproved `MEDIUM` misses
-  (nor any `MEDIUM` miss breaking an acceptance criterion).
+- List every miss individually; **miss classification is authoritative**
+  (secondary completion % never overrides blocking `HIGH` or unapproved
+  `MEDIUM` misses).
 
-## Audit Packet
+## Procedure and Terse PR Comment Format
 
-Assemble before evaluation so a cold reader can rerun it (mark unavailable
-fields unknown, never invent evidence): `Original Target`, `Delivery Spec` (or
-audit report in a repair phase), `Acceptance Criteria`, `Out Of Scope`,
-`Requirement Checklist`, `Repo State` (phase change set, changed files,
-`git status`), `Validation` (commands, results, skips), `Known Residual Risks`,
-`Follow-Ups Already Accepted`.
+Follow the 6-step procedure in [references/procedure.md](references/procedure.md).
+Post one short, air-traffic-control PR comment:
 
-## Procedure
+```markdown
+**Poker Face (`<CLEARED | NOT CLEARED>` · `<independent | self-contained cold pass>`):** <1–2 line summary; H/M/L/unverified counts; secondary NN%>
 
-Run the 6-step procedure in [references/procedure.md](references/procedure.md):
-1. Reconstruct target cold → 2. Build checklist → 3. Inspect evidence → 4. Run
-independent (or cold-pass) audit → 5. Score misses → 6. Rework and rerun if
-required.
+- [x] `<requirement>` — <concrete evidence>
+- [ ] `<requirement>` — **[HIGH|MEDIUM|LOW · MISSING|PARTIAL|UNVERIFIED]** <what is missing>
 
-## Output Format
-
-1. **Poker Face** — evaluator mode; high/medium/low/unverified counts;
-   secondary completion estimate
-2. **Verdict** — `CLEARED` or `NOT CLEARED` (+ blocking reason)
-3. **Why** — one short paragraph
-4. **Requirement Checklist** — compact checklist with status markers
-5. **Missing Work** — every high and medium miss; low misses worth tracking
-6. **Next Step** — checkpoint, rework (`slicer` rework mode (a) in factory;
-   implementation standalone), or pause for a blocking decision
+**Next:** <proceed to review/polish | rework missing items on PR branch | pause for ruling>
+```

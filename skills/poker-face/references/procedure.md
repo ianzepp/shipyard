@@ -1,79 +1,65 @@
 # Poker-Face Procedure
 
-Detailed mechanics for [poker-face](../SKILL.md). Gate rules, factory placement,
-and output format live in `SKILL.md`; severity/deferral policy lives in
-[factory's Verdicts and Severity](../../factory/SKILL.md#verdicts-and-severity).
+Detailed mechanics for [poker-face](../SKILL.md). Blocking/deferral rules live
+in [factory's Verdicts and Severity](../../factory/SKILL.md#verdicts-and-severity).
 
 ## 1. Reconstruct the Target Cold
 
-Reread the original target (goal, issue, delivery spec, checkpoint target, or
-audit findings' `done_when` in a repair phase) *before* reading the
-implementer's summary. Write a concrete "done" statement a second reader can
-compare against the diff.
+Read the full linked GitHub issue (`gh issue view <n> --comments`), including
+every `**Ruling:**` comment and any approved `delivery` plan comment, *before*
+reading the PR author's description or summary. Note whether the PR claims
+`Fixes #<n>` (full closure) or `Refs #<n>` (honest partial progress).
 
 ## 2. Build the Requirement Checklist
 
-Convert the target into an explicit checklist before judging code:
+Convert the target into an explicit checklist before inspecting the PR:
 
-- user-visible behaviors promised;
-- internal behaviors required to make those promises true;
-- explicitly named files, modules, commands, docs, tests, configs, migrations,
-  data, or generated artifacts;
-- acceptance criteria and checkpoint conditions;
-- non-goals and already-accepted follow-ups.
-
-Never omit an item on the assumption it was probably handled.
+- every `Done when` item verbatim (never drop or merge items);
+- user-visible and required internal behaviors, rulings, named files/APIs/tests/
+  migrations/docs, and explicit non-goals.
 
 ## 3. Inspect Actual Evidence
 
-Check live repository state for every item: read affected files and specs,
-inspect `git status` and the phase change set, review or run validation, search
-for named APIs/routes/flags/tests/fixtures/docs/migrations, and verify
-generated outputs or runtime behavior where required. Cite exact evidence, not
-just "file X changed."
+Check live PR diff (`gh pr diff`) and checkout state for every item: code
+paths, tests, configs, schemas, CLI outputs, and executed validation/CI
+(`gh pr checks`). Confirm an approved plan was followed or any departure is
+explicitly justified by code evidence. Cite exact evidence, not just changed
+filenames.
 
 ## 4. Run the Independent Audit
 
 Use an independent evaluator subagent when available. Without subagents, run a
-**self-contained cold pass** (build the checklist from the plan before reading
-summaries/ledgers/commits, then inspect the phase change set against it) and
-report `Evaluator mode: self-contained cold pass` plus why no subagent was used.
+**self-contained cold pass** (build the checklist from the issue before reading
+the PR summary, then inspect the diff against it) and report
+`Evaluator mode: self-contained cold pass`.
 
 ### Evaluator Prompt Shape
 
-Keep the prompt factual — never argue that the work is complete:
+Keep the prompt factual — never argue that the PR is complete:
 
-1. Supply the original target, spec, acceptance criteria, out-of-scope items,
-   and already-accepted follow-ups.
-2. Supply repo state pointers: phase change set, changed files, validation
-   results, known residual risks.
-3. Instruct the evaluator to act as a fresh session judging requirement
-   completion only (ignore style/architecture unless blocking a requirement).
-4. Request: reconstructed checklist with `SATISFIED | PARTIAL | MISSING |
-   UNVERIFIED | NOT APPLICABLE` per item; every `HIGH`/`MEDIUM`/`LOW` miss with
-   evidence; `Completion estimate: NN%` (secondary); `Reasoning: 2–4 sentences`.
+1. Supply the full issue body, `**Ruling:**` comments, approved plan, and
+   non-goals.
+2. Supply the PR diff, `Done when` checklist, and CI/validation results.
+3. Instruct the evaluator to act as a fresh session judging requirement truth
+   only (ignore style unless blocking a requirement).
+4. Request: checklist with `SATISFIED | PARTIAL | MISSING | UNVERIFIED |
+   NOT APPLICABLE` per item; every `HIGH`/`MEDIUM`/`LOW` miss with evidence;
+   secondary `Completion estimate: NN%`; 1–2 line summary.
 
 ## 5. Score the Result
 
-Tally `High misses`, `Medium misses`, `Low misses`, `Unverified requirements`,
-and secondary `Completion estimate`:
-
-- Any `HIGH` miss, unapproved `MEDIUM` miss (or any `MEDIUM` miss breaking an
-  acceptance criterion), or `UNVERIFIED` core requirement → `NOT CLEARED` →
-  rework (step 6).
-- Only `LOW` misses or approved deferrals → `CLEARED`. If the secondary
-  completion estimate is below `95%`, explain why the gate still clears or route
-  to rework.
+- Any `HIGH` miss, unapproved `MEDIUM` miss (or any `MEDIUM` miss breaking a
+  `Done when` item under `Fixes #<n>`), or `UNVERIFIED` core requirement →
+  `NOT CLEARED`.
+- Only `LOW` misses or approved deferrals (filed as follow-up issues) →
+  `CLEARED`. (If secondary estimate < 95% with zero H/M misses, explain why
+  it clears or route to rework.)
 
 ## 6. Rework and Rerun
 
-When misses block:
-
-1. Hand missing checklist items to [slicer](../../slicer/SKILL.md) rework mode
-   (a) inside factory (standalone: implement missing work directly).
-2. Update/rerun validation (over the full phase change set inside factory).
-3. Rerun `poker-face` against the **original target** (not the fix summary),
-   re-judging every previously missing/affected item and confirming the repairs
-   did not regress satisfied items; accepted polish refs are not re-judged.
-4. Repeat until cleared or blocked on a user decision (respecting factory's
-   2-cycle gate cap in [Phase Gate](../../factory/references/loop.md#phase-gate)).
+When `NOT CLEARED`: route missing items to rework commits on the PR branch
+([slicer](../../slicer/SKILL.md) rework inside factory), rerun verification
+over touched packages/CI, and rerun `poker-face` against the **original issue
+and rulings** (re-judging missing/affected items and confirming no regression
+on satisfied items; accepted polish commits are not re-judged). Respect
+factory's 2-cycle PR gate cap ([PR Gate](../../factory/references/loop.md#pr-gate)).

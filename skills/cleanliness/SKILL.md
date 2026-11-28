@@ -1,6 +1,6 @@
 ---
 name: cleanliness
-description: "Shape implementation code for managed complexity and run read-only cleanliness scans: module boundaries, function and file size, dispatch structure, helper extraction, guard clauses, naming consistency, and control-flow complexity. Use when refactoring code structure for maintainability without changing behavior, especially after LLM-generated work, before the work is accepted, or as a factory tidy slice."
+description: "Shape implementation code for managed complexity and run read-only cleanliness scans: module boundaries, function and file size, dispatch structure, helper extraction, guard clauses, naming consistency, and control-flow complexity. Use when refactoring code structure for maintainability without changing behavior, especially as a PR tidy commit or scanner filing GitHub issues."
 ---
 
 # Cleanliness
@@ -13,39 +13,38 @@ Shape code for structural maintainability **without changing behavior**.
 | `cleanliness` | Is complexity shaped into clear modules, functions, boundaries, control flow, names, and comments? |
 | `housekeeping` | Is the repo hygienic and validated? |
 
-Local readability and subtractive per-file cleanup belong to `polish`;
-`cleanliness` is architectural and structural.
+Local per-file subtractive cleanup belongs to `polish`; `cleanliness` is
+architectural and structural.
 
 ## Modes
 
 | Mode | Use when |
 | --- | --- |
-| **Update** | Reshape, split, extract, or run a factory tidy slice — behavior-preserving unless user authorizes semantic changes |
-| **Read-only** | Review/audit — report `phase-blocking` or `deferred` (with paths, symbols, structural reason, owner, done-when) |
-| **Scanner** | Bounded read-only repo scan — classify by owning area and file durable findings without editing code |
+| **Update** | Reshape, split, extract, or run a PR tidy commit — behavior-preserving unless user authorizes semantic changes |
+| **Read-only** | PR review/audit — report `blocking` or file a deferred GitHub issue (paths, symbols, structural reason, `Done when`) |
+| **Scanner** | Bounded read-only repo scan — classify by owning area, dedup against open issues, and file concise GitHub issues without editing code |
 
-## Factory Phase Use
+## PR Tidy Commit (Inside Factory)
 
-Inside [factory](../factory/SKILL.md#order), cleanliness runs as the phase's
-final tidy slice `<prefix>-tidy` ([slicer's Tidy
-Slice](../slicer/SKILL.md#the-tidy-slice)), scoped to the phase change set,
+Inside [factory](../factory/SKILL.md#order), cleanliness runs as the final
+implementation commit before the PR gate (`<prefix>-tidy` in
+[slicer](../slicer/SKILL.md#scope-rules)), scoped to files changed by the PR,
 immediate local boundary modules, and tests only when test shape is a
 maintainability risk (may restructure tests without altering assertions; adds
 none).
 
 - **Allowed (behavior-preserving):** split along repo boundaries; extract
   domain-named helpers; move logic out of routes, facades, closures, or
-  dispatch arms; add module boundary and `WHY` comments; rename
-  phase-introduced symbols; remove dead code, debug residue, unused imports,
-  stale comments, and duplication introduced by the phase.
-- **Forbidden:** changing public behavior (if a behavior defect appears in a
-  tidy slice, file a rework follow-up instead of editing; standalone, hand off
-  to `correctness` and re-verify); broadening into unrelated pre-existing debt;
-  aesthetic-only churn (`polish`); removing compatibility paths or deprecated
-  aliases (defer or slice separately); treating untouched long functions as
-  phase-blocking.
-- Out-of-phase debt goes to `Deferred Findings / Future Work` (`Type:
-  cleanliness`) unless it blocks the checkpoint.
+  dispatch arms; add module boundary and `WHY` comments; rename PR-introduced
+  symbols; remove dead code, debug residue, unused imports, stale comments, and
+  duplication introduced by the PR.
+- **Forbidden:** changing public behavior (if a behavior defect appears during
+  tidy, fix it in a separate `red_first: yes` commit, never inside tidy);
+  broadening into unrelated pre-existing debt; aesthetic-only churn (`polish`);
+  removing compatibility paths/aliases (file a separate issue); treating
+  untouched long functions as PR-blocking.
+- Out-of-scope structural debt → file a GitHub issue (`gh issue create`) with
+  the repo's appropriate cleanup/triage label.
 
 ## Default Workflow
 
@@ -70,30 +69,26 @@ none).
 7. **Add boundary comments:** module charters stating what belongs here and
    elsewhere, plus brief `WHY` notes for non-obvious tradeoffs — never
    line-by-line narration.
-8. **Verify unchanged behavior:** run formatter and relevant tests.
+8. **Verify unchanged behavior:** run formatter and relevant narrow tests.
 
 ## Scanner Mode
 
-Read-only pass when no implementation diff is authorized. Discovers concrete
-structural issues (mixed responsibilities, opaque dispatch, repeated policy,
-oversized orchestration, boundary leakage, change-impeding control flow — never
-size-only suspicion), classifies by owning area (subsystem/layer, or `CROSS`
-only when genuinely shared by invariant/responsibility), routes to existing
-owning campaigns when one exists, deduplicates by stable fingerprint
-(`area + repo + path + symbol + finding type`), files bounded evidence-backed
-records without mutating code or weakening gates, and stops on scan budget,
-ownership ambiguity, or active conflicting work.
+Read-only pass when no code diff is authorized:
 
-**Finding record** (subject e.g. `[CLEAN][parser] Mixed expression grammar
-responsibilities`): `Area`, `Owner campaign`, `Repository`, `Path / symbols`,
-`Finding type`, `Evidence`, `Why it matters`, `Suggested boundary` *(optional)*,
-`Done when`, `Validation`, `Fingerprint`.
-
-Route to the repo's existing tracker: **Campaign deferred register** (valid,
-not ready), **Task / issue** (bounded cleanup), **Owner question** (scope or
-ownership call), or **Note / summary** (advisory). Lifecycle:
-`discovered → deferred → queued → in progress → resolved` (or
-`invalidated / superseded`).
+1. Check active open issues and PRs (`gh issue list`, `gh pr list`) to avoid
+   duplicating tracked work or colliding with active PRs.
+2. Scan a bounded module/subsystem for concrete structural evidence (mixed
+   responsibilities, opaque dispatch, repeated policy, oversized orchestration,
+   boundary leakage, change-impeding control flow — never size-only suspicion).
+3. Deduplicate against open issues using a stable fingerprint
+   (`area + repo + path + symbol + finding type`).
+4. File concise, evidence-backed GitHub issues (`gh issue create`) using
+   subjects like `[CLEAN][parser] Mixed expression grammar responsibilities`,
+   applying the repo's appropriate labels from `gh label list`. Include: `Area`,
+   `Path / symbols`, `Evidence`, `Why it matters`, `Suggested boundary`
+   *(optional)*, `Done when`, `Validation`, and `Fingerprint`.
+5. Stop on scan budget, ownership ambiguity (file/ask owner), or active
+   conflicting PRs. Never edit code or weaken gates.
 
 ### Rust Structural Census
 
@@ -109,8 +104,7 @@ Reports file/function size, nested-brace depth, large block closures, large
 braced match arms, and module-charter coverage (excludes test/fixture/bench/
 example paths unless `--include-tests`; inline `#[cfg(test)]` stays with its
 file). Lexical and approximate around macros — inspect every ranked symbol
-before filing. Thresholds are review triggers, not budgets or verdicts; keep
-separate from churn scores.
+before filing. Thresholds are review triggers, not budgets or verdicts.
 
 ## Favor vs Avoid
 

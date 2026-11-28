@@ -1,4 +1,4 @@
 interface:
   display_name: "Auditor"
-  short_description: "Rigorous code and integration audits"
-  default_prompt: "Use $auditor to audit the given change, account for the full review surface, validate by risk, and return a calibrated verdict with evidence."
+  short_description: "Pre-merge PR audits and post-merge holistic main audits"
+  default_prompt: "Use $auditor to run a read-only audit on the given PR, merged PR, or commit range: verify against linked issues and rulings, check test integrity, and post a terse COMMENT review or sanitized follow-up issues."

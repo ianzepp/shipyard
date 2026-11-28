@@ -1,74 +1,44 @@
 # Factory and Delivery Bridge
 
-`big-bang` decides *where* the work should go; `goal-forge` locks one
-repo-grounded goal; `delivery` compiles one branch into an implementation spec;
-`factory` supervises multi-phase execution. Keep that boundary explicit and
-never write application code or scaffold a repo while in `big-bang`.
-
-## Patterns to Borrow Inside Big Bang
-
-- **From `delivery`:** `interpreted problem`, `normalized spec`
-  (facts/assumptions/constraints/open questions), `artifact flow`
-  (producer/consumer), lightweight `milestone graph`, `checkpoint target`,
-  `gate criteria`, and `decision ledger`. Avoid fake precision on speculative
-  branches.
-- **From `factory`:** durable `Big Bang Ledger` in the workspace (survives
-  compaction), one branch/question at a time, completed/active/pending branches,
-  provisional momentum, promotion triggers. Supervision here governs ideation,
-  not code execution.
+`big-bang` decides *where* to go (in local scratch docs); `goal-forge` files one
+grounded GitHub goal issue; `campaign` files an epic tracking issue; `delivery`
+posts a terse repo-aware implementation plan on an issue; `factory` turns an
+issue into a reviewed PR. Never write code or file speculative GitHub issues
+while still exploring in `big-bang`.
 
 ## Promotion Rules
 
 | Next move | When |
 | --- | --- |
-| **Stay in `big-bang`** | Branch choice unclear; pressure tests missing; next step is research/narrative/shaping; handoff would fake certainty; branch point can be explored provisionally |
-| **Promote to `goal-forge`** | One branch is chosen (or ready for approval), but repo architecture, first milestone, and acceptance criteria still need grounding in one `GOAL.md` |
-| **Promote to `delivery`** | Branch is chosen/ready for approval, acceptance criteria can be stated, and further detail in `big-bang` would invite accidental scaffolding |
-| **Promote to `factory`** | User wants autonomous multi-phase execution, phase list is durable, checkpoints are clear, and workflow is settled or left to factory intake ([factory's Workflow](../../factory/SKILL.md#workflow)) |
+| **Stay in `big-bang`** | Branch choice unclear; pressure tests missing; next step is research/shaping; branch point can be explored provisionally |
+| **Promote to `goal-forge`** | One branch is chosen (or ready for approval) and needs a grounded GitHub goal issue (`#<n>`) |
+| **Promote to `campaign`** | Exploration exposed multiple coupled tracks that need an epic issue linking ordered child issues |
+| **Promote to `delivery`** | A GitHub goal issue already exists (or is filed at handoff) and needs a repo-aware implementation plan comment |
+| **Promote to `factory`** | An execution-ready GitHub issue (or epic) exists and the user wants implementation PRs |
 
 ## Handoff Packets
 
-### Goal-Forge Handoff
+### Goal-Forge / Campaign Handoff
 
 ```markdown
-## Goal-Forge Handoff
+## Issue Handoff
 Chosen branch:
 Why this branch:
-Evidence (artifacts, files, data, user statements):
+Evidence (local docs, files, data, user statements):
 Rejected or parked branches:
 Known constraints and non-goals:
+Single goal issue or multi-track campaign:
 Open decisions:
 ```
 
-### Delivery Handoff
+### Delivery / Factory Handoff
 
 ```markdown
-## Delivery Handoff
-Selected branch:
-Why this branch:
-Interpreted problem:
-Normalized spec:
-Known constraints:
-Required repo or workspace context:
-Suggested milestone graph:
-Checkpoint targets:
-Gate criteria:
-Open questions:
-```
-
-### Factory Handoff
-
-```markdown
-## Factory Handoff
-Phase Set Source:
-Selected Branch:
-Target Workspace:
-Delivery Spec Directory:
-Checkpoint Policy:
-Workflow (how changes are isolated, made durable, integrated):
-Agent Policy:
-Completed Big Bang Artifacts:
-Pending Phases:
-Open Questions:
-Stop Or Escalation Conditions:
+## Delivery / Factory Handoff
+Target Repo:
+Issue / Epic URL (or draft title + Done when to file):
+Selected Branch Rationale:
+Known Constraints & Non-Goals:
+Validation & Gate Expectations:
+Open Questions / Stop Conditions:
 ```

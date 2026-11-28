@@ -1,106 +1,80 @@
 ---
 name: delivery
-description: Turn one bounded but messy unit of work into a durable, repo-aware implementation specification. Use for planning only; use factory when implementation is requested.
+description: Compile one bounded GitHub issue into a terse, repo-aware implementation plan comment with a cold plan review. Planning only; writes no code.
 ---
 
 # Delivery
 
-Compiles one coherent outcome (from a campaign stage or grounded goal, ideally
-`READY` from `goal-check`) into a durable, repo-aware implementation
-specification for `slicer` and `factory`. Planning only: writes only its own
-spec artifact, never product code, and leaves it in place for factory intake to
-record per [factory's Workflow](../factory/SKILL.md#workflow).
+Read-only planning pass for one GitHub issue whose request is clear but whose
+implementation path is not. Inspects live `main`, writes a terse implementation
+plan as a comment on the issue, and runs a fresh cold review of that plan
+before implementation begins. Writes no code and touches no branches.
 
-Use `campaign` first when multiple tracks need one routing contract; skip
-`delivery` for simple already-ready scoped changes.
+Use `campaign` first when multiple tracks need an epic; skip `delivery` when an
+issue is already small and explicit enough for `factory`.
 
 ## Contract
 
-A delivery spec must:
+- Read the full issue thread (`gh issue view <n> --comments`). The latest human
+  `**Ruling:**` comment governs over earlier issue prose or superseded plans.
+- Check every claim against live `main` at commit `<sha>` — cite exact
+  `path:line`, note anything already landed (with SHAs) or stale, and separate
+  verified facts from inference.
+- Choose the right general design, not an expedient hack. Never treat an
+  unruled product/language/API policy change as settled.
+- Preserve every admitted `Done when` item (never silently drop or narrow
+  scope).
 
-- preserve all scope admitted by its input (may split at logical-change
-  boundaries, never narrow a campaign contract; return overly broad/unstable
-  targets for amendment or define a mandatory discovery unit first);
-- resolve requirements against live code, tests, config, history, ownership
-  boundaries, migrations, and deployment shape (docs are claims until verified);
-- separate evidence, inference, and unresolved decisions;
-- produce units starting at a named edit, not more architectural discovery;
-- name dependencies, write scopes, validation, integration gates, and stop
-  conditions;
-- record later revisions explicitly rather than silently rewriting decisions.
+## Step 1: Write the Plan Comment
 
-## Planning Pipeline
+Keep it **terse — air traffic control, not a book** (target ≤ ~500 words;
+fields and one-line bullets, no narrative, no restating the issue). Start with
+`Read at <short-sha>.` and include exactly these sections:
 
-Run in order, feeding each output to the next:
+1. **Ask / On main:** one-line restatement; what already landed (SHAs) or `none`.
+2. **Where:** one bullet per `path:line` and its role in the current path.
+3. **Cause / Design question:** why it fails or what changes (≤ 3 lines).
+4. **Design:** chosen design (1 line); rejected alternatives (1 line each + why).
+5. **Steps:** numbered one-line edits (`file`, `symbol`, change), including
+   behavior tests and any review lenses needed (`consequences`, `correctness`,
+   `red-green`, `poker-face`, `cleanliness` tidy commit).
+6. **Proof:** one bullet per `Done when` item naming the narrow verification
+   command (`cargo test -p ...`, `go test ...`, `pytest ...`, etc.). Flag items
+   local checks cannot prove (hardware, post-merge checks, manual flows).
+7. **Size & Release:** `"one PR"` — or ordered child parts (1 mergeable PR
+   each, with `Done when` and `blocked-by` order) — plus release posture
+   (`release-now` | `release-prep` | `defer-release` | `not-applicable`).
+8. **Operator:** ≤ 3 blocking decisions (each with options + recommendation),
+   or `none`.
 
-1. **Interpret:** intended outcome, requirements, constraints, non-goals,
-   contradictions, unresolved decisions.
-2. **Normalize:** one stable unit description and concrete completion criteria.
-3. **Resolve against repo:** verify live code, tests, config, history,
-   boundaries, migrations, conventions.
-4. **Lower to unit graph:** implementation units, dependencies, integration
-   points.
-5. **Assign implementation work:** per-unit write scope, named edit, done-when,
-   optional narrow sanity check.
-6. **Define checkpoints and gates:** separate unit sanity from integration,
-   suite, migration, release, and external-effect gates.
+Post the plan as a comment on the issue (prefixed with `<!-- plan round:<k> -->`
+if iterating).
 
-## Unit Sizing
+## Step 2: Cold Plan Review
 
-One delivery spec covers one factory phase by default; multi-phase goals get one
-spec (`phase-<n>.md`) and one slice file per phase.
+Review the plan against the issue, `**Ruling:**` comments, and live code using
+an independent subagent when available (otherwise a self-contained cold pass
+reporting `Evaluator mode: self-contained cold pass`):
 
-One implementation unit is one logical change: one behavior family on one
-primary surface (with tests when useful), small enough not to own project-wide
-gates, large enough to outweigh process overhead, and independently integrable
-(or explicitly merge-gated when atomic). Batch homogeneous work into one spec,
-not automatically into one worker. Parallelize only disjoint write surfaces;
-explicitly serialize shared hot modules, migrations, generated outputs, and
-atomic authority shifts.
+- Does it cover every `Done when` item honestly?
+- Are all `path:line` citations and root-cause claims true in live code?
+- Is the design sound and compliant with repo rules (no test weakening, no
+  unruled policy/language changes)?
+- Can a cold implementer execute the steps without guessing?
+- Stay consistent with earlier accepted plan rounds unless newer code or a
+  `**Ruling:**` superseded them.
 
-## Artifact
+Issue one of four verdicts in a terse review comment:
 
-Default path: `docs/goals/<goal-name>/phase-<n>.md` (standalone without a goal:
-`docs/goals/<name>/phase-1.md`; repo convention wins; record path used; ask only
-when destination choice is material).
+| Verdict | Action |
+| --- | --- |
+| **`clear`** | Apply repo's ready label (remove planning label); approved plan governs implementation and PR review (departing silently is blocking; departing with stated code evidence is fine). |
+| **`blocking`** | List exact defects to fix; run another plan round (cap at 3 rounds, then park). |
+| **`split`** | Issue exceeds one PR → invoke [slicer](../slicer/SKILL.md) to create ordered child issues (≤ 6 parts, `blocked-by` edges, `Part of #<n>`) and label the parent as an epic — do not park merely for clerical splitting. |
+| **`needs-operator`** | Genuine human decision required → apply repo's parked/needs-review label, assign human owner, list ≤ 3 decisions with options + recommendation. |
 
-Required sections:
+Defer label mutations if repo instructions state a reconciler owns transitions
+([factory's GitHub Workflow](../factory/SKILL.md#github-workflow)).
 
-1. `Interpreted Unit`
-2. `Normalized Spec`
-3. `Repo-Aware Baseline`
-4. `Unit Graph`
-5. `Implementation Work`
-6. `Checkpoints And Gates`
-7. `Validation`
-8. `Review Lenses` — name which lenses apply (`correctness`, `cleanliness`,
-   `housekeeping` between phases only, `consequences` before risky
-   design/migration, `red-green` for testability/coverage programs, `poker-face`
-   at phase gate) following [factory's Order](../factory/SKILL.md#order).
-   (Ordinary red-first proof is already enforced at slice sign-off.)
-9. `Open Questions`
-
-Express each unit assignment as a short pointer:
-
-```text
-delivery: <spec path>
-unit: <id>
-write_scope: <paths>
-edit: <named seam or behavior>
-done_when: <unit outcome>
-sanity: <optional narrow check>
-```
-
-State the release posture (`release-now`, `release-prep`, `defer-release`, or
-`not-applicable`) with supporting evidence or repo convention.
-
-## Ready
-
-Implementation-ready only when an implementer can begin the named edit without
-rediscovering architecture, every admitted requirement is covered by a mandatory
-unit or gate, dependencies are explicit, and validation proves the outcome.
-
-Next step: [slicer](../slicer/SKILL.md) cuts units into small self-contained
-slices against live code just before implementation. End with a short response
-pointing to the saved spec and listing only blocking open questions; do not
-paste the full spec into chat.
+Finish in chat with a short pointer to the issue comment, verdict, and any
+blocking operator decision — never paste the full plan into chat.

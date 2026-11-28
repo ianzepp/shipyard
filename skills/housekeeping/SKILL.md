@@ -5,26 +5,21 @@ description: "Full repository maintenance cycle at major inflection points: mech
 
 # Housekeeping
 
-Full maintenance cycle for **major inflection points** (between
-[factory](../factory/SKILL.md#order) phases, at [closeout](../factory/SKILL.md#closeout)
-before the goal-completion audit, large multi-feature merges, or explicit user
-request — not after every routine change).
+Full maintenance cycle for **major inflection points** (between major feature
+PRs, before a release, after large merges, or on explicit user request — never
+mixed into a feature PR).
 
 **Preconditions and boundaries:**
 
-- Run only when **no slice is in progress** on a **clean tree** (bookkeeping
-  files excluded: goal, campaign, spec, slice file, ledger, audit report,
-  `.polish-inspected.json`). Inside factory, default scope is paths the goal
-  changed unless asked for more.
-- Obey factory's [workflow](../factory/SKILL.md#workflow) and git safety rule
-  (never destroy foreign work, rewrite accepted/shared history, or force-push;
-  Step 1.1 uses `pull --ff-only` only when an upstream is tracked and the user
-  wants it). In committing workflows, committing after each tree-changing step
-  is recommended, not required.
-- In-phase structural cleanup is a factory tidy slice (`cleanliness`); deeper
-  per-file test/code quality is `polish`; README/doc truth passes are separate
-  tasks. Never use housekeeping to sneak product refactors or clear a massive
-  lint backlog.
+- Run on a **clean tree** in a dedicated maintenance branch/PR (never while
+  feature work is uncommitted).
+- Obey factory's [git safety rule](../factory/SKILL.md#github-workflow) (never
+  destroy foreign work, rewrite shared history, or force-push; Step 1.1 uses
+  `pull --ff-only` only when an upstream is tracked and the user wants it).
+  Commit after each tree-changing step.
+- In-PR structural cleanup is a tidy commit (`cleanliness`); deeper per-file
+  test/code quality is `polish`; README/doc truth passes are separate issues.
+  Never sneak product refactors or a massive lint backlog into housekeeping.
 
 Dependency and lockfile rules:
 [references/dependency-policy.md](references/dependency-policy.md).
@@ -35,12 +30,12 @@ Run in order. Stop on red mechanical builds — **never skip to hygiene on a red
 build**, and where Step 2 applies, **never count or ratchet over unmigrated
 inline tests** (they produce false production violations).
 
-| # | Step | Action | Suggested commit *(committing workflows)* |
+| # | Step | Action | Suggested commit |
 | --- | --- | --- | --- |
 | 1 | **Mechanical block** | Refresh → orient → verify env → lint `--fix` → build/check → format → named generator → report. **Never runs tests.** | `chore: lint --fix` / `style: format` / `chore: regenerate` |
 | 2 | **Test-boundary hygiene** | *(Only when repo convention is separate test files or user asks; else skip and note)* Move inline tests verbatim to dedicated test files; leave thin wiring only; verify relevant tests; add structural guard | `test: extract inline tests to dedicated files` |
 | 3 | **Banned-pattern ratchet** | Run production-only hygiene ratchet; reduce violations; lower budgets (never raise) | `chore: reduce hygiene debt` / `test: add hygiene ratchet` |
-| 4 | **Completion report** | Aggregate mechanical, hygiene, commits/paths, narrow test runs, and deferred items | — |
+| 4 | **PR summary** | Concise PR description aggregating mechanical, hygiene, commits, narrow tests run, and filed follow-up issues | — |
 
 ## Global Rules
 
@@ -62,10 +57,9 @@ no test-filter field). **Step 1 never runs tests** (no full suites, no filters,
 no `cargo test`/`pytest`/`go test`).
 
 1. **1.1 Refresh:** verify `git rev-parse --show-toplevel` matches root; run
-   `git status --short --branch`. Dirt outside freeze (bookkeeping excluded) →
-   list and **stop**. Unapproved dirt inside freeze → **stop**. If clean and
-   workflow tracks upstream and user wants refresh: `git fetch && git pull
-   --ff-only` (diverge/fail → **stop**). Record starting `HEAD`.
+   `git status --short --branch`. Unapproved dirt → list and **stop**. If clean
+   and user wants refresh: `git fetch && git pull --ff-only` (diverge/fail →
+   **stop**). Record starting `HEAD`.
 2. **1.2 Orient:** read manifests (`Cargo.toml`, `package.json`, `go.mod`,
    `pyproject.toml`) and list the local fmt, lint `--fix`, and build/check
    commands in one short line.
@@ -87,8 +81,8 @@ no `cargo test`/`pytest`/`go test`).
 7. **1.7 Generated outputs:** run only if the task names a repo-native
    generator; touch only tracked outputs it owns (no surprise lockfile edits).
 8. **1.8 Report:** scope, start/end `HEAD`, exact commands + pass/fail,
-   commits (or changed paths), touched files, residuals, `Tests: not run`, and
-   explicit `Not claimed` (product correctness, any test results, doc truth).
+   commits, touched files, residuals, `Tests: not run`, and explicit
+   `Not claimed` (product correctness, any test results, doc truth).
 
 **Tiny Fix Rule:** allowed during Step 1 *only* when all four hold: (1) error
 is inside frozen paths, (2) fix is purely mechanical (fmt artifact, missing
@@ -127,16 +121,16 @@ the matching reference: [hygiene-rs](references/hygiene-rs.md),
 - **Ratchet exists:** run it → if Step 2 applies and inline tests exist in
   production files, finish Step 2 first → reduce production violations (never
   raise a budget) → lower the budget constant to match.
-- **Source file size:** flag production files ~1000+ lines only when a natural
-  split helps (not test files or intentional dispatchers).
+- **Source file size:** flag production files ~1000+ lines as follow-up issues
+  only when a natural split helps (not test files or intentional dispatchers).
 
-## Step 4: Completion Report
+## Step 4: PR Summary
 
-Report: Mechanical summary (1.8), Hygiene results (extractions, structural
-guard, ratchet budgets before → after), Commits (count + short hashes, or
-changed paths), Final build + narrow tests run, Changes by category (`format`,
-`lint`, `generated`, `test-boundary`, `hygiene-ratchet`), Dependency/lockfile
-notes, and Deferred follow-ups.
+Include in the maintenance PR description: Mechanical summary (1.8), Hygiene
+results (extractions, structural guard, ratchet budgets before → after),
+Commits, Final build + narrow tests run, Changes by category (`format`, `lint`,
+`generated`, `test-boundary`, `hygiene-ratchet`), Dependency/lockfile notes,
+and any filed follow-up issues.
 
 ## Anti-Patterns
 

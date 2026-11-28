@@ -1,4 +1,4 @@
 interface:
   display_name: "Goal Check"
-  short_description: "Verify whether a goal is ready for implementation"
-  default_prompt: "Use $goal-check to review this goal document or document packet for implementation readiness, then return READY, NOT READY, or NEEDS FURTHER REVIEW."
+  short_description: "Triage and verify whether a GitHub issue is ready"
+  default_prompt: "Use $goal-check to check this GitHub issue against live main, git history, and open issues, post a terse verdict comment, and apply the appropriate repo label or park for human input."

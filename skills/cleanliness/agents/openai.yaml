@@ -1,4 +1,4 @@
 interface:
   display_name: "Cleanliness"
-  short_description: "Manage code shape and complexity"
-  default_prompt: "Use $cleanliness to review this implementation for managed complexity before the work is accepted."
+  short_description: "Manage code shape in PR tidy commits or scan to file GitHub issues"
+  default_prompt: "Use $cleanliness to reshape changed code for maintainability without changing behavior, or run a read-only scan that deduplicates and files concise GitHub issues."

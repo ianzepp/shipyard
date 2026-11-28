@@ -1,4 +1,4 @@
 interface:
   display_name: "Poker Face"
-  short_description: "Cold-audit completed work against the original plan"
-  default_prompt: "Use $poker-face to cold-audit completed work against the original plan: reconstruct the requirement checklist, inspect live repo evidence, classify high/medium/low misses, and route blocking misses to rework."
+  short_description: "Cold-audit a PR against its linked GitHub issue, rulings, and plan"
+  default_prompt: "Use $poker-face to cold-audit a PR against its linked GitHub issue, human Ruling comments, and approved plan: verify every Done when item against live code, post a terse verdict comment, and route misses to rework."

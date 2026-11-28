@@ -1,4 +1,4 @@
 interface:
   display_name: "Factory"
-  short_description: "Run goal-to-closeout factory loops with planning, verification, and review"
-  default_prompt: "Use $factory to execute a grounded goal phase by phase through delivery, slicing, slice sign-off, phase gates, polish, due audits, and closeout per the repo workflow."
+  short_description: "Execute a GitHub issue through branch, PR, gate, polish, and closeout"
+  default_prompt: "Use $factory to take a grounded GitHub issue through planning/slicing, signed-off commits on a PR branch, Done-when verification, PR gate (CI, poker-face, review), polish, due audit, and ready-for-review closeout."

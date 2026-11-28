@@ -1,4 +1,4 @@
 interface:
   display_name: "Slicer"
-  short_description: "Cut an approved plan into small, disjoint, self-contained slices"
-  default_prompt: "Use $slicer to re-read live code and cut one approved plan into self-contained slices with disjoint write scopes, tests, red_first flags, dependencies, and a final tidy slice; write no code."
+  short_description: "Split oversized issues into child issues or cut a PR into commit slices"
+  default_prompt: "Use $slicer to split an oversized GitHub issue into ordered child issues (one PR each) or cut one PR-sized issue into ordered commit slices with exact write scopes, red_first flags, and a tidy commit; write no code."

@@ -1,180 +1,94 @@
 ---
 name: slicer
-description: Cut an approved plan (a delivery spec, a factory phase, or a settled issue) into small self-contained implementation slices with exact write scopes and a dependency graph. Also re-cuts work after a failed review or check (rework) and replaces a slice that failed sign-off twice or proved larger than its brief (split). Use between delivery and implementation, or when factory needs bounded worker assignments. Planning only; writes no code.
+description: Split oversized GitHub issues into ordered child issues (one PR each), cut one PR-sized issue into ordered commit slices with exact write scopes, or cut rework slices from blocking PR reviews or CI failures. Planning only; writes no code.
 ---
 
 # Slicer
 
-Cuts an approved plan into **slices**: small, self-contained changes an
-implementer can finish from the brief alone, in parallel where write scopes
-allow. Re-reads live code before cutting; never plans, judges the plan, or
-writes product code.
+Decomposes approved work against live code without writing product code. Operates
+at two coarse levels:
 
-Flow: `campaign → delivery → slicer → factory → review → (rework via slicer)`.
+1. **Issue split (`split-issue`):** splits an issue that exceeds one PR into
+   ordered child issues (`gh issue create`, ≤ 6 parts, each 1 mergeable PR with
+   `Part of #<n>` and `blocked-by` edges) and labels the parent as an epic.
+2. **PR slice plan (`slice`):** cuts one PR-sized issue/plan into small,
+   ordered commit slices (recorded as a terse comment on the issue or in the PR
+   description — never as a repo markdown file).
 
-Use `delivery` first when the outcome is not yet specified; skip `slicer` when
-the entire change is already one slice.
+Flow: `campaign (epic) → delivery (plan) → slicer (split / slice plan) → factory (PR) → review → (rework via slicer)`.
 
-## Units, Phases, and Slices
-
-- **Delivery unit:** one logical change.
-- **Factory phase:** unit of verification (one spec and one slice file per phase
-  by default).
-- **Slice:** unit of implementation inside a phase.
-
-Slices cut the plan and never widen it. Factory owns slice sign-off,
-verification, review, and the [workflow](../factory/SKILL.md#workflow). A slice
-is **accepted** when it passes
-[slice sign-off](../factory/references/loop.md#running-a-slice-list) and becomes
-durable per the workflow; `deps` wait for `accepted`.
+Skip `slicer` when an issue is already one clean commit.
 
 ## Modes
 
-Each request runs one mode over one plan:
-
-- **Slice:** cut the full remaining plan from the spec, target repos, and size
-  target.
-- **Rework:** cut repair or replacement slices from one or more of:
-  - **(a)** review findings and failing check output (given accepted slices);
-  - **(b)** a `blocked-scope` report (slice, requested paths, reason, and
-    current write scopes in the run);
-  - **(c)** an out-of-slice follow-up reported by an implementer (slice inside
-    this plan or escalate as new intake);
-  - **(d)** the user's recorded ruling after `NEEDS FURTHER REVIEW` (in the
-    phase Checkpoint of the ledger) — settles the design for that finding; quote
-    its exact words in the slice briefs.
-
-  Inputs (b) and (c) come from factory's slice runner. A **repair phase**
-  (rework of a `block_ship` audit or a residual fixed now) is also a rework cut,
-  written to its own `repair-<n>.slices.md` file. Emit replacement slices
-  (`<old id>.<n>`, taking over the old slice's non-accepted deps) or extra
-  slices (`<prefix>-<n>`, unused ids). Never re-cut accepted work or widen the
-  plan.
-- **Split:** triggered when a slice fails sign-off twice or the implementer
-  reports it exceeds its brief. Replace it with 2–4 smaller slices
-  (`<old id>.1`, `<old id>.2`, …) in the same repo that inherit its non-accepted
-  deps and replace it in downstream `deps`. **One level only:** a replacement
-  slice hitting the split trigger escalates instead of splitting again.
+- **Split issue (`split-issue`):** input is an oversized issue (often from
+  `delivery`'s `split` verdict). Create ≤ 6 ordered child issues (bigger scopes
+  split into ≤ 6 coarser children that may split again). Each child gets: clear
+  title, `Part of #<parent>`, `blocked-by #<m>` if ordered, concrete `Done when`
+  items, and the relevant steps from the plan. Apply the repo's appropriate
+  epic label to the parent and ready/plan labels to children per
+  [factory's GitHub Workflow](../factory/SKILL.md#github-workflow).
+- **Slice (`slice`):** cut one PR-sized issue into ordered commits (5–10 min
+  each by default) with exact `write_scope`, `deps`, `red_first`, and a final
+  tidy commit (`cleanliness`, no behavior change) unless docs-only.
+- **Rework (`rework`):** turn blocking PR review findings, failing CI, a
+  `blocked-scope` report, an out-of-slice follow-up, or a human `**Ruling:**`
+  comment (quoted verbatim in the brief) into targeted rework slices on the PR
+  branch. Never re-cut already-accepted commits or widen the issue.
+- **Split slice (`split`):** when one slice fails sign-off twice or exceeds its
+  brief, replace it with 2–4 smaller slices (`<old id>.1`, `<old id>.2`, …)
+  inheriting only non-accepted `deps`. **One level only:** a replacement slice
+  hitting the trigger again escalates/parks.
 
 ## Check the Code First
 
-Read project instructions (`AGENTS.md`, `CLAUDE.md`, `README.md`) once; every
-brief must obey them. Re-read live code before cutting because paths, line
-numbers, and symbols drift. Omit already-delivered plan items and note them in
-one line under `Notes`. If the plan and code disagree in a way code cannot
-settle, escalate.
+Read `AGENTS.md` / `CLAUDE.md` once and re-read live `main` (or the PR branch)
+before cutting. Omit items already landed on `main` (note SHAs in one line).
+Escalate/park if the issue and live code disagree in a way code cannot settle.
 
 ## Scope Rules
 
-- **Size:** default 5–10 minutes for a mid-level implementer (or the project's
-  target) — e.g. one defect + test or one mechanical edit across 1–2 files. When
-  in doubt, cut smaller and chain with `deps`.
-- **Disjoint parallel scopes:** parallel slices share no file; chain overlapping
-  slices via `deps` or merge them.
-- **Renames travel with call sites:** never split a rename into "add new name" +
-  "switch callers later" or leave aliases. If large, make the rename its own
-  early slice and chain dependents after it.
-- **Foundation first, wide fan-out:** put shared types, skeletons, new imported
-  files, and registry hooks in an early slice or short chain; keep the longest
-  chain as short as the plan allows.
-- **Hot shared files:** edit once in the foundation (with hook points) or chain
-  in a fixed order; never let siblings race on registries, dispatchers, or CLI
-  tables.
-- **Respect file size limits:** when an edit would breach a project file-size
-  limit, place new logic in a new file within `write_scope` and add only the
-  wiring line to the existing file.
-- **Reachable symbols:** everything a slice calls must be visible/exported; put
-  visibility edits in the slice (if uncontested) or foundation.
-- **Tests travel with code:** include test files in `write_scope` per repo
-  layout. Any test-free slice must justify why in its brief.
-- **Tidy slice last:** every phase cut ends with `<prefix>-tidy` (see
-  [The Tidy Slice](#the-tidy-slice)).
+- **Size:** 5–10 minutes per commit slice (or repo target); 1 cohesive mergeable
+  PR per child issue.
+- **Disjoint parallel scopes:** parallel slices share no file; chain shared
+  files with `deps` or merge them.
+- **Renames travel with call sites:** never split a rename into "add new name"
+  and "switch callers later" or leave stale aliases.
+- **Foundation first, wide fan-out:** shared types, skeletons, and hot shared
+  files (registries, dispatchers, CLI tables) go in an early foundation slice
+  or fixed order.
+- **Respect file size limits & visibility:** keep edits under project file-size
+  limits (new helper file in `write_scope` + wiring line) and ensure all called
+  symbols are visible/exported.
+- **Tests travel with code:** include test files in `write_scope`; justify any
+  test-free slice in its brief.
+- **Tidy slice last:** every multi-slice PR touching source files ends with
+  `<prefix>-tidy` (`deps`: all other slices, `red_first: no`, `write_scope`:
+  union of changed files + new helper files under same dirs; applies
+  [cleanliness](../cleanliness/SKILL.md) with zero behavior change). Omit for
+  docs-only PRs and repair-only rework.
 - **Single-repo slices:** no cross-repo `deps` (cross-repo release ordering is
-  an escalation, not a slice edge).
+  a separate issue/milestone edge, not a slice edge).
 
-## Slice Fields
+## Slice Fields and Brief
 
-- `id`: `<prefix>-<n>` for slice-mode and extra rework slices; `<old id>.<n>`
-  for rework replacements and splits; `repair<n>-<k>` for repair phases.
-- `title`: under 100 characters.
-- `repo`: only when the plan spans multiple repositories.
-- `write_scope`: exact files (including tests and regenerated outputs, naming
-  the generator command in the brief); directory only when files cannot be known.
-- `deps`: slice ids that must be accepted first (`none` if none). Acyclic. In
-  rework and split, omit any slice that is already accepted (it is already in
-  the tree).
-- `red_first`: `yes` for new behavior or bug fixes; `no` for mechanical edits,
-  renames, docs, and `<prefix>-tidy`.
-- `status`: slicer writes `pending`; factory updates it per
-  [factory's Workflow](../factory/SKILL.md#workflow). Status lives only in the
-  slice file.
-- `brief`: self-contained plain paragraphs (below).
-
-## The Tidy Slice
-
-Every phase cut ends with `<prefix>-tidy` (`deps`: every other slice in the cut;
-`red_first: no`; `write_scope`: union of the other slices' write scopes plus new
-files under the same directories for extracted helpers).
-
-Its brief applies [cleanliness](../cleanliness/SKILL.md) with **no behavior
-change** (may restructure tests without altering assertions; adds no new tests),
-names the narrow check, requires existing tests to pass unchanged, and directs
-any discovered behavior bug to a rework follow-up rather than an edit. If
-nothing needs changing, status becomes `accepted -` ("no changes").
-
-Omit `<prefix>-tidy` only for docs-only phases (explain in `Notes`) and repair
-phases. Rework/split cuts add no new tidy slice; if `<prefix>-tidy` is not yet
-accepted, add the new slices to its `deps` and note it.
-
-## The Brief
-
-The implementer never sees the full plan. Every brief must:
-
-- name exact files, functions, and current line numbers;
-- state what is wrong (with a concrete failing input) or what is missing, and
-  what to change;
-- name the test to add and what it asserts (stable error type, code, or
-  observable result — never prose message text);
-- state `red_first`, and when `yes`, the exact failure reason expected before
-  the change (and, for brand-new modules, instruct stubbing the interface first
-  so the test fails on behavior rather than missing import);
-- quote any settled decision or user ruling verbatim;
-- list binding rules from project instructions;
-- name the narrow build/test check (advice while coding; enforced at sign-off);
-- end with the scope rule: edit only `write_scope` (otherwise change nothing and
-  report `blocked-scope` with paths and reason); report outside work as a
-  follow-up; never destroy foreign work or rewrite accepted/shared history.
+Keep the slice plan terse (see [references/format.md](references/format.md)):
+each slice lists `id`, `title`, `write_scope`, `deps` (acyclic; omit already
+committed slices), `red_first` (`yes` for new behavior/bug fixes; `no` for
+mechanical edits, renames, docs, tidy), and a brief naming exact `path:line`,
+failing input or requirement, change, assertion target (behavior/type/code,
+never prose text), expected pre-fix failure reason when `red_first: yes`
+(instructing interface stubbing for brand-new modules), narrow check, any
+quoted `**Ruling:**`, and the strict `write_scope` rule.
 
 ## Escalate
 
-Stop and return to the plan owner (spec, campaign, or user) instead of slicing
-when:
+Stop and park/return to the issue owner instead of slicing when:
 
-- plan and code disagree and code cannot settle it;
+- issue/plan and live code contradict irreconcilably;
 - a cross-repo dependency is required;
-- work cannot fit the size target;
-- rework requires a design choice the plan did not settle (input (d) is settled
-  by the user's ruling);
-- rework has nothing left to cut;
-- split targets a slice already created by a split.
+- rework demands an unruled design change (a `**Ruling:**` comment settles it);
+- a split-slice replacement hits the split trigger again.
 
-Never return an empty slice list to skip work. State what disagrees and the
-decision needed.
-
-## Output and Ready
-
-Save next to the plan: default `docs/goals/<goal-name>/phase-<n>.slices.md`
-(`repair-<n>.slices.md` for repair phases; repo convention wins; record path in
-header). Append rework/split cuts as new sections; never rewrite accepted
-slices. Leave the file in place for factory intake to record per
-[factory's Workflow](../factory/SKILL.md#workflow). See
-[references/format.md](references/format.md) for layout and examples.
-
-Ready only when: every remaining plan item is in exactly one slice (or noted
-already delivered); parallel slices share no file; `deps` are acyclic with
-minimal longest chain; every brief cites live checkout code; every slice sets
-`red_first` and carries a test (or justifies none); and slice-mode cuts end with
-`<prefix>-tidy` (or note why not).
-
-Finish with a short summary: slice-file path, slice count, longest chain, and
-any escalation. Do not paste the slice list into chat.
+Never return an empty slice list to skip work. Post the terse slice plan (or
+child issue links) on the issue/PR and keep chat output to a one-line summary.
