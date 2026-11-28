@@ -5,89 +5,66 @@ description: Turn one bounded but messy unit of work into a durable, repo-aware 
 
 # Delivery
 
-Delivery compiles one coherent outcome into a specification that `factory` can
-execute. It inspects and plans, but does not implement, verify product behavior,
-change product code, or run the factory lifecycle. It writes only its own spec
-artifact and leaves it in place. Factory intake records it per the workflow
-(see factory [Workflow](../factory/SKILL.md#workflow)).
+Compiles one coherent outcome (from a campaign stage or grounded goal, ideally
+`READY` from `goal-check`) into a durable, repo-aware implementation
+specification for `slicer` and `factory`. Planning only: writes only its own
+spec artifact, never product code, and leaves it in place for factory intake to
+record per [factory's Workflow](../factory/SKILL.md#workflow).
 
-Use `campaign` first when several tracks need one routing contract. Skip
-delivery when the work is already implementation-ready and the user wants a
-simple scoped change rather than a planned factory run.
+Use `campaign` first when multiple tracks need one routing contract; skip
+`delivery` for simple already-ready scoped changes.
 
 ## Contract
 
-A delivery specification must:
+A delivery spec must:
 
-- preserve all scope admitted by its input: a campaign stage or a goal
-  artifact (`goal-forge` output, ideally `READY` from `goal-check`);
-- resolve requirements against the live repository;
+- preserve all scope admitted by its input (may split at logical-change
+  boundaries, never narrow a campaign contract; return overly broad/unstable
+  targets for amendment or define a mandatory discovery unit first);
+- resolve requirements against live code, tests, config, history, ownership
+  boundaries, migrations, and deployment shape (docs are claims until verified);
 - separate evidence, inference, and unresolved decisions;
-- identify implementation units that start with a named edit rather than more
-  architectural discovery;
+- produce units starting at a named edit, not more architectural discovery;
 - name dependencies, write scopes, validation, integration gates, and stop
   conditions;
-- remain useful across compaction and handoff.
-
-Delivery may sequence or split work at a concrete logical-change boundary. It
-may not narrow the campaign contract. If the target is too broad or unstable
-to lower honestly, return it for campaign amendment or define a mandatory
-discovery unit followed by explicit successors.
+- record later revisions explicitly rather than silently rewriting decisions.
 
 ## Planning Pipeline
 
-Run these steps in order and preserve each step's output for the next:
+Run in order, feeding each output to the next:
 
-1. **Interpret.** Identify the intended outcome, explicit requirements,
-   constraints, non-goals, contradictions, and unresolved decisions.
-2. **Normalize.** Produce one stable unit description and concrete completion
-   conditions.
-3. **Resolve against the repo.** Inspect current code, tests, configuration,
-   history, ownership boundaries, migrations, deployment shape, and relevant
-   conventions. Treat docs as claims until corroborated.
-4. **Lower to a unit graph.** Define implementation units, dependencies, and
-   integration points.
-5. **Assign implementation work.** Give each unit a bounded write scope,
-   named edit, done-when condition, and narrow sanity check when useful.
-6. **Define checkpoints and gates.** Separate unit sanity from integration,
-   suite, migration, release, or external-effect gates.
-
-Record later revisions explicitly instead of silently rewriting earlier
-decisions.
+1. **Interpret:** intended outcome, requirements, constraints, non-goals,
+   contradictions, unresolved decisions.
+2. **Normalize:** one stable unit description and concrete completion criteria.
+3. **Resolve against repo:** verify live code, tests, config, history,
+   boundaries, migrations, conventions.
+4. **Lower to unit graph:** implementation units, dependencies, integration
+   points.
+5. **Assign implementation work:** per-unit write scope, named edit, done-when,
+   optional narrow sanity check.
+6. **Define checkpoints and gates:** separate unit sanity from integration,
+   suite, migration, release, and external-effect gates.
 
 ## Unit Sizing
 
-Keep one specification for one coherent outcome, and by default one
-specification for one factory phase. That outcome may require many
-implementation units. A goal that needs several phases gets one spec (and one
-slice file) per phase.
+One delivery spec covers one factory phase by default; multi-phase goals get one
+spec (`phase-<n>.md`) and one slice file per phase.
 
-One implementation unit is one logical change:
-
-- one behavior family on one primary surface, with matching tests when useful;
-- small enough to implement and verify without owning project-wide gates;
-- large enough that its process overhead does not exceed the change;
-- independently integrable, or paired with an explicit merge gate when atomic
-  landing is required.
-
-Do not put a clean break, all callers, all documentation, and the full suite on
-one implementer. Do not create five-line units whose task descriptions are
-larger than their code. Batch homogeneous work into the same specification, not
-automatically into the same worker.
-
-Prefer parallel work only when write surfaces and dependencies are genuinely
-disjoint. Shared hot modules, migrations, generated artifacts, and atomic
-authority changes need an explicit serialization or integration plan.
+One implementation unit is one logical change: one behavior family on one
+primary surface (with tests when useful), small enough not to own project-wide
+gates, large enough to outweigh process overhead, and independently integrable
+(or explicitly merge-gated when atomic). Batch homogeneous work into one spec,
+not automatically into one worker. Parallelize only disjoint write surfaces;
+explicitly serialize shared hot modules, migrations, generated outputs, and
+atomic authority shifts.
 
 ## Artifact
 
-Save the result before implementation. Use the repo's own plans or docs
-convention. By default, for a goal, write `docs/goals/<goal-name>/phase-<n>.md`
-next to its `GOAL.md` (one spec per phase). For a standalone unit with no goal,
-pick a short kebab-case name and use `docs/goals/<name>/phase-1.md`. Record the
-path used. Ask only when destination choice would be material.
+Default path: `docs/goals/<goal-name>/phase-<n>.md` (standalone without a goal:
+`docs/goals/<name>/phase-1.md`; repo convention wins; record path used; ask only
+when destination choice is material).
 
-Include:
+Required sections:
 
 1. `Interpreted Unit`
 2. `Normalized Spec`
@@ -96,20 +73,14 @@ Include:
 5. `Implementation Work`
 6. `Checkpoints And Gates`
 7. `Validation`
-8. `Review Lenses`
+8. `Review Lenses` — name which lenses apply (`correctness`, `cleanliness`,
+   `housekeeping` between phases only, `consequences` before risky
+   design/migration, `red-green` for testability/coverage programs, `poker-face`
+   at phase gate) following [factory's Order](../factory/SKILL.md#order).
+   (Ordinary red-first proof is already enforced at slice sign-off.)
 9. `Open Questions`
 
-`Review Lenses` names which lens skills the work should run and when:
-[`correctness`](../correctness/SKILL.md), [`cleanliness`](../cleanliness/SKILL.md),
-[`housekeeping`](../housekeeping/SKILL.md) (between phases only),
-[`consequences`](../consequences/SKILL.md) (before risky design or migration
-changes), [`red-green`](../red-green/SKILL.md) (for testability and coverage programs;
-failing-test-first proof for ordinary behavior changes is already enforced at
-slice sign-off), and [`poker-face`](../poker-face/SKILL.md)
-(after implementation, against the promised outcome). Factory's
-[order](../factory/SKILL.md#order) sets the order in which they run.
-
-Each implementation assignment should be expressible as a short pointer:
+Express each unit assignment as a short pointer:
 
 ```text
 delivery: <spec path>
@@ -120,20 +91,16 @@ done_when: <unit outcome>
 sanity: <optional narrow check>
 ```
 
-Name whether completion implies `release-now`, `release-prep`,
-`defer-release`, or `not-applicable`, with the evidence or repository
-convention behind that decision.
+State the release posture (`release-now`, `release-prep`, `defer-release`, or
+`not-applicable`) with supporting evidence or repo convention.
 
 ## Ready
 
-The specification is implementation-ready only when a worker can begin the
-named edit without rediscovering the architecture, every admitted requirement
-remains represented in a mandatory unit or gate, dependencies are explicit,
-and validation honestly proves the intended outcome.
+Implementation-ready only when an implementer can begin the named edit without
+rediscovering architecture, every admitted requirement is covered by a mandatory
+unit or gate, dependencies are explicit, and validation proves the outcome.
 
-Units stay at the logical-change level. The next step is
-[`slicer`](../slicer/SKILL.md): it cuts each unit into small self-contained
-slices against the current code, just before implementation.
-
-Finish with a short response pointing to the saved artifact and naming only
-blocking open questions. Do not paste the full specification into chat.
+Next step: [slicer](../slicer/SKILL.md) cuts units into small self-contained
+slices against live code just before implementation. End with a short response
+pointing to the saved spec and listing only blocking open questions; do not
+paste the full spec into chat.

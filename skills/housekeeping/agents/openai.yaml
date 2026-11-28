@@ -1,4 +1,4 @@
 interface:
-  display_name: "Codebase Housekeeping"
-  short_description: "Run a full project maintenance cycle"
-  default_prompt: "Use $housekeeping to run a full maintenance cycle on this repository."
+  display_name: "Housekeeping"
+  short_description: "Run a full repository maintenance cycle"
+  default_prompt: "Use $housekeeping to run a full inflection-point maintenance cycle: mechanical block (no tests), test-boundary hygiene where applicable, and banned-pattern ratchet."

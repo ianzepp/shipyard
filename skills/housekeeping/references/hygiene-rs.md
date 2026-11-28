@@ -1,73 +1,26 @@
 # Rust Hygiene Ratchet
 
-Use this when a Rust repository does not already have a hygiene-budget test. Install a prebuild ratchet at `tests/hygiene.rs` and wire it into the normal `cargo test` flow.
+Install at `tests/hygiene.rs` so it participates in `cargo test`.
 
 ## Requirements
 
-- Scan production Rust source under `src/`.
-- Exclude test companion files such as `*_test.rs` and `.test.rs`.
-- Encode each smell as a budget constant.
-- Budgets must be monotonic: initialize them to the current production-code count, then only lower them.
-- The failure message must name the exceeded category and the observed count.
+- Scan production Rust source under `src/` (exclude `*_test.rs` and
+  `*.test.rs`).
+- Encode each smell as a monotonic budget constant (initialize to current
+  production count; only lower, never raise).
+- Print `file:line` hits when a budget is exceeded.
+- **Required baselines:** `.unwrap()`, `.expect(`, `panic!(`, `unreachable!(`,
+  `todo!(`, `unimplemented!(`.
+- **Optional extras:** `let _ =`, `.ok()`, `#[allow(dead_code)]`.
+- **Structural test-boundary guard** *(when the repo uses separate test files —
+  see [test-boundary-hygiene.md](test-boundary-hygiene.md))*: forbid inline
+  `#[cfg(test)] mod tests { ... }`, `#[test]`, `#[tokio::test]`, and
+  `#[rstest]` in production files (only path-only `#[cfg(test)] #[path = "..."]
+  mod tests;` is allowed). In repos using idiomatic inline `#[cfg(test)]`
+  modules, omit the structural check and strip `#[cfg(test)]` blocks before
+  counting production budgets.
 
-## Required baseline checks
-
-- `.unwrap()`
-- `.expect(`
-- `panic!(`
-- `unreachable!(`
-- `todo!(`
-- `unimplemented!(`
-
-## Structural checks (test boundary)
-
-See `test-boundary-hygiene.md`. These are required when the repo's convention is separate test files (or the user asks for it). In a repo that keeps idiomatic inline `#[cfg(test)] mod tests { ... }` modules, skip the structural checks below and instead scope the banned-pattern scan to non-test code (strip `#[cfg(test)]` blocks), recording that choice.
-
-- `MAX_INLINE_TEST_MODULES = 0` — no `#[cfg(test)] mod tests { ... }` with inline bodies in `src/**/*.rs` (excluding `*_test.rs` / `*.test.rs`).
-- `MAX_TEST_ATTR_IN_PRODUCTION = 0` — no `#[test]` or `#[tokio::test]` in production files.
-- Allowed production wiring only:
-
-```rust
-#[cfg(test)]
-#[path = "module_test.rs"]
-mod tests;
-```
-
-When scanning banned-pattern budgets (`.unwrap()`, `panic!(`, etc.), count **production
-code only**. Dedicated companion test files are excluded. Where the separate-files
-convention applies, inline test blocks in production files are boundary violations
-— move them out; do not exclude them from the structural ratchet or treat them as
-acceptable production debt.
-
-**Detection helper:**
-
-```rust
-fn production_violations(files: &[SourceFile]) -> Vec<String> {
-    let mut hits = Vec::new();
-    for file in files {
-        if file.content.contains("#[test]") || file.content.contains("#[tokio::test]") {
-            hits.push(format!("{}: contains #[test] in production file", file.path));
-        }
-        if file.content.contains("#[cfg(test)]") && file.content.contains("mod tests {") {
-            hits.push(format!("{}: inline #[cfg(test)] mod tests {{", file.path));
-        }
-    }
-    hits
-}
-```
-
-**Remediation during housekeeping:** extract to `src/<module>_test.rs`, leave path-only
-`mod tests;` in the production file, run `cargo test`, then lower unwrap/panic budgets.
-
-## Optional extra budgets
-
-Add these when the repo already treats them as debt:
-
-- `let _ =` for silent discard
-- `.ok()` for silent error dropping
-- `#[allow(dead_code)]`
-
-## Starter template
+## Starter Template
 
 ```rust
 #![allow(clippy::absurd_extreme_comparisons)]
@@ -81,14 +34,13 @@ const MAX_PANIC: usize = 0;
 const MAX_UNREACHABLE: usize = 0;
 const MAX_TODO: usize = 0;
 const MAX_UNIMPLEMENTED: usize = 0;
+const MAX_INLINE_TEST_MODULES: usize = 0;
+const MAX_TEST_ATTR_IN_PRODUCTION: usize = 0;
 
 struct SourceFile {
     path: String,
     content: String,
 }
-
-const MAX_INLINE_TEST_MODULES: usize = 0;
-const MAX_TEST_ATTR_IN_PRODUCTION: usize = 0;
 
 fn source_files() -> Vec<SourceFile> {
     let mut files = Vec::new();
@@ -97,10 +49,7 @@ fn source_files() -> Vec<SourceFile> {
 }
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<SourceFile>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-
+    let entries = fs::read_dir(dir).unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display()));
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
@@ -110,34 +59,78 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<SourceFile>) {
             if name.ends_with("_test.rs") || name.ends_with(".test.rs") {
                 continue;
             }
-            if let Ok(content) = fs::read_to_string(&path) {
-                out.push(SourceFile {
-                    path: path.to_string_lossy().into_owned(),
-                    content,
-                });
-            }
+            let content = fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            out.push(SourceFile { path: path.to_string_lossy().into_owned(), content });
         }
     }
 }
 
-fn count_in_source(files: &[SourceFile], pattern: &str) -> usize {
-    files.iter()
-        .map(|file| file.content.lines().filter(|line| line.contains(pattern)).count())
-        .sum()
+fn find_hits(files: &[SourceFile], pattern: &str) -> Vec<String> {
+    let mut hits = Vec::new();
+    for file in files {
+        for (idx, line) in file.content.lines().enumerate() {
+            if line.contains(pattern) {
+                hits.push(format!("{}:{}: {}", file.path, idx + 1, line.trim()));
+            }
+        }
+    }
+    hits
+}
+
+fn assert_budget(files: &[SourceFile], pattern: &str, max: usize) {
+    let hits = find_hits(files, pattern);
+    assert!(
+        hits.len() <= max,
+        "{pattern} budget exceeded ({}/{max}):\n{}",
+        hits.len(),
+        hits.join("\n")
+    );
 }
 
 #[test]
-fn unwrap_budget() {
+fn banned_pattern_budgets() {
     let files = source_files();
-    let count = count_in_source(&files, ".unwrap()");
-    assert!(count <= MAX_UNWRAP, ".unwrap() budget exceeded: found {count}, max {MAX_UNWRAP}.");
+    assert_budget(&files, ".unwrap()", MAX_UNWRAP);
+    assert_budget(&files, ".expect(", MAX_EXPECT);
+    assert_budget(&files, "panic!(", MAX_PANIC);
+    assert_budget(&files, "unreachable!(", MAX_UNREACHABLE);
+    assert_budget(&files, "todo!(", MAX_TODO);
+    assert_budget(&files, "unimplemented!(", MAX_UNIMPLEMENTED);
+}
+
+#[test]
+fn test_boundary() {
+    let files = source_files();
+    let mut inline_mods = Vec::new();
+    let mut test_attrs = Vec::new();
+    for file in &files {
+        for (idx, line) in file.content.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.contains("#[test]")
+                || trimmed.contains("#[tokio::test]")
+                || trimmed.contains("#[rstest]")
+            {
+                test_attrs.push(format!("{}:{}: {trimmed}", file.path, idx + 1));
+            }
+            if trimmed.starts_with("mod tests") && trimmed.contains('{') {
+                inline_mods.push(format!("{}:{}: {trimmed}", file.path, idx + 1));
+            }
+        }
+    }
+    assert!(
+        inline_mods.len() <= MAX_INLINE_TEST_MODULES,
+        "inline test modules ({}/{MAX_INLINE_TEST_MODULES}):\n{}",
+        inline_mods.len(),
+        inline_mods.join("\n")
+    );
+    assert!(
+        test_attrs.len() <= MAX_TEST_ATTR_IN_PRODUCTION,
+        "test attrs in production ({}/{MAX_TEST_ATTR_IN_PRODUCTION}):\n{}",
+        test_attrs.len(),
+        test_attrs.join("\n")
+    );
 }
 ```
 
-Mirror that test shape for the other required categories.
-
-## Installation notes
-
-- If the repo already has debt, set each `MAX_*` to the current count rather than forcing zero on day one.
-- Prefer exact substring counts over regex unless the repo needs more precision.
-- Run `cargo test --test hygiene` immediately after adding the file.
+Run `cargo test --test hygiene` immediately after adding the file.

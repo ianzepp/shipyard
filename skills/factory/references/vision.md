@@ -1,57 +1,46 @@
 # Vision
 
-Use this reference inside `factory` before production begins.
+Entry readiness check inside `factory` before [production](production.md).
+Imports and validates the goal boundary without replacing
+[goal-forge](../../goal-forge/SKILL.md); if intent is still fuzzy, route back to
+`goal-forge` instead of inventing requirements.
 
-Vision imports and checks the goal boundary that factory will execute. It does
-not replace [$goal-forge](../../goal-forge/SKILL.md). If the
-goal is still fuzzy, route back to goal-forge instead of inventing missing
-intent.
+## Question
 
-## Purpose
+> Is this goal, roadmap, or vision packet grounded enough for factory execution?
 
-Vision answers one question:
-
-```text
-Is this goal, roadmap, or vision packet grounded enough for factory execution?
-```
-
-Inputs can include:
-
-- `GOAL.md`, PRDs, design docs, roadmap docs, milestone lists, issues, transcripts,
-  or explicit user instructions
-- repo state, tests, generated docs, schemas, logs, or other evidence
-- prior delivery specs or factory ledgers
+Inputs: `GOAL.md`, PRDs, design/roadmap docs, milestones, issues, transcripts,
+explicit user instructions, repo evidence (code, tests, schemas, logs), and
+prior specs or ledgers.
 
 ## Readiness Check
 
-Extract and record:
+Extract and record in the ledger:
 
-- `Goal Boundary`: what outcome factory is allowed to pursue
-- `Non-goals`: tempting adjacent work to exclude
-- `Ground Truth`: files, docs, commands, data, or explicit user statements used
-- `Invariants`: architecture, product, security, data, compatibility, or ops
-  rules that must remain true
-- `Acceptance Signals`: how completion can be recognized
-- `Stop Conditions`: what should force factory to pause
-- `Initial Production Inputs`: roadmap units, milestones, campaign stages,
-  epics, or first useful implementation targets
+- `Goal Boundary` — outcome factory may pursue
+- `Non-goals` — tempting adjacent work to exclude
+- `Ground Truth` — files, docs, commands, data, or user statements verified
+- `Invariants` — architecture, security, data, compatibility, or ops rules
+- `Acceptance Signals` — how completion is judged
+- `Stop Conditions` — what forces factory to pause
+- `Initial Production Inputs` — roadmap units, milestones, campaign stages, or
+  first targets
 
 Classify gaps:
 
-- `Inferable`: can be resolved from repo evidence or source docs
-- `Blocking`: material product, authority, permission, or acceptance ambiguity
-- `Deferred`: real future work but not needed to begin production
+- `Inferable` — resolvable from repo evidence or source docs
+- `Blocking` — material product, authority, permission, or acceptance ambiguity
+- `Deferred` — real future work not needed to start
 
 ## Gate
 
 Proceed to [production](production.md) only when:
 
-- the goal boundary is clear enough to prevent hidden scope invention
-- at least one production input or first useful milestone exists
-- acceptance signals and stop conditions are concrete enough for review
-- every blocking gap is resolved, or the user has explicitly accepted
-  proceeding with each one named (record them in the ledger)
+- the goal boundary prevents hidden scope invention;
+- at least one production input or first useful milestone exists;
+- acceptance signals and stop conditions are concrete enough for review;
+- every `Blocking` gap is resolved, or the user explicitly accepts proceeding
+  with each named gap recorded in the ledger.
 
-If the goal is not ready, pause and recommend goal-forge with the exact missing
-problem-lock fields. Do not use factory to discover the user's real goal while
-also implementing it.
+Otherwise pause and recommend `goal-forge` with the exact missing problem-lock
+fields. Never use factory to discover the user's goal while implementing it.

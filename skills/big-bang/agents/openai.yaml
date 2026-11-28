@@ -1,4 +1,4 @@
 interface:
   display_name: "Big Bang"
-  short_description: "Explore possible futures through recursive research, analysis, pressure tests, artifacts, and handoffs"
-  default_prompt: "Use $big-bang to take this rough idea through planning, research, analysis, branch pressure-tests, provisional branch choices, recursive artifact loops, and handoff preparation. Do not stop at branch points by default; choose the best one or two branches to explore unless the user must decide. Do not generate code or scaffold a project while in Big Bang, even for software ideas; hand off to $goal-forge, $delivery, or $factory when implementation planning or execution is the next step."
+  short_description: "Explore possible futures through recursive pressure tests, artifacts, and handoffs"
+  default_prompt: "Use $big-bang to expand this rough idea into named branches, pressure tests, provisional choices, durable artifacts, and a handoff read. Keep exploring the top branches unless a human decision is required; never write code or scaffold a repo while in Big Bang."

@@ -1,106 +1,80 @@
 ---
-name: "red-green"
-description: "Drive serious testability and coverage work through red-green loops."
+name: red-green
+description: Drive serious testability and coverage work through red-green loops.
 ---
 
 # Red Green
 
-Push a codebase through an honest test-first tightening cycle: map the test surface, find testability blockers, run a two-wave agent authoring and verification pass, execute tests only after both passes, and loop until failures are correctly assigned.
+Test-first tightening cycle for serious testability and unit-coverage work: map
+the test surface, remove testability blockers, author and independently verify
+tests in two waves, execute tests, and loop until every failure is honestly
+classified and resolved.
 
-Used inside [factory](../factory/SKILL.md) or standalone. Detailed step mechanics: [workflow](references/workflow.md).
+Detailed step mechanics live in [references/workflow.md](references/workflow.md);
+factory-specific wiring lives in
+[red-green-mode](../factory/references/red-green-mode.md).
 
-## When To Use
+## When To Use and Modes
 
-Use when:
+Use for broader/deeper automated unit coverage, logic entangled with state or
+side effects, or aggressive happy/sad/edge unit testing with two-pass
+verification.
 
-- the user wants broader or deeper automated unit coverage
-- logic is entangled with state or side effects
-- you want aggressive happy/sad/edge unit tests with a two-pass agent workflow
-- the goal is a real failing-or-green result, not an unverified patch
+Do not use for a single targeted test or routine new-behavior/bug-fix test
+(already covered by factory's `red_first: yes` slice sign-off), primarily
+UI/E2E/integration work, untestable external setups, or repos too broken to
+separate ambient failures.
 
-Do not use when:
+Choose a mode before auditing:
 
-- the user only wants one targeted test, or the change is a single new behavior or bug fix (factory's red-first sign-off already covers that; red-green is for testability and coverage programs)
-- work is primarily integration, UI, or end-to-end coverage
-- the code cannot be exercised without environment setup outside scope
-- the repo is too unstable to separate test failures from ambient breakage
-
-## Modes
-
-Choose one before the audit:
-
-| Mode | Use when | Boundary |
-| --- | --- | --- |
-| **Broad** | Broad coverage push across a subsystem, package, or part of the repo | Subsystem or package boundary is known |
-| **Incremental** | Bounded change, issue, PR, or local failing surface | Changed files, issue scope, PR diff, or failing surface is known |
+- **Broad:** coverage push across a known subsystem or package.
+- **Incremental:** bounded change, issue, PR diff, or failing surface.
 
 ## Hard Rules
 
 - Complete coverage and decomposition audits before writing tests.
-- When delegation is available: Wave 1 authors tests; Wave 2 verifies; they must not be the same agent for the same surface.
-- Standalone: do not run tests during Wave 1 or Wave 2. Inside factory the waves still decide who authors and who verifies, but the authored tests become slices, accepted per the [workflow](../factory/SKILL.md#workflow), and are run at sign-off (see Inside Factory).
-- Red first: for new behavior or a bug fix, run the new test before the fix and record that it fails for the right reason (the missing behavior or the bug, not a typo or broken setup). A test never seen failing proves nothing. Inside factory this is the slice brief's `red_first: yes` field (see Inside Factory).
-- Without delegation, Wave 2 is a self-contained cold pass: re-read the Wave 1 tests against the implementation contract only, not your authoring notes, and report `Evaluator mode: self-contained cold pass`.
-- Keep agent ownership boundaries explicit so parallel workers do not collide in the same files.
-- Treat decomposition findings as implementation work when they block testability.
-- On failure, classify test bug vs implementation bug vs design blocker. Do not guess.
-- Do not declare success on tests that were never executed.
-- Separate ambient failures from failures introduced by this effort.
+- **Two-wave independence:** Wave 1 authors tests (disjoint ownership); Wave 2
+  verifies them against the contract without verifying its own surface. Without
+  delegation, Wave 2 is a self-contained cold pass (set aside authoring notes
+  and report `Evaluator mode: self-contained cold pass`).
+- **Execution timing:** standalone, do *not* run tests during Wave 1 or Wave 2;
+  execute after both passes. Inside [factory](../factory/SKILL.md), authored
+  tests and testability refactors run as slices and execute at
+  [slice sign-off](../factory/references/loop.md#running-a-slice-list)
+  ([red-green-mode](../factory/references/red-green-mode.md)).
+- **Red first:** for new behavior or bug fixes, run the test before the fix (for
+  new modules, stub the interface first so it fails on behavior, not missing
+  import) and confirm it fails for the stated reason. A test never seen failing
+  proves nothing.
+- Treat testability blockers as real decomposition work.
+- Classify every failure (test bug, implementation bug, design blocker, or
+  ambient baseline) — never guess, never hide ambient failures, never declare
+  success on unexecuted tests.
 
-## Inside Factory
+## Entry Conditions and Artifacts
 
-Red-green inside [factory](../factory/SKILL.md) produces or feeds slices (see [red-green-mode](../factory/references/red-green-mode.md)):
+Establish before starting (stop or mark `BLOCKED` if any is missing/broken):
+named `Target Surface`, intended behavior contract (or known limits), test
+runner and command, and baseline status.
 
-- Authored tests and any testability refactors run as slices (accepted per the [workflow](../factory/SKILL.md#workflow)) through [slice sign-off](../factory/references/loop.md#running-a-slice-list), not as ad-hoc edits.
-- Tests are run at sign-off, never left unexecuted. For a slice whose brief says `red_first: yes`, the runner writes the test, runs it, confirms it fails for the stated reason, records a summary of the failing output in the [ledger](../factory/references/loop.md#ledger-file), and only then lets the implementation change proceed. Sign-off checks that record. When the slice creates a brand-new module, stub the interface first so the test fails on behavior, not on a missing import.
-- Run the narrowest scope that proves the slice; widen at the phase gate and checkpoints, not per slice.
-- Wave 2 without delegation is the same self-contained cold pass, with the `Evaluator mode` line above.
-
-## Entry Conditions
-
-Establish before starting:
-
-- named `Target Surface`
-- intended behavior contract, or limits of what is known
-- test runner and at least one relevant test command
-- baseline status of the target surface (including "unknown because environment is broken")
-
-Stop or mark blocked if: intended behavior is too ambiguous; target surface cannot be named; environment too broken to classify failures; test runner cannot be identified.
-
-## Required Artifacts
-
-Maintain explicitly:
-
-1. `Target Surface`
-2. `Coverage Baseline`
-3. `Testability Findings`
-4. `Wave 1 Ownership Map`
-5. `Wave 2 Audit Notes`
-6. `Failure Ledger`
-7. `Clearance Decision`
+Maintain seven explicit artifacts: `Target Surface`, `Coverage Baseline`,
+`Testability Findings`, `Wave 1 Ownership Map`, `Wave 2 Audit Notes`,
+`Failure Ledger`, and `Clearance Decision`.
 
 ## Workflow
 
-Run the steps in [workflow](references/workflow.md):
-
-1. Audit current test coverage → `Coverage Baseline`
-2. Audit decomposition and testability → `Testability Findings`
+Run [references/workflow.md](references/workflow.md):
+1. Coverage audit → `Coverage Baseline`
+2. Decomposition/testability audit → `Testability Findings`
 3. Wave 1: author aggressive unit tests
-4. Wave 2: verify and repair tests (no test execution)
-5. Run tests → `Failure Ledger`
+4. Wave 2: verify and repair tests (no execution standalone)
+5. Execute tests → `Failure Ledger`
 6. Loop until honestly resolved
 
 ## Clearance Gate
 
-End every run with `Clearance Decision`:
-
 | Decision | Meaning |
 | --- | --- |
-| `CLEARED` | Target surface is honestly covered; new failures resolved or classified |
+| `CLEARED` | Target surface honestly covered (Broad: material improvement across subsystem; Incremental: changed/failing surface covered with no unexplained regression); remaining failures classified |
 | `NOT CLEARED` | Unresolved test, implementation, or testability defects remain in scope |
-| `BLOCKED` | Ambiguity, environment failure, or boundary constraints prevent honest completion |
-
-Mode-specific bar:
-
-- **Broad**: named subsystem or package has materially improved honest coverage; remaining failures classified
-- **Incremental**: changed or failing surface is honestly covered; no unexplained adjacent regression
+| `BLOCKED` | Ambiguity, broken environment, or boundary constraint prevents honest completion |

@@ -1,37 +1,23 @@
 # TypeScript Hygiene Ratchet
 
-Use this when a TypeScript or JavaScript repository does not already have a hygiene-budget test. Install a prebuild ratchet under the production source tree, usually `src/hygiene_test.ts` or `src/hygiene.spec.ts`, and use the repo's existing test runner.
+Install under the source tree (e.g. `src/hygiene_test.ts` or
+`src/hygiene.spec.ts`) using the repo's test runner (`node:test`, Bun, Vitest,
+or Jest). Works identically for JS-first `.js` codebases.
 
 ## Requirements
 
-- Scan production `.ts` or `.tsx` files under `src/`.
-- Exclude test files such as `*_test.ts`, `*.test.ts`, `*.spec.ts`.
-- Enforce test boundary hygiene (`test-boundary-hygiene.md`): no `describe(`, `it(`,
-  or `test(` blocks in production `.ts`/`.tsx` files. Banned-pattern budgets apply
-  to production files only; tests belong in dedicated test filenames.
-- Encode each smell as a budget constant.
-- Budgets must be monotonic: initialize to current totals, then only lower them.
-- Failure output must list file:line hits for exceeded categories.
-- Keep the implementation compatible with the repo's runner. Adapt imports for `node:test`, Bun, Vitest, or Jest as needed.
+- Scan production `.ts`/`.tsx` files under `src/` (exclude `*_test.ts`,
+  `*.test.ts`, `*.spec.ts`, and `.tsx` equivalents).
+- Enforce test boundary (no `describe(`, `it(`, or `test(` blocks in production
+  files).
+- Encode each smell as a monotonic budget constant (initialize to current
+  production count; only lower, never raise).
+- Print `file:line` hits when a budget is exceeded.
+- **Required baselines:** `: any`, `as unknown as`, `@ts-`, statement-form
+  `void ` dispatches (not return types), `JSON.parse`, `console.`.
+- **Optional extras:** non-null `!`, `as any`, uncleaned frontend `setTimeout(`.
 
-## Required baseline checks
-
-- `: any`
-- `as unknown as`
-- `@ts-`
-- `void ` statement fire-and-forget dispatches
-- `JSON.parse`
-- `console.`
-
-## Optional extra budgets
-
-Add these when they fit the codebase:
-
-- Non-null assertions `!`
-- `as any`
-- `setTimeout(` without cleanup in frontend code
-
-## Starter template
+## Starter Template
 
 ```ts
 import * as fs from "node:fs";
@@ -59,29 +45,42 @@ function collectSourceFiles(dir: string): SourceFile[] {
       results.push(...collectSourceFiles(fullPath));
       continue;
     }
-    if (!entry.name.endsWith(".ts") && !entry.name.endsWith(".tsx")) continue;
-    if (entry.name.endsWith("_test.ts") || entry.name.endsWith(".test.ts") || entry.name.endsWith(".spec.ts")) continue;
+    if (!/\.(tsx?)$/.test(entry.name)) continue;
+    if (/(?:_test|\.(?:test|spec))\.tsx?$/.test(entry.name)) continue;
     results.push({ filePath: fullPath, lines: fs.readFileSync(fullPath, "utf8").split("\n") });
   }
   return results;
 }
 
-function countMatches(files: SourceFile[], pattern: string): number {
-  return files.reduce((total, file) => total + file.lines.filter((line) => line.includes(pattern)).length, 0);
+function findHits(files: SourceFile[], matcher: (line: string) => boolean): string[] {
+  const hits: string[] = [];
+  for (const file of files) {
+    file.lines.forEach((line, idx) => {
+      if (matcher(line)) hits.push(`${file.filePath}:${idx + 1}: ${line.trim()}`);
+    });
+  }
+  return hits;
+}
+
+function assertBudget(files: SourceFile[], label: string, max: number, matcher: (line: string) => boolean) {
+  const hits = findHits(files, matcher);
+  assert.ok(hits.length <= max, `${label} budget exceeded (${hits.length}/${max}):\n${hits.join("\n")}`);
 }
 
 const files = collectSourceFiles(path.resolve("src"));
 
-test("any type budget", () => {
-  const count = countMatches(files, ": any");
-  assert.ok(count <= MAX_ANY_TYPE, `": any" budget exceeded (${count}/${MAX_ANY_TYPE})`);
+test("test boundary", () => {
+  assertBudget(files, "inline tests", 0, (l) => /\b(describe|it|test)\s*\(/.test(l));
+});
+
+test("banned pattern budgets", () => {
+  assertBudget(files, ": any", MAX_ANY_TYPE, (l) => l.includes(": any"));
+  assertBudget(files, "as unknown as", MAX_AS_UNKNOWN_AS, (l) => l.includes("as unknown as"));
+  assertBudget(files, "@ts-", MAX_TS_SUPPRESS, (l) => l.includes("@ts-"));
+  assertBudget(files, "void dispatch", MAX_VOID_DISPATCH, (l) => /^\s*void\s+/.test(l));
+  assertBudget(files, "JSON.parse", MAX_JSON_PARSE, (l) => l.includes("JSON.parse"));
+  assertBudget(files, "console.", MAX_CONSOLE, (l) => l.includes("console."));
 });
 ```
 
-Mirror that test shape for the other required categories, and for `void ` count only statement-form fire-and-forget calls, not return type annotations.
-
-## Installation notes
-
-- Put the ratchet where the repo's normal test command will discover it.
-- If the codebase is JS-first, the same structure works in `.js`; keep the budgets and scan rules.
-- Run the repo's standard test command immediately after adding the ratchet.
+Run the repo's standard test command immediately after adding the file.
