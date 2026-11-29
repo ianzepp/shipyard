@@ -6,49 +6,121 @@
 
 <p>
   <a href="https://github.com/ianzepp/shipyard/commits/main"><img alt="Last Commit" src="https://img.shields.io/github/last-commit/ianzepp/shipyard?style=flat-square&color=0284c7" /></a>
-  <a href="#install"><img alt="Claude Code & Codex" src="https://img.shields.io/badge/harnesses-Claude%20Code%20%7C%20Codex%20%7C%20Cursor-334155?style=flat-square" /></a>
+  <a href="#install"><img alt="Harnesses" src="https://img.shields.io/badge/harnesses-Claude%20Code%20%7C%20Codex%20%7C%20Cursor-334155?style=flat-square" /></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/github/license/ianzepp/shipyard?style=flat-square&color=0f172a" /></a>
 </p>
 
 <p>
-  <a href="#the-pipeline">Pipeline</a> ·
-  <a href="#where-to-start">Where to Start</a> ·
-  <a href="#install">Install</a> ·
-  <a href="#skill-catalog">Skill Catalog</a> ·
-  <a href="#github-workflow">GitHub Workflow</a>
+  <a href="#the-pipeline"><strong>Pipeline</strong></a> ·
+  <a href="#where-to-start"><strong>Where to Start</strong></a> ·
+  <a href="#install"><strong>Quick Install</strong></a> ·
+  <a href="#skill-catalog"><strong>Skill Catalog</strong></a> ·
+  <a href="#github-workflow"><strong>GitHub Workflow</strong></a>
 </p>
 
 </div>
 
 ---
 
-Git holds code; **GitHub issues, comments, labels, and pull requests** hold
-process state. Shipyard gives coding agents a disciplined, `gh`-driven path from
-exploration to merged code — with zero repo bookkeeping clutter.
+<table>
+<tr>
+<td width="50%" valign="top">
+<img src="assets/icon-state.svg" width="28" height="28" align="left" alt="" />
 
-```mermaid
-flowchart LR
-    subgraph Planning
-        BB["big-bang<br/>(local explore)"] --> GF["goal-forge<br/>(Issue #n)"]
-        GF --> GC["goal-check<br/>(triage)"]
-        GC --> CM["campaign<br/>(epic)"]
-        CM --> DL["delivery<br/>(plan + review)"]
-    end
-    subgraph Delivery
-        DL --> SL["slicer<br/>(split / commits)"]
-        SL --> FC["factory<br/>(branch + PR)"]
-        FC --> GT["PR Gate<br/>(CI + poker-face)"]
-        GT --> PL["polish<br/>(per file)"]
-        PL --> AU["auditor<br/>(pre / post merge)"]
-        GT -. "rework" .-> SL
-        AU -. "rework" .-> SL
-    end
-```
+**&nbsp; GitHub Holds State**
+
+<br/>
+
+Git holds code; **issues, comments, labels, and PRs** hold process state via `gh`. Zero repo-tracked `ledger.md` or bookkeeping clutter.
+
+</td>
+<td width="50%" valign="top">
+<img src="assets/icon-gates.svg" width="28" height="28" align="left" alt="" />
+
+**&nbsp; Honest `Done when` Gates**
+
+<br/>
+
+Every `Done when` item demands executed evidence. `Fixes #n` requires full proof; partial work uses `Refs #n` honestly.
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+<img src="assets/icon-craft.svg" width="28" height="28" align="left" alt="" />
+
+**&nbsp; Subtractive Craft**
+
+<br/>
+
+Prove failing tests first (`red_first: yes`), polish one file per commit (`Polish-Primary:`), and audit diffs cold against live `main`.
+
+</td>
+<td width="50%" valign="top">
+<img src="assets/icon-scale.svg" width="28" height="28" align="left" alt="" />
+
+**&nbsp; One Agent or Many**
+
+<br/>
+
+Every skill works with a single agent and `gh`, and scales seamlessly to parallel worktrees, domain splits, and independent reviewers.
+
+</td>
+</tr>
+</table>
+
+## The Pipeline
+
+Every step is an independent entry point — enter where your work actually is and
+skip what you do not need.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/pipeline-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="assets/pipeline-light.svg" />
+  <img alt="Shipyard Pipeline: Planning (big-bang to delivery) flowing into Delivery (slicer to auditor) with rework loop" src="assets/pipeline-light.svg" width="100%" />
+</picture>
+
+<details>
+<summary>End-to-end walkthrough: adding per-tenant rate limiting to an HTTP API</summary>
+
+1. **Explore *(optional)*:** Skip `big-bang` because the direction is clear
+   (use it in local scratch docs when weighing rate limits vs quotas vs billing).
+2. **Define:** `goal-forge` talks through the problem, verifies middleware and
+   tenant identity in live code, and files Issue `#42` (problem, architecture
+   direction, non-goals, `Done when` checklist, validation, stop conditions).
+3. **Check:** `goal-check` cold-reads `#42` against `main` and open issues. If
+   store choice is still open, it posts a short verdict comment naming the gap
+   and routes it for clarification or planning.
+4. **Plan:** `delivery` reads `#42` at `main` and posts a terse ≤ 500-word
+   implementation plan comment (`Read at <sha>`), followed by a cold plan
+   review (`clear` → ready; `split` → ordered child issues + epic parent;
+   `needs-operator` → parked + assigned to you).
+5. **Slice & Build:** `factory` cuts the plan into ordered slices (shared types
+   → limiter/middleware/metrics → tidy commit), branches `agent/issue-42`, and
+   commits each slice after sign-off (new behavior proves a failing test first
+   via `red_first: yes`).
+6. **PR & Gate:** `factory` pushes the branch and opens PR `#43` with
+   `Fixes #42` and executed evidence for every `Done when` item. Once CI is
+   green, `poker-face` verifies `#42` + any `**Ruling:**` + the approved plan
+   against the diff, and read-only review checks correctness and test integrity
+   (tallying any deleted/weakened tests). Blockers become rework commits on
+   `#43`; two failed cycles on one finding park `#42` for your ruling.
+7. **Polish:** With the PR gate green, `polish` improves changed primary source
+   files in separate commits (`Polish-Primary:` trailer). Any bug found pauses
+   polish, lands as a repair commit, and reruns the affected gate checks.
+8. **Audit & Closeout:** Rate limiting touches a security-sensitive surface, so
+   `auditor` reviews `#43` pinned to `base..head` (posting a `COMMENT` review).
+   Deferred `P2` items are filed as sanitized follow-up issues, release posture
+   is noted, and `#43` is marked **ready for review**. After merge, post-merge
+   `auditor` checks `#43` against live `main` for cross-PR bugs and applies the
+   repo's audited label.
+
+</details>
 
 ## Why Shipyard
 
-Coding agents write code fast and stumble on the engineering discipline around
-it. Each Shipyard skill directly counters a specific failure mode:
+Coding agents write code fast and stumble on the discipline around it. Shipyard
+counters each failure mode directly:
 
 | Agent failure mode | How Shipyard counters it |
 | --- | --- |
@@ -60,8 +132,6 @@ it. Each Shipyard skill directly counters a specific failure mode:
 | Floods repos with process markdown or prose essays | Zero repo bookkeeping files; terse air-traffic-control comments; clean post-merge audits post nothing |
 
 ## Where to Start
-
-Every skill is an independent entry point — skip whatever you do not need.
 
 | Situation | Start with | Output |
 | --- | --- | --- |
@@ -108,57 +178,6 @@ for s in ~/shipyard/skills/*/; do ln -s "$s" ~/.codex/skills/; done
 
 Then invoke skills by name (for example, `$goal-forge`, `$factory`, or
 `$readme`).
-
-</details>
-
-## The Pipeline
-
-| Stage | Skill | Question answered |
-| --- | --- | --- |
-| Explore | [`big-bang`](skills/big-bang/SKILL.md) | What could this become, and which direction wins? |
-| Define | [`goal-forge`](skills/goal-forge/SKILL.md) | What are we building, in what architecture, and what proves it? |
-| Check / Triage | [`goal-check`](skills/goal-check/SKILL.md) | Is this issue current, valid, and ready for planning or building? |
-| Coordinate | [`campaign`](skills/campaign/SKILL.md) | How do related goals, bugs, and tracks land as one contract? |
-| Plan | [`delivery`](skills/delivery/SKILL.md) | How exactly should this issue be built and verified? |
-| Slice / Split | [`slicer`](skills/slicer/SKILL.md) | Should this split into child issues, or how do commits order inside one PR? |
-| Build | [`factory`](skills/factory/SKILL.md) | How do we implement, gate, polish, and close out one issue? |
-| Polish | [`polish`](skills/polish/SKILL.md) | Can each changed file be leaner, clearer, and better tested? |
-| Audit | [`auditor`](skills/auditor/SKILL.md) | Is the PR (or merged code on `main`) correct, safe, and honestly evidenced? |
-
-<details>
-<summary>End-to-end walkthrough: adding per-tenant rate limiting to an HTTP API</summary>
-
-1. **Explore *(optional)*:** Skip `big-bang` because the direction is clear
-   (use it in local scratch docs when weighing rate limits vs quotas vs billing).
-2. **Define:** `goal-forge` talks through the problem, verifies middleware and
-   tenant identity in live code, and files Issue `#42` (problem, architecture
-   direction, non-goals, `Done when` checklist, validation, stop conditions).
-3. **Check:** `goal-check` cold-reads `#42` against `main` and open issues. If
-   store choice is still open, it posts a short verdict comment naming the gap
-   and routes it for clarification or planning.
-4. **Plan:** `delivery` reads `#42` at `main` and posts a terse ≤ 500-word
-   implementation plan comment (`Read at <sha>`), followed by a cold plan
-   review (`clear` → ready; `split` → ordered child issues + epic parent;
-   `needs-operator` → parked + assigned to you).
-5. **Slice & Build:** `factory` cuts the plan into ordered slices (shared types
-   → limiter/middleware/metrics → tidy commit), branches `agent/issue-42`, and
-   commits each slice after sign-off (new behavior proves a failing test first
-   via `red_first: yes`).
-6. **PR & Gate:** `factory` pushes the branch and opens PR `#43` with
-   `Fixes #42` and executed evidence for every `Done when` item. Once CI is
-   green, `poker-face` verifies `#42` + any `**Ruling:**` + the approved plan
-   against the diff, and read-only review checks correctness and test integrity
-   (tallying any deleted/weakened tests). Blockers become rework commits on
-   `#43`; two failed cycles on one finding park `#42` for your ruling.
-7. **Polish:** With the PR gate green, `polish` improves changed primary source
-   files in separate commits (`Polish-Primary:` trailer). Any bug found pauses
-   polish, lands as a repair commit, and reruns the affected gate checks.
-8. **Audit & Closeout:** Rate limiting touches a security-sensitive surface, so
-   `auditor` reviews `#43` pinned to `base..head` (posting a `COMMENT` review).
-   Deferred `P2` items are filed as sanitized follow-up issues, release posture
-   is noted, and `#43` is marked **ready for review**. After merge, post-merge
-   `auditor` checks `#43` against live `main` for cross-PR bugs and applies the
-   repo's audited label.
 
 </details>
 
@@ -225,9 +244,6 @@ Shipyard works with **coarse granularity** and **zero repo bookkeeping files**:
 
 ## One Agent or Many
 
-Every skill works with a single agent and `gh`, and scales naturally when
-subagents are available:
-
 | Capability | Single Agent | With Subagents |
 | --- | --- | --- |
 | Plan & goal review (`goal-check`, `delivery`, `poker-face`) | Self-contained cold pass (`Evaluator mode: self-contained cold pass`) | Independent cold reviewer |
@@ -263,7 +279,7 @@ skills/<name>/
   references/         detail loaded only when needed
   scripts/            deterministic helpers (polish, cleanliness, readme)
   agents/openai.yaml  display metadata for compatible harnesses
-assets/               animated hero SVG banner
+assets/               animated hero & dual-theme pipeline SVGs + card icons
 .claude-plugin/       Claude Code plugin and marketplace manifests
 ```
 

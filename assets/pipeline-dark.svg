@@ -1,0 +1,215 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 330" width="960" height="330" role="img" aria-label="Shipyard Pipeline: Planning (big-bang to delivery) flowing into Delivery (slicer to auditor) with rework loop">
+  <defs>
+    <clipPath id="pipe-clip-d">
+      <rect width="960" height="330" rx="14" />
+    </clipPath>
+    <pattern id="dot-grid-d" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#334155" opacity="0.5" />
+    </pattern>
+    <linearGradient id="bg-pipe-d" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b1120" />
+      <stop offset="100%" stop-color="#0f172a" />
+    </linearGradient>
+    <linearGradient id="flow-grad-d" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38bdf8" />
+      <stop offset="100%" stop-color="#34d399" />
+    </linearGradient>
+    <marker id="arrow-cyan-d" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#38bdf8" />
+    </marker>
+    <marker id="arrow-emerald-d" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#34d399" />
+    </marker>
+    <marker id="arrow-amber-d" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#f59e0b" />
+    </marker>
+  </defs>
+
+  <style>
+    .flow-fwd {
+      stroke-dasharray: 8 14;
+      animation: flow-right 2.2s linear infinite;
+    }
+    .flow-bridge {
+      stroke-dasharray: 10 16;
+      animation: flow-right 3.4s linear infinite;
+    }
+    .flow-rework {
+      stroke-dasharray: 7 11;
+      animation: flow-right 2.8s linear infinite;
+    }
+    .pulse-dot {
+      animation: soft-pulse 2.8s ease-in-out infinite;
+    }
+    @keyframes flow-right {
+      from { stroke-dashoffset: 44; }
+      to { stroke-dashoffset: 0; }
+    }
+    @keyframes soft-pulse {
+      0%, 100% { opacity: 0.45; }
+      50% { opacity: 1; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .flow-fwd, .flow-bridge, .flow-rework, .pulse-dot { animation: none; }
+    }
+  </style>
+
+  <g clip-path="url(#pipe-clip-d)">
+    <rect width="960" height="330" fill="url(#bg-pipe-d)" />
+    <rect width="960" height="330" fill="url(#dot-grid-d)" />
+
+    <!-- Track 1 Header: PLANNING -->
+    <g>
+      <rect x="41" y="20" width="112" height="22" rx="11" fill="#0ea5e9" fill-opacity="0.14" stroke="#38bdf8" stroke-opacity="0.4" />
+      <circle class="pulse-dot" cx="55" cy="31" r="3" fill="#38bdf8" />
+      <text x="65" y="34.5" fill="#7dd3fc" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" letter-spacing="1.4">01 PLANNING</text>
+      <text x="166" y="34.5" fill="#64748b" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="11.5">Explore locally, converge on grounded GitHub issues, and review plans cold</text>
+    </g>
+
+    <!-- Track 1 Connectors (between 5 cards: x=41, 223, 405, 587, 769, w=150, cy=88) -->
+    <g fill="none" stroke-width="1.8">
+      <line x1="191" y1="88" x2="219" y2="88" stroke="#1e3a5f" />
+      <line x1="373" y1="88" x2="401" y2="88" stroke="#1e3a5f" />
+      <line x1="555" y1="88" x2="583" y2="88" stroke="#1e3a5f" />
+      <line x1="737" y1="88" x2="765" y2="88" stroke="#1e3a5f" />
+
+      <line class="flow-fwd" x1="191" y1="88" x2="219" y2="88" stroke="#38bdf8" marker-end="url(#arrow-cyan-d)" />
+      <line class="flow-fwd" x1="373" y1="88" x2="401" y2="88" stroke="#38bdf8" marker-end="url(#arrow-cyan-d)" />
+      <line class="flow-fwd" x1="555" y1="88" x2="583" y2="88" stroke="#38bdf8" marker-end="url(#arrow-cyan-d)" />
+      <line class="flow-fwd" x1="737" y1="88" x2="765" y2="88" stroke="#38bdf8" marker-end="url(#arrow-cyan-d)" />
+    </g>
+
+    <!-- Planning -> Delivery Handoff Bridge (right of delivery down to left of slicer) -->
+    <path d="M 844 124 L 844 142 Q 844 150 836 150 L 124 150 Q 116 150 116 158 L 116 184" fill="none" stroke="#1e3a5f" stroke-width="2" />
+    <path class="flow-bridge" d="M 844 124 L 844 142 Q 844 150 836 150 L 124 150 Q 116 150 116 158 L 116 184" fill="none" stroke="url(#flow-grad-d)" stroke-width="2" marker-end="url(#arrow-emerald-d)" />
+
+    <!-- Track 1 Cards (y=54, h=70) -->
+    <!-- 1. big-bang -->
+    <g transform="translate(41, 54)">
+      <rect width="150" height="70" rx="10" fill="#131e33" stroke="#334155" stroke-width="1.2" />
+      <rect x="10" y="0" width="130" height="3" rx="1.5" fill="#818cf8" opacity="0.85" />
+      <text x="14" y="27" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="700">big-bang</text>
+      <text x="14" y="44" fill="#94a3b8" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">Explore directions</text>
+      <rect x="14" y="51" width="104" height="14" rx="4" fill="#818cf8" fill-opacity="0.16" />
+      <text x="20" y="61" fill="#c7d2fe" font-family="ui-monospace, monospace" font-size="9.5">local scratch</text>
+    </g>
+    <!-- 2. goal-forge -->
+    <g transform="translate(223, 54)">
+      <rect width="150" height="70" rx="10" fill="#131e33" stroke="#334155" stroke-width="1.2" />
+      <rect x="10" y="0" width="130" height="3" rx="1.5" fill="#38bdf8" opacity="0.85" />
+      <text x="14" y="27" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="700">goal-forge</text>
+      <text x="14" y="44" fill="#94a3b8" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">Define contract</text>
+      <rect x="14" y="51" width="58" height="14" rx="4" fill="#38bdf8" fill-opacity="0.16" />
+      <text x="20" y="61" fill="#7dd3fc" font-family="ui-monospace, monospace" font-size="9.5">Issue #n</text>
+    </g>
+    <!-- 3. goal-check -->
+    <g transform="translate(405, 54)">
+      <rect width="150" height="70" rx="10" fill="#131e33" stroke="#334155" stroke-width="1.2" />
+      <rect x="10" y="0" width="130" height="3" rx="1.5" fill="#38bdf8" opacity="0.85" />
+      <text x="14" y="27" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="700">goal-check</text>
+      <text x="14" y="44" fill="#94a3b8" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">Triage against main</text>
+      <rect x="14" y="51" width="104" height="14" rx="4" fill="#38bdf8" fill-opacity="0.16" />
+      <text x="20" y="61" fill="#7dd3fc" font-family="ui-monospace, monospace" font-size="9.5">verdict + label</text>
+    </g>
+    <!-- 4. campaign -->
+    <g transform="translate(587, 54)">
+      <rect width="150" height="70" rx="10" fill="#131e33" stroke="#334155" stroke-width="1.2" />
+      <rect x="10" y="0" width="130" height="3" rx="1.5" fill="#38bdf8" opacity="0.85" />
+      <text x="14" y="27" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="700">campaign</text>
+      <text x="14" y="44" fill="#94a3b8" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">Coordinate tracks</text>
+      <rect x="14" y="51" width="68" height="14" rx="4" fill="#38bdf8" fill-opacity="0.16" />
+      <text x="20" y="61" fill="#7dd3fc" font-family="ui-monospace, monospace" font-size="9.5">epic issue</text>
+    </g>
+    <!-- 5. delivery -->
+    <g transform="translate(769, 54)">
+      <rect width="150" height="70" rx="10" fill="#131e33" stroke="#38bdf8" stroke-opacity="0.55" stroke-width="1.3" />
+      <rect x="10" y="0" width="130" height="3" rx="1.5" fill="#38bdf8" />
+      <text x="14" y="27" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="700">delivery</text>
+      <text x="14" y="44" fill="#94a3b8" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">Plan + cold review</text>
+      <rect x="14" y="51" width="100" height="14" rx="4" fill="#38bdf8" fill-opacity="0.18" />
+      <text x="20" y="61" fill="#7dd3fc" font-family="ui-monospace, monospace" font-size="9.5">Read at &lt;sha&gt;</text>
+    </g>
+
+    <!-- Track 2 Header: DELIVERY -->
+    <g>
+      <rect x="150" y="159" width="112" height="22" rx="11" fill="#10b981" fill-opacity="0.14" stroke="#34d399" stroke-opacity="0.4" />
+      <circle class="pulse-dot" cx="164" cy="170" r="3" fill="#34d399" />
+      <text x="174" y="173.5" fill="#6ee7b7" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" letter-spacing="1.4">02 DELIVERY</text>
+      <text x="275" y="173.5" fill="#64748b" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="11.5">Slice cleanly, prove failing tests first, gate honestly, polish, and audit</text>
+    </g>
+
+    <!-- Track 2 Connectors (y=222) -->
+    <g fill="none" stroke-width="1.8">
+      <line x1="191" y1="222" x2="219" y2="222" stroke="#163b33" />
+      <line x1="373" y1="222" x2="401" y2="222" stroke="#163b33" />
+      <line x1="555" y1="222" x2="583" y2="222" stroke="#163b33" />
+      <line x1="737" y1="222" x2="765" y2="222" stroke="#163b33" />
+
+      <line class="flow-fwd" x1="191" y1="222" x2="219" y2="222" stroke="#34d399" marker-end="url(#arrow-emerald-d)" />
+      <line class="flow-fwd" x1="373" y1="222" x2="401" y2="222" stroke="#34d399" marker-end="url(#arrow-emerald-d)" />
+      <line class="flow-fwd" x1="555" y1="222" x2="583" y2="222" stroke="#34d399" marker-end="url(#arrow-emerald-d)" />
+      <line class="flow-fwd" x1="737" y1="222" x2="765" y2="222" stroke="#34d399" marker-end="url(#arrow-emerald-d)" />
+    </g>
+
+    <!-- Track 2 Cards (y=188, h=70) -->
+    <!-- 6. slicer -->
+    <g transform="translate(41, 188)">
+      <rect width="150" height="70" rx="10" fill="#131e33" stroke="#334155" stroke-width="1.2" />
+      <rect x="10" y="0" width="130" height="3" rx="1.5" fill="#34d399" opacity="0.85" />
+      <text x="14" y="27" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="700">slicer</text>
+      <text x="14" y="44" fill="#94a3b8" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">Split or order commits</text>
+      <rect x="14" y="51" width="98" height="14" rx="4" fill="#10b981" fill-opacity="0.16" />
+      <text x="20" y="61" fill="#6ee7b7" font-family="ui-monospace, monospace" font-size="9.5">ordered slices</text>
+    </g>
+    <!-- 7. factory -->
+    <g transform="translate(223, 188)">
+      <rect width="150" height="70" rx="10" fill="#131e33" stroke="#334155" stroke-width="1.2" />
+      <rect x="10" y="0" width="130" height="3" rx="1.5" fill="#34d399" opacity="0.85" />
+      <text x="14" y="27" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="700">factory</text>
+      <text x="14" y="44" fill="#94a3b8" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">Build branch + PR</text>
+      <rect x="14" y="51" width="104" height="14" rx="4" fill="#10b981" fill-opacity="0.16" />
+      <text x="20" y="61" fill="#6ee7b7" font-family="ui-monospace, monospace" font-size="9.5">Fixes / Refs #n</text>
+    </g>
+    <!-- 8. PR Gate -->
+    <g transform="translate(405, 188)">
+      <rect width="150" height="70" rx="10" fill="#131e33" stroke="#34d399" stroke-opacity="0.5" stroke-width="1.3" />
+      <rect x="10" y="0" width="130" height="3" rx="1.5" fill="#10b981" />
+      <text x="14" y="27" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="700">PR Gate</text>
+      <text x="14" y="44" fill="#94a3b8" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">CI + poker-face</text>
+      <rect x="14" y="51" width="106" height="14" rx="4" fill="#10b981" fill-opacity="0.18" />
+      <text x="20" y="61" fill="#6ee7b7" font-family="ui-monospace, monospace" font-size="9.5">Done when proof</text>
+    </g>
+    <!-- 9. polish -->
+    <g transform="translate(587, 188)">
+      <rect width="150" height="70" rx="10" fill="#131e33" stroke="#334155" stroke-width="1.2" />
+      <rect x="10" y="0" width="130" height="3" rx="1.5" fill="#2dd4bf" opacity="0.9" />
+      <text x="14" y="27" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="700">polish</text>
+      <text x="14" y="44" fill="#94a3b8" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">Subtractive per-file</text>
+      <rect x="14" y="51" width="100" height="14" rx="4" fill="#2dd4bf" fill-opacity="0.16" />
+      <text x="20" y="61" fill="#99f6e4" font-family="ui-monospace, monospace" font-size="9.5">Polish-Primary</text>
+    </g>
+    <!-- 10. auditor -->
+    <g transform="translate(769, 188)">
+      <rect width="150" height="70" rx="10" fill="#132524" stroke="#34d399" stroke-opacity="0.65" stroke-width="1.4" />
+      <rect x="10" y="0" width="130" height="3" rx="1.5" fill="#10b981" />
+      <text x="14" y="27" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="700">auditor</text>
+      <text x="14" y="44" fill="#a7f3d0" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11">Pre / post-merge</text>
+      <rect x="14" y="51" width="104" height="14" rx="4" fill="#10b981" fill-opacity="0.22" />
+      <text x="20" y="61" fill="#6ee7b7" font-family="ui-monospace, monospace" font-size="9.5">ready / audited</text>
+    </g>
+
+    <!-- Rework Return Loop (PR Gate & auditor -> slicer) -->
+    <g fill="none">
+      <path d="M 844 258 L 844 290 Q 844 298 836 298 L 124 298 Q 116 298 116 290 L 116 263" stroke="#78350f" stroke-width="1.7" />
+      <path d="M 480 258 L 480 298" stroke="#78350f" stroke-width="1.7" />
+      <path class="flow-rework" d="M 844 258 L 844 290 Q 844 298 836 298 L 124 298 Q 116 298 116 290 L 116 263" stroke="#f59e0b" stroke-width="1.8" marker-end="url(#arrow-amber-d)" />
+      <path class="flow-rework" d="M 480 258 L 480 290 Q 480 298 472 298" stroke="#f59e0b" stroke-width="1.8" />
+    </g>
+    <!-- Rework pill label -->
+    <rect x="260" y="287" width="136" height="22" rx="11" fill="#1e170a" stroke="#f59e0b" stroke-opacity="0.55" />
+    <text x="328" y="301.5" text-anchor="middle" fill="#fcd34d" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="600" letter-spacing="0.8">REWORK SLICES</text>
+
+    <!-- Outer border -->
+    <rect x="0.75" y="0.75" width="958.5" height="328.5" rx="13.5" fill="none" stroke="#1e293b" stroke-width="1.5" />
+  </g>
+</svg>
