@@ -50,10 +50,20 @@ of plain text or visibly dated, propose or apply **Redesign** upgrades cleanly.
    `.github/workflows/`, `Dockerfile`, `LICENSE`), entrypoints / CLI `--help`,
    `examples/`, and existing visual assets (`assets/`, `docs/`). See
    [references/sync-checklist.md](references/sync-checklist.md).
-3. **Choose the archetype:** match visual energy to the repo instead of forcing
-   one template everywhere — **CLI tool**, **Library/SDK**, **Web/UI app**,
-   **Skill pack/Framework/Monorepo**, or **Internal/Infra**. See
-   [references/archetypes.md](references/archetypes.md).
+3. **Choose the archetype and visual tier:** match visual energy to the repo
+   instead of forcing one template everywhere — **CLI tool**, **Library/SDK**,
+   **Web/UI app**, **Skill pack/Framework/Monorepo**, or **Internal/Infra**
+   ([references/archetypes.md](references/archetypes.md)) — and select the
+   fitting visual tier:
+   - **Tier 1 (Editorial):** crisp minimal Markdown, Mermaid, `<details>`,
+     copy-clean code *(default for internal/infra/minimal libs)*.
+   - **Tier 2 (Modern Interactive):** dual-theme wordmark, curated badges,
+     Mermaid, scannable tables, `<details>`, GitHub Alerts *(default for most
+     public repos)*.
+   - **Tier 3 (Flagship Studio):** full-width custom/animated SVG hero, bespoke
+     animated dual-theme SVG architecture/pipeline diagrams, 2×2 visual feature
+     card grids with theme-neutral SVG icons, and optional `vhs`/MP4 demos
+     *(for flagship public repos or when requested)*.
 4. **Compose above the fold** *(first viewport wins or loses the reader)*:
    - **5-second pitch:** clear name + 1–2 sentence value proposition stating what
      it is, who it's for, and why it exists (zero buzzword filler).
@@ -81,10 +91,13 @@ of plain text or visibly dated, propose or apply **Redesign** upgrades cleanly.
      code, tables, and `<details>` blocks. See
      [references/design-patterns.md](references/design-patterns.md).
 6. **Handle visual assets intentionally:** default to Markdown, Mermaid, crisp
-   code/output blocks, and existing repo images. Only create committed SVG
-   wordmarks/diagrams (with `<picture>` light/dark variants under `assets/` or
-   `docs/images/`) or terminal demo recipes (`vhs`) when the user asks or a
-   flagship public repo clearly warrants one. Never invent broken image paths.
+   code/output blocks, and existing repo images. For **Tier 3 (Flagship
+   Studio)** or when asked, craft lightweight repo-local SVGs (dual-theme
+   `<picture>` banners/diagrams, subtle CSS `@keyframes` animations with
+   `prefers-reduced-motion`, or theme-neutral mini card icons) or `vhs` demo
+   recipes — and **always render & visually inspect generated SVGs** (e.g., via
+   `rsvg-convert`) before shipping so text pills, layers, and margins never
+   clip. Never invent broken image paths.
 7. **Verify before finishing:** re-run `readme-audit.py` and confirm zero broken
    links, dead `#anchors`, workflow badge mismatches, or `<details>` bugs. Spot-
    check documented commands against live code (`--help` or safe dry runs).

@@ -313,21 +313,88 @@ them as highlighted Markdown.)*
 - **Section budget:** 5–8 top-level `##` headings. Push deep guides into `docs/`
   and link from a concise `## Documentation` map.
 
-## 10. Optional SVG Wordmarks & Terminal Demos
+## 10. Tier 3 (Flagship Studio): Animated SVGs, Diagrams & Feature Cards
 
-Default to Markdown, Mermaid, and existing repo assets. Create new visual files
-only when the user asks or a flagship public repo clearly benefits:
+Default to Markdown, Mermaid, and existing repo assets (Tiers 1–2). Escalate to
+**Tier 3 (Flagship Studio)** when the user asks for higher visual polish or on
+flagship public repositories.
 
-- **Lightweight dual-theme SVG wordmark/banner** (`assets/banner-light.svg` +
-  `assets/banner-dark.svg` referenced via `<picture>`):
-  - Explicit `viewBox` and transparent background; crisp geometric mark + clean
-    typography using a system sans/mono font stack (`ui-sans-serif, system-ui,
-    -apple-system, sans-serif`) because GitHub's `camo` proxy blocks external
-    web fonts and scripts inside linked SVGs.
-  - Keep SVGs tiny (< 5 KB), crisp, and free of embedded raster blobs.
-- **Reproducible terminal recordings:** if the user wants a CLI demo GIF/SVG
-  and `vhs` (Charmbracelet VHS) is installed, offer to write a short
-  `docs/demo.tape` script so recordings stay reproducible when the CLI evolves.
+### Pure CSS Animations Inside Repo-Local SVGs
+
+GitHub strips `<style>` from Markdown HTML, **not** from repo-local `.svg` files
+loaded via `<img>` or `<picture>`. That enables crisp, sub-30 KB vector
+animations with zero JS and zero GIF blur:
+
+- **High-craft subtle motion:** animated `stroke-dashoffset` signal flow along
+  pipeline/architecture diagrams, gentle ambient motion in a hero scene (or a
+  slow night→dawn→day→dusk crossfade), or blinking terminal cursors.
+- **Required safeguards:**
+  - Always include `@media (prefers-reduced-motion: reduce)` disabling motion.
+  - Make frame `0%` a complete, balanced composition for static thumbnails and
+    reduced-motion viewers.
+  - **XML safety:** never put bare `&` inside SVG `<style>` comments or
+    selectors — it breaks XML parsing and blanks the image.
+  - **True vector shapes:** avoid masking shapes with background-colored circles
+    or rects; use real `<path>` geometry so gradients and animated backdrops
+    never reveal ghost shapes.
+  - **System font stacks only:** GitHub's CSP blocks remote `@font-face` loads
+    inside SVGs (`ui-sans-serif, system-ui, -apple-system, sans-serif` and
+    `ui-monospace, SFMono-Regular, Menlo, monospace`).
+  - **Always render & inspect before shipping:** convert every hand-authored SVG
+    to PNG locally (e.g. `rsvg-convert -w 1200 asset.svg -o preview.png`) and
+    inspect it visually to catch pill-width overflow, corner clipping, or layer
+    overlaps.
+
+### Dual-Theme Bespoke SVG Diagrams vs Mermaid
+
+Use `<picture>` with `-dark.svg` / `-light.svg` when a flagship pipeline or
+architecture diagram benefits from card typography, pill labels, subtle dot
+grids, and animated flow arrows. Keep coordinates clean and symmetric, and
+reserve bespoke SVGs for stable high-level architecture so they stay easy to
+maintain.
+
+### 2×2 Studio Feature Card Grid (GitHub-Safe HTML)
+
+Pair a clean HTML `<table>` with `28–32px` theme-neutral SVG icons (crisp
+full-chroma stroke on a translucent rounded badge, `fill-opacity="0.16"`,
+`stroke-opacity="0.45"`, which reads cleanly on both dark and light GitHub
+backgrounds without needing separate dark/light icon files):
+
+```html
+<table>
+<tr>
+<td width="50%" valign="top">
+<img src="assets/icon-one.svg" width="28" height="28" align="left" alt="" />
+
+**&nbsp; Capability One**
+
+<br/>
+
+One crisp sentence explaining the concrete win.
+
+</td>
+<td width="50%" valign="top">
+<img src="assets/icon-two.svg" width="28" height="28" align="left" alt="" />
+
+**&nbsp; Capability Two**
+
+<br/>
+
+One crisp sentence explaining the concrete win.
+
+</td>
+</tr>
+</table>
+```
+
+### Video & Terminal Demos
+
+- **Native GitHub HTML5 video:** drag-drop an `.mp4`/`.mov` into a GitHub
+  issue/PR comment to get a `github.com/user-attachments/assets/...` URL and
+  paste it on its own line in `README.md` for a crisp 60fps native player.
+- **Reproducible CLI recordings:** write a short Charmbracelet `vhs`
+  (`docs/demo.tape`) script so terminal GIF/MP4 demos regenerate cleanly when
+  the CLI evolves.
 - **Missing UI screenshots:** never invent broken image links; note in the final
   summary which 1–2 screenshots (ideally light + dark pair) would have the
   highest impact for the user to capture.
