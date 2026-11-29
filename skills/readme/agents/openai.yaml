@@ -1,0 +1,4 @@
+interface:
+  display_name: "README"
+  short_description: "Design, modernize, and sync GitHub README.md files with live repo truth"
+  default_prompt: "Use $readme to audit repository drift and design or update README.md with modern, interactive GitHub-Flavored Markdown grounded in live code."
