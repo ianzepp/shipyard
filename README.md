@@ -1,10 +1,6 @@
 <div align="center">
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/shipyard-dark.svg" />
-  <source media="(prefers-color-scheme: light)" srcset="assets/shipyard-light.svg" />
-  <img alt="Shipyard — Engineering Pipeline Skills" src="assets/shipyard-light.svg" width="380" />
-</picture>
+<img alt="Shipyard — From rough seas to verified port" src="assets/shipyard-hero.svg" width="100%" />
 
 <p><strong>GitHub-native agent skills for turning rough ideas into grounded issues, reviewed pull requests, and shipped code.</strong></p>
 
@@ -267,7 +263,7 @@ skills/<name>/
   references/         detail loaded only when needed
   scripts/            deterministic helpers (polish, cleanliness, readme)
   agents/openai.yaml  display metadata for compatible harnesses
-assets/               dark/light theme-aware SVG graphics
+assets/               animated hero SVG banner
 .claude-plugin/       Claude Code plugin and marketplace manifests
 ```
 
