@@ -334,9 +334,16 @@ animations with zero JS and zero GIF blur:
     reduced-motion viewers.
   - **XML safety:** never put bare `&` inside SVG `<style>` comments or
     selectors — it breaks XML parsing and blanks the image.
+  - **`<tspan>` whitespace:** SVG/XML collapses leading/trailing spaces between
+    adjacent `<tspan>` tokens (breaking inline code cards like `let x` →
+    `letx`). Set `xml:space="preserve"` and use `&#160;` around tokens inside
+    syntax-highlighted SVG code snippets.
   - **True vector shapes:** avoid masking shapes with background-colored circles
     or rects; use real `<path>` geometry so gradients and animated backdrops
     never reveal ghost shapes.
+  - **Org profile READMEs (`.github/profile/README.md`):** keep the `.github`
+    repo public, store SVGs in `profile/assets/`, and reference them as
+    `assets/<file>.svg` relative to `profile/`.
   - **System font stacks only:** GitHub's CSP blocks remote `@font-face` loads
     inside SVGs (`ui-sans-serif, system-ui, -apple-system, sans-serif` and
     `ui-monospace, SFMono-Regular, Menlo, monospace`).
