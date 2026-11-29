@@ -1,116 +1,139 @@
-# Shipyard
+<div align="center">
 
-Agent skills for the engineering process: turning a rough idea into tracked
-GitHub issues, repo-grounded plans, reviewed pull requests, and shipped code.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/shipyard-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="assets/shipyard-light.svg" />
+  <img alt="Shipyard — Engineering Pipeline Skills" src="assets/shipyard-light.svg" width="380" />
+</picture>
+
+<p><strong>GitHub-native agent skills for turning rough ideas into grounded issues, reviewed pull requests, and shipped code.</strong></p>
+
+<p>
+  <a href="https://github.com/ianzepp/shipyard/commits/main"><img alt="Last Commit" src="https://img.shields.io/github/last-commit/ianzepp/shipyard?style=flat-square&color=0284c7" /></a>
+  <a href="#install"><img alt="Claude Code & Codex" src="https://img.shields.io/badge/harnesses-Claude%20Code%20%7C%20Codex%20%7C%20Cursor-334155?style=flat-square" /></a>
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/github/license/ianzepp/shipyard?style=flat-square&color=0f172a" /></a>
+</p>
+
+<p>
+  <a href="#the-pipeline">Pipeline</a> ·
+  <a href="#where-to-start">Where to Start</a> ·
+  <a href="#install">Install</a> ·
+  <a href="#skill-catalog">Skill Catalog</a> ·
+  <a href="#github-workflow">GitHub Workflow</a>
+</p>
+
+</div>
+
+---
 
 Git holds code; **GitHub issues, comments, labels, and pull requests** hold
-process state. Shipyard gives your coding agent (Claude Code, Codex, Cursor, or
-any harness that reads skill files) a disciplined path using the `gh` CLI:
+process state. Shipyard gives coding agents a disciplined, `gh`-driven path from
+exploration to merged code — with zero repo bookkeeping clutter.
 
-```text
-idea → explore (local) → goal issue → triage/check → campaign (epic) → plan → slice/split → PR & gate → polish → audit → ready to merge
+```mermaid
+flowchart LR
+    subgraph Planning
+        BB["big-bang<br/>(local explore)"] --> GF["goal-forge<br/>(Issue #n)"]
+        GF --> GC["goal-check<br/>(triage)"]
+        GC --> CM["campaign<br/>(epic)"]
+        CM --> DL["delivery<br/>(plan + review)"]
+    end
+    subgraph Delivery
+        DL --> SL["slicer<br/>(split / commits)"]
+        SL --> FC["factory<br/>(branch + PR)"]
+        FC --> GT["PR Gate<br/>(CI + poker-face)"]
+        GT --> PL["polish<br/>(per file)"]
+        PL --> AU["auditor<br/>(pre / post merge)"]
+        GT -. "rework" .-> SL
+        AU -. "rework" .-> SL
+    end
 ```
 
-Each step is a skill with one job. Enter at whatever step fits your work today.
+## Why Shipyard
 
-## Why
+Coding agents write code fast and stumble on the engineering discipline around
+it. Each Shipyard skill directly counters a specific failure mode:
 
-Coding agents write code quickly and stumble on the discipline around it. Left
-alone, they tend to:
-
-- start coding before anyone defines `Done when`;
-- keep plans in chat, losing them when context compacts;
-- quietly drop hard requirements and claim `Fixes #n` anyway;
-- trust stale issue descriptions instead of checking live `main`;
-- weaken tests to manufacture a green run;
-- flood repos with process-bookkeeping markdown files or noisy comments.
-
-Shipyard counters each failure mode with GitHub-native state, terse
-air-traffic-control comments, and honest gates: scope changes only via explicit
-`**Ruling:**` comments, every `Done when` item requires executed evidence, and
-focused review lenses run before and after merge.
-
-## The Pipeline
-
-```text
-                  ┌──────────────────────── planning ────────────────────────┐
-  rough idea ──▶  big-bang ──▶ goal-forge ──▶ goal-check ──▶ campaign ──▶ delivery
-                  (local)      (Issue #n)     (triage/check) (epic issue) (plan + review)
-                                                                              │
-                  ┌──────────────────────── delivery ────────────────────────┘
-                  ▼
-                slicer ──▶ factory ──▶ PR gate ──▶ polish ──▶ auditor ──▶ ready / merged
-               (split /    (branch +   (CI + PF    (per file) (pre-merge /  (post-merge
-                slices)     commits)   + review)               post-merge)   audit)
-                  ▲                       │                        │
-                  └────── rework ◀────────┴────────────────────────┘
-```
-
-| Step | Skill | Question answered | GitHub / Repo output |
-| --- | --- | --- | --- |
-| Explore | `big-bang` | What could this become, and which direction wins? | Local scratch docs + handoff (keeps discarded ideation off GitHub) |
-| Define | `goal-forge` | What are we building, in what architecture, and what proves it? | Grounded GitHub issue (`#<n>`) |
-| Check / Triage | `goal-check` | Is this issue current, valid, and ready for planning or building? | Terse verdict comment + appropriate label (or park/close) |
-| Coordinate | `campaign` | How do related goals, bugs, and tracks land as one contract? | Epic tracking issue linking ordered child issues |
-| Plan | `delivery` | How exactly should this issue be built and verified? | Terse plan comment (`Read at <sha>`) + cold plan review |
-| Slice / Split | `slicer` | Should this split into child issues, or how do commits order inside 1 PR? | Ordered child issues (`Part of #<n>`) or terse PR slice plan |
-| Build | `factory` | How do we implement, gate, polish, and close out one issue? | Branch, commits, PR (`Fixes`/`Refs` + `Done when`), ready for review |
-| Polish | `polish` | Can each changed file be leaner, clearer, and better tested? | Separate per-file polish commits (`Polish-Primary:` trailer) |
-| Audit | `auditor` | Is the PR (or merged code on `main`) correct, safe, and honestly evidenced? | Pre-merge `COMMENT` review (`P0`–`P2`) or post-merge triage issues + audited label |
-
-The steps are entry points, not a rigid chain — skip what you do not need.
+| Agent failure mode | How Shipyard counters it |
+| --- | --- |
+| Starts coding before anyone defines `Done when` | `goal-forge` grounds one GitHub issue with explicit `Done when`, non-goals, and validation |
+| Keeps plans in chat and loses them on compaction | `delivery` posts a terse ≤ 500-word plan comment (`Read at <sha>`) + cold review |
+| Quietly drops hard requirements and claims `Fixes #n` | `poker-face` checks every `Done when` item against executed evidence; partial work uses `Refs #n` |
+| Trusts stale issue descriptions over live code | `goal-check` and `auditor` treat live `main`, tests, and git history as ground truth |
+| Weakens or deletes tests to manufacture a green run | `factory` proves failing tests first (`red_first: yes`); `auditor` tallies deleted/weakened tests |
+| Floods repos with process markdown or prose essays | Zero repo bookkeeping files; terse air-traffic-control comments; clean post-merge audits post nothing |
 
 ## Where to Start
 
-| Situation | Start with |
-| --- | --- |
-| Vague idea with several directions | `big-bang` |
-| One problem you need pinned down | `goal-forge` |
-| An existing or stale issue to triage/vet before building | `goal-check` |
-| Related goals, bugs, and features that must all land | `campaign` |
-| A clear issue needing a repo-aware implementation plan | `delivery` |
-| An oversized issue to split, or a PR to cut into commits | `slicer` |
-| A grounded issue to take through branch, PR, gate, and polish | `factory` |
-| A PR, merged PR, or commit range to verify independently | `auditor` |
-| Working files that could be leaner, clearer, or better tested | `polish` |
-| A proposed issue/PR/migration whose blast radius you want mapped first | `consequences` |
-| One small, clear change | Just open a PR — skip `factory` unless you want the full lifecycle |
+Every skill is an independent entry point — skip whatever you do not need.
 
-## GitHub Workflow
+| Situation | Start with | Output |
+| --- | --- | --- |
+| Vague idea with competing directions | [`big-bang`](skills/big-bang/SKILL.md) | Local scratch docs + handoff (keeps discarded ideas off GitHub) |
+| One problem that needs pinning down | [`goal-forge`](skills/goal-forge/SKILL.md) | Grounded GitHub issue (`#<n>`) |
+| Existing or stale issue to vet before building | [`goal-check`](skills/goal-check/SKILL.md) | Terse verdict comment + label routing (or park/close) |
+| Related goals, bugs, and tracks that must land together | [`campaign`](skills/campaign/SKILL.md) | Epic tracking issue linking ordered child issues |
+| Clear issue needing a repo-aware implementation plan | [`delivery`](skills/delivery/SKILL.md) | Terse plan comment (`Read at <sha>`) + cold plan review |
+| Oversized issue to split, or a PR to cut into commits | [`slicer`](skills/slicer/SKILL.md) | Ordered child issues (`Part of #<n>`) or PR commit slices |
+| Grounded issue to take through branch, PR, gate, and polish | [`factory`](skills/factory/SKILL.md) | Branch, signed-off commits, gated PR ready for review |
+| Working files that could be leaner, clearer, or better tested | [`polish`](skills/polish/SKILL.md) | Separate per-file polish commits (`Polish-Primary:` trailer) |
+| PR, merged PR, or commit range to verify independently | [`auditor`](skills/auditor/SKILL.md) | Pre-merge `COMMENT` review (`P0`–`P2`) or post-merge triage issues |
+| Proposed issue, PR, or migration needing blast-radius analysis | [`consequences`](skills/consequences/SKILL.md) | Read-only forward impact trace |
+| `README.md` to create, modernize, or sync after milestones | [`readme`](skills/readme/SKILL.md) | Ground-truth drift sync + modern GitHub GFM design |
+| One small, obvious change | Just open a PR | Skip `factory` unless you want the full lifecycle |
 
-Shipyard works with **coarse granularity** and **zero repo bookkeeping files**:
+## Install
 
-- **Granularity:** 1 goal = 1 GitHub issue; 1 phase = 1 PR (oversized issues
-  split into ordered child issues with `blocked-by` edges, 1 PR each); slices
-  land as ordered commits on the PR branch.
-- **Adaptive labels:** agents inspect `AGENTS.md` / `CLAUDE.md` and
-  `gh label list` and apply the repo's appropriate labels for each state
-  (triage, planning, ready, parked, epic, audited, deferred) rather than
-  imposing a fixed taxonomy. Agents mutate labels directly by default, and defer
-  label transitions when repo rules state a reconciler or CI owns them.
-- **Assignee = human lock:** never take over an issue assigned to a human.
-  Parking assigns the human owner and applies the repo's parked/needs-review
-  label; unassigning and relabeling hands it back.
-- **Terse comments:** air-traffic-control style — fields and one-line bullets,
-  no prose essays. Progress updates edit one comment (`<!-- agent-status -->`);
-  clean post-merge audits post zero comments.
-- **`**Ruling:**` comments:** human decisions posted starting with
-  `**Ruling:**` supersede conflicting prose in the issue body or earlier plans.
-- **Honest partial PRs:** every PR carries the verbatim `Done when` checklist
-  with executed one-line evidence per item. Use `Fixes #<n>` only when all
-  items are met; use `Refs #<n>` for cohesive partial progress so the issue
-  stays open for the next PR.
-- **Merge authority & git safety:** `factory` stops at a **green,
-  ready-for-review PR** by default (merging only when repo policy or you
-  authorize it). Never overwrite foreign work, and never rebase or force-push a
-  shared or reviewed PR branch — merge base or fix forward.
+> [!IMPORTANT]
+> Shipyard drives process state through the GitHub CLI. Confirm `gh auth status`
+> is authenticated for your target repository before invoking GitHub-backed
+> skills.
 
-## Walkthrough
+### Claude Code
 
-One feature moving end to end: *add per-tenant rate limiting to an HTTP API.*
+```text
+/plugin marketplace add ianzepp/shipyard
+/plugin install shipyard@shipyard
+```
+
+Invoke naturally or by name (for example: *"use goal-forge to file an issue for
+per-tenant rate limiting"*).
+
+<details>
+<summary>Codex, Cursor, and other skill-reading harnesses</summary>
+
+Clone the repository and symlink the `skills/*/` folders into your harness's
+skills directory (example for Codex):
+
+```bash
+git clone https://github.com/ianzepp/shipyard ~/shipyard
+for s in ~/shipyard/skills/*/; do ln -s "$s" ~/.codex/skills/; done
+```
+
+Then invoke skills by name (for example, `$goal-forge`, `$factory`, or
+`$readme`).
+
+</details>
+
+## The Pipeline
+
+| Stage | Skill | Question answered |
+| --- | --- | --- |
+| Explore | [`big-bang`](skills/big-bang/SKILL.md) | What could this become, and which direction wins? |
+| Define | [`goal-forge`](skills/goal-forge/SKILL.md) | What are we building, in what architecture, and what proves it? |
+| Check / Triage | [`goal-check`](skills/goal-check/SKILL.md) | Is this issue current, valid, and ready for planning or building? |
+| Coordinate | [`campaign`](skills/campaign/SKILL.md) | How do related goals, bugs, and tracks land as one contract? |
+| Plan | [`delivery`](skills/delivery/SKILL.md) | How exactly should this issue be built and verified? |
+| Slice / Split | [`slicer`](skills/slicer/SKILL.md) | Should this split into child issues, or how do commits order inside one PR? |
+| Build | [`factory`](skills/factory/SKILL.md) | How do we implement, gate, polish, and close out one issue? |
+| Polish | [`polish`](skills/polish/SKILL.md) | Can each changed file be leaner, clearer, and better tested? |
+| Audit | [`auditor`](skills/auditor/SKILL.md) | Is the PR (or merged code on `main`) correct, safe, and honestly evidenced? |
+
+<details>
+<summary>End-to-end walkthrough: adding per-tenant rate limiting to an HTTP API</summary>
 
 1. **Explore *(optional)*:** Skip `big-bang` because the direction is clear
-   (use it in local scratch docs if weighing rate limits vs quotas vs billing).
+   (use it in local scratch docs when weighing rate limits vs quotas vs billing).
 2. **Define:** `goal-forge` talks through the problem, verifies middleware and
    tenant identity in live code, and files Issue `#42` (problem, architecture
    direction, non-goals, `Done when` checklist, validation, stop conditions).
@@ -125,10 +148,10 @@ One feature moving end to end: *add per-tenant rate limiting to an HTTP API.*
    → limiter/middleware/metrics → tidy commit), branches `agent/issue-42`, and
    commits each slice after sign-off (new behavior proves a failing test first
    via `red_first: yes`).
-6. **PR & Gate:** `factory` pushes the branch and opens PR `#43` with `Fixes
-   #42` and executed evidence for every `Done when` item. Once CI is green,
-   `poker-face` verifies `#42` + any `**Ruling:**` + the approved plan against
-   the diff, and read-only review checks correctness and test integrity
+6. **PR & Gate:** `factory` pushes the branch and opens PR `#43` with
+   `Fixes #42` and executed evidence for every `Done when` item. Once CI is
+   green, `poker-face` verifies `#42` + any `**Ruling:**` + the approved plan
+   against the diff, and read-only review checks correctness and test integrity
    (tallying any deleted/weakened tests). Blockers become rework commits on
    `#43`; two failed cycles on one finding park `#42` for your ruling.
 7. **Polish:** With the PR gate green, `polish` improves changed primary source
@@ -141,126 +164,115 @@ One feature moving end to end: *add per-tenant rate limiting to an HTTP API.*
    `auditor` checks `#43` against live `main` for cross-PR bugs and applies the
    repo's audited label.
 
-## The Skills
+</details>
+
+## Skill Catalog
 
 ### Planning
 
-- **[`big-bang`](skills/big-bang/SKILL.md):** Expands rough ideas into local
-  branch records, pressure tests, and research briefs without cluttering GitHub
-  issues or writing code. Promotes winners to `goal-forge` or `campaign`.
-- **[`goal-forge`](skills/goal-forge/SKILL.md):** Guided conversation grounded
-  in live code that files or refines one GitHub goal issue (`#<n>`).
-- **[`goal-check`](skills/goal-check/SKILL.md):** Read-only triage, readiness
-  check, and stale/parked-issue review against live `main`, git history, and
-  open issues; posts a terse verdict comment and routes labels.
-- **[`campaign`](skills/campaign/SKILL.md):** Epic/tracking issue coordinating
-  ordered child issues. Scope stays mandatory until every child lands with
-  verified evidence or is amended via `**Ruling:**`.
-- **[`delivery`](skills/delivery/SKILL.md):** Read-only planning pass that
-  posts a terse implementation plan comment (`Read at <sha>`) and runs a cold
-  plan review (`clear`, `blocking`, `split`, `needs-operator`).
+| Skill | Purpose |
+| --- | --- |
+| [`big-bang`](skills/big-bang/SKILL.md) | Expands rough ideas into local branch records, pressure tests, and research briefs without cluttering GitHub; promotes winners to `goal-forge` or `campaign` |
+| [`goal-forge`](skills/goal-forge/SKILL.md) | Guided conversation grounded in live code that files or refines one GitHub goal issue (`#<n>`) |
+| [`goal-check`](skills/goal-check/SKILL.md) | Read-only triage, readiness check, and stale/parked-issue review against live `main`, git history, and open issues |
+| [`campaign`](skills/campaign/SKILL.md) | Epic/tracking issue coordinating ordered child issues until every child lands with verified evidence or `**Ruling:**` |
+| [`delivery`](skills/delivery/SKILL.md) | Read-only planning pass posting a terse implementation plan comment (`Read at <sha>`) + cold plan review |
 
-### Build and Review
+### Build & Review
 
-- **[`slicer`](skills/slicer/SKILL.md):** Splits oversized issues into ≤ 6
-  ordered child issues (`Part of #<n>`, `blocked-by`), cuts one PR into ordered
-  commit slices + tidy commit, and cuts rework from blocking PR reviews or CI.
-- **[`factory`](skills/factory/SKILL.md):** Runs one issue end to end: intake →
-  plan/slice → branch & signed-off commits → PR (`Fixes`/`Refs` + `Done when`)
-  → PR gate → polish → due audit → ready for review (merging only when
-  authorized).
-- **[`polish`](skills/polish/SKILL.md):** Subtractive per-file improvement loop
-  in separate commits (`Polish-Primary:` trailer). Includes
-  `scripts/suggest-polish-files.py` for churn-based candidate ranking.
-- **[`auditor`](skills/auditor/SKILL.md):** Read-only audit in two modes:
-  pre-merge PR audit (pinned `base..head`, anti-thrash across review rounds,
-  test-weakening tally, `COMMENT` review) and post-merge holistic `main` audit
-  (zero nits, sanitized triage issues for real bugs, audited label).
+| Skill | Purpose |
+| --- | --- |
+| [`slicer`](skills/slicer/SKILL.md) | Splits oversized issues into ≤ 6 ordered child issues (`Part of #<n>`, `blocked-by`), cuts one PR into ordered commit slices, or cuts rework slices |
+| [`factory`](skills/factory/SKILL.md) | Runs one issue end to end: intake → plan/slice → branch & signed-off commits → PR → gate → polish → due audit → ready for review |
+| [`polish`](skills/polish/SKILL.md) | Subtractive per-file improvement loop in separate commits (`Polish-Primary:` trailer); includes `scripts/suggest-polish-files.py` |
+| [`auditor`](skills/auditor/SKILL.md) | Read-only pre-merge PR audit (pinned `base..head`, anti-thrash, test-weakening tally) and post-merge holistic `main` audit |
 
-### Review Lenses
+### Review Lenses & Utilities
 
-| Lens | Focus | Notes |
+| Skill | Focus | Notes |
 | --- | --- | --- |
 | [`correctness`](skills/correctness/SKILL.md) | Behavioral bugs, invariant breaks, races, data loss | Go, Python, Rust, TypeScript checklists; supports domain splits |
 | [`poker-face`](skills/poker-face/SKILL.md) | Requirement truth vs issue, `**Ruling:**`, and approved plan | Mandatory at PR gate; enforces `Fixes` vs `Refs` `Done when` honesty |
 | [`cleanliness`](skills/cleanliness/SKILL.md) | Behavior-preserving structure, boundaries, complexity | Runs as PR tidy commit; scanner mode files deduped `[CLEAN][<area>]` issues; includes Rust census script |
-| [`housekeeping`](skills/housekeeping/SKILL.md) | Inflection-point maintenance: mechanical block (never tests) → test boundaries → banned-pattern ratchet | Dedicated maintenance PR on a clean tree; Go/Python/Rust/TS ratchet templates |
+| [`housekeeping`](skills/housekeeping/SKILL.md) | Inflection-point maintenance: mechanical block → test boundaries → banned-pattern ratchet | Dedicated maintenance PR on a clean tree; Go/Python/Rust/TS ratchet templates |
 | [`consequences`](skills/consequences/SKILL.md) | Read-only forward blast-radius trace | Inspects an issue/PR/proposal and posts a concise impact trace |
 | [`red-green`](skills/red-green/SKILL.md) | Testability decomposition and two-wave unit coverage loops | Broad and incremental modes; ends at a clearance gate |
+| [`readme`](skills/readme/SKILL.md) | Modern GitHub `README.md` design and ground-truth repo sync | Standalone utility (great before releases or after milestones); includes `scripts/readme-audit.py` |
 
-## Principles
+## GitHub Workflow
 
-- **Repo is ground truth:** live code, tests, and history beat issue prose and
-  PR summaries.
-- **Git holds code; GitHub holds state:** no repo-tracked `ledger.md` or
-  process markdown clutter.
-- **Scope is a contract:** every `Done when` item stays mandatory until met
-  with executed evidence or amended by a `**Ruling:**` comment.
-- **Honest partials beat false claims:** use `Refs #n` for partial progress;
-  reserve `Fixes #n` for full verified completion.
-- **Tests prove the target:** new behavior and bug fixes prove a failing test
-  first; never weaken or delete tests without justification.
-- **Terse comments:** air-traffic-control strips over prose essays; zero
-  comments on clean post-merge audits.
-- **Git safety:** never overwrite foreign work or rebase/force-push reviewed PR
-  branches; fix forward.
-- **Uncertainty parks cleanly:** assign the human owner with ≤ 3 concrete
-  options rather than bluffing.
-- **Subtract first:** ask what can leave before asking what to add.
+Shipyard works with **coarse granularity** and **zero repo bookkeeping files**:
+
+- **Granularity:** 1 goal = 1 GitHub issue; 1 phase = 1 PR (oversized issues
+  split into ordered child issues with `blocked-by` edges, 1 PR each); slices
+  land as ordered commits on the PR branch.
+- **Adaptive labels:** agents inspect `AGENTS.md` / `CLAUDE.md` and
+  `gh label list` and apply the repo's labels for each state (triage, planning,
+  ready, parked, epic, audited, deferred) rather than imposing a fixed taxonomy.
+  Agents mutate labels directly unless repo rules state a reconciler or CI owns
+  transitions.
+- **Assignee = human lock:** never take over an issue assigned to a human.
+  Parking assigns the human owner with ≤ 3 concrete options; unassigning and
+  relabeling hands it back.
+- **Terse comments:** air-traffic-control strips over prose essays. Progress
+  updates edit one comment (`<!-- agent-status -->`); clean post-merge audits
+  post zero comments.
+- **`**Ruling:**` precedence:** human decisions posted starting with
+  `**Ruling:**` supersede conflicting prose in the issue body or earlier plans.
+- **Honest partial PRs:** every PR carries the verbatim `Done when` checklist
+  with executed one-line evidence per item. Use `Fixes #<n>` only when all
+  items pass; use `Refs #<n>` for cohesive partial progress.
+- **Merge authority & git safety:** `factory` stops at a **green,
+  ready-for-review PR** by default (merging only when repo policy or you
+  authorize it). Never overwrite foreign work or rebase/force-push reviewed PR
+  branches — fix forward.
 
 ## One Agent or Many
 
-Every skill works with one agent and `gh`. With subagents, `goal-check`,
-`delivery` plan review, `poker-face`, and `auditor` prefer an independent
-reviewer, `factory` can parallelize disjoint slices in separate worktrees, and
-`correctness` can split domains.
+Every skill works with a single agent and `gh`, and scales naturally when
+subagents are available:
 
-Without subagents (or under a single GitHub account where GitHub rejects
-`--approve` / `--request-changes` on your own PR):
+| Capability | Single Agent | With Subagents |
+| --- | --- | --- |
+| Plan & goal review (`goal-check`, `delivery`, `poker-face`) | Self-contained cold pass (`Evaluator mode: self-contained cold pass`) | Independent cold reviewer |
+| Parallel implementation (`factory`) | Serial ordered slices on PR branch | Disjoint slices parallelized in separate worktrees |
+| Correctness review (`correctness`) | Single-pass checklist review | Domain-split parallel reviewers |
+| Audit (`auditor`) | `COMMENT` review reporting `Evaluator mode: self-audit` | Independent read-only auditor |
 
-- `auditor` posts a `COMMENT` review reporting `Evaluator mode: self-audit`,
-  rebuilds requirements before reading PR summaries, and caps trust-boundary
-  changes (auth, permissions, tenancy, data migration, persistence formats,
-  money/destructive-data paths, security-sensitive input) at `residual` with an
-  `"independent review required"` item until another reviewer signs off or you
-  post a `**Ruling:**`.
-- `goal-check`, `delivery` plan review, `poker-face`, and `red-green` Wave 2
-  run a self-contained cold pass (`Evaluator mode: self-contained cold pass`).
+> [!NOTE]
+> In single-agent / self-audit mode, `auditor` rebuilds requirements before
+> reading PR summaries and caps trust-boundary changes (auth, permissions,
+> tenancy, migrations, persistence formats, money/destructive paths, security
+> inputs) at `residual` with an *"independent review required"* item until
+> another reviewer signs off or you post a `**Ruling:**`.
 
-## Prerequisites & Install
+<details>
+<summary>Core principles & repository layout</summary>
 
-Requires the GitHub CLI (`gh auth status`) configured for the target repository.
+### Principles
 
-### Claude Code
+- **Repo is ground truth:** live code, tests, and history beat issue prose and
+  PR summaries.
+- **Scope is a contract:** every `Done when` item stays mandatory until met
+  with executed evidence or amended by a `**Ruling:**` comment.
+- **Tests prove the target:** new behavior and bug fixes prove a failing test
+  first; never weaken or delete tests without justification.
+- **Subtract first:** ask what can leave before asking what to add.
 
-```text
-/plugin marketplace add ianzepp/shipyard
-/plugin install shipyard@shipyard
-```
-
-Invoke naturally or by name (e.g. *"use goal-forge to file an issue for this
-feature"*).
-
-### Codex and other harnesses
-
-```bash
-git clone https://github.com/ianzepp/shipyard ~/shipyard
-for s in ~/shipyard/skills/*/; do ln -s "$s" ~/.codex/skills/; done
-```
-
-Then invoke by name (e.g. `$goal-forge` or `$factory`).
-
-## Repository Layout
+### Repository Layout
 
 ```text
 skills/<name>/
   SKILL.md            name, description, and procedure
   references/         detail loaded only when needed
-  scripts/            deterministic helpers (polish, cleanliness)
+  scripts/            deterministic helpers (polish, cleanliness, readme)
   agents/openai.yaml  display metadata for compatible harnesses
+assets/               dark/light theme-aware SVG graphics
 .claude-plugin/       Claude Code plugin and marketplace manifests
 ```
 
+</details>
+
 ## License
 
-MIT
+[MIT](LICENSE)
