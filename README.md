@@ -146,6 +146,7 @@ counters each failure mode directly:
 | PR, merged PR, or commit range to verify independently | [`auditor`](skills/auditor/SKILL.md) | Pre-merge `COMMENT` review (`P0`–`P2`) or post-merge triage issues |
 | Proposed issue, PR, or migration needing blast-radius analysis | [`consequences`](skills/consequences/SKILL.md) | Read-only forward impact trace |
 | `README.md` to create, modernize, or sync after milestones | [`readme`](skills/readme/SKILL.md) | Ground-truth drift sync + modern GitHub GFM design |
+| Logs, benchmarks, or telemetry needing a visual report | [`reporting`](skills/reporting/SKILL.md) | Verified stats spec + themed HTML/PNG/PDF dossier (`audit-broadsheet`, `lab-notebook`, `field-notebook`, `whiteboard-marker`, `blueprint`) |
 | One small, obvious change | Just open a PR | Skip `factory` unless you want the full lifecycle |
 
 ## Install
@@ -213,6 +214,7 @@ Then invoke skills by name (for example, `$goal-forge`, `$factory`, or
 | [`consequences`](skills/consequences/SKILL.md) | Read-only forward blast-radius trace | Inspects an issue/PR/proposal and posts a concise impact trace |
 | [`red-green`](skills/red-green/SKILL.md) | Testability decomposition and two-wave unit coverage loops | Broad and incremental modes; ends at a clearance gate |
 | [`readme`](skills/readme/SKILL.md) | Modern GitHub `README.md` design and ground-truth repo sync | Standalone utility (great before releases or after milestones); includes `scripts/readme-audit.py` |
+| [`reporting`](skills/reporting/SKILL.md) | Grounded statistical reports and visual dossiers for human consumption | Theme-agnostic JSON data contract + 5 visual themes (`audit-broadsheet`, `lab-notebook`, `field-notebook`, `whiteboard-marker`, `blueprint`); includes `scripts/render-report.py` for HTML/PNG/PDF |
 
 ## GitHub Workflow
 
@@ -277,7 +279,7 @@ Shipyard works with **coarse granularity** and **zero repo bookkeeping files**:
 skills/<name>/
   SKILL.md            name, description, and procedure
   references/         detail loaded only when needed
-  scripts/            deterministic helpers (polish, cleanliness, readme)
+  scripts/            deterministic helpers (polish, cleanliness, readme, reporting)
   agents/openai.yaml  display metadata for compatible harnesses
 assets/               animated hero & dual-theme pipeline SVGs + card icons
 .claude-plugin/       Claude Code plugin and marketplace manifests

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Reporting"
+  short_description: "Generate grounded visual statistical reports and dossiers with pluggable themes"
+  default_prompt: "Use $reporting to compute verified statistics and render a visual report document (HTML, PNG, or PDF) using a Shipyard reporting theme."
