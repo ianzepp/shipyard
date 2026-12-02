@@ -43,6 +43,17 @@ class ValidationTests(unittest.TestCase):
                                 {"label": "Latency", "from": 50, "to": 30, "min": 100, "max": 20}
                             ],
                         },
+                        {
+                            "type": "code_block",
+                            "code": "   ",
+                            "highlight_lines": [0],
+                        },
+                        {
+                            "type": "code_compare",
+                            "layout": "diagonal",
+                            "left": {"label": "", "code": "fn a() {}"},
+                            "right": {"label": "After", "code": ""},
+                        },
                     ],
                 }
             ],
@@ -55,6 +66,11 @@ class ValidationTests(unittest.TestCase):
         self.assertIn("unsupported block type 'unknown_widget'", joined)
         self.assertIn("expected 2 values to match 3 columns", joined)
         self.assertIn("'max' must be greater than 'min'", joined)
+        self.assertIn("code: required non-empty code string", joined)
+        self.assertIn("highlight_lines: must be a list of positive 1-based", joined)
+        self.assertIn("layout: invalid value 'diagonal'", joined)
+        self.assertIn("left.label: required non-empty label", joined)
+        self.assertIn("right.code: required non-empty code string", joined)
 
     def test_warns_on_stacked_bar_sum_drift_and_placeholders(self) -> None:
         spec = {
@@ -116,6 +132,32 @@ class FormattingAndRenderingTests(unittest.TestCase):
                             "Verified against `git log --since=60d`.",
                         ],
                     },
+                    {
+                        "type": "code_block",
+                        "title": "Faber Postfix Static",
+                        "lang": "faber",
+                        "badge": "faber check",
+                        "badge_tone": "positive",
+                        "line_numbers": True,
+                        "highlight_lines": [1],
+                        "code": "fn norm2(x: f64) static -> f64 {\n    return x * x // <script>xss</script>\n}",
+                        "output": "=> 4.0 <img onerror=1>",
+                    },
+                    {
+                        "type": "code_compare",
+                        "title": "Dual Surface Proof",
+                        "left": {
+                            "label": "English (en)",
+                            "lang": "faber",
+                            "code": "fn id(s: string) -> string { return s }",
+                        },
+                        "right": {
+                            "label": "Latin (la)",
+                            "tone": "positive",
+                            "lang": "faber",
+                            "code": "functio id(s: textus) -> textus { redde s }",
+                        },
+                    },
                 ],
             }
         )
@@ -126,6 +168,7 @@ class FormattingAndRenderingTests(unittest.TestCase):
 
         expected_themes = {
             "audit-broadsheet": "audit-broadsheet",
+            "studio-dark": "studio-glow",
             "lab-notebook": "coffee-ring",
             "field-notebook": "field-pin",
             "blueprint": "bp-crease",
@@ -148,6 +191,11 @@ class FormattingAndRenderingTests(unittest.TestCase):
                 self.assertIn("receipt-chip", html_doc)
                 self.assertIn("bar-row-fill", html_doc)
                 self.assertIn("notes-list", html_doc)
+                self.assertIn("code-block-wrap", html_doc)
+                self.assertIn("code-compare-wrap", html_doc)
+                self.assertIn("functio", html_doc)
+                self.assertNotIn("<script>xss</script>", html_doc)
+                self.assertNotIn("<img onerror=1>", html_doc)
                 self.assertIn("SHIPYARD REPORT", html_doc)
                 if theme_id != "audit-broadsheet":
                     self.assertIn(signature_marker, html_doc)
@@ -160,7 +208,14 @@ class FormattingAndRenderingTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(0, list_proc.returncode)
-        for tid in ("audit-broadsheet", "lab-notebook", "field-notebook", "blueprint", "whiteboard-marker"):
+        for tid in (
+            "audit-broadsheet",
+            "studio-dark",
+            "lab-notebook",
+            "field-notebook",
+            "blueprint",
+            "whiteboard-marker",
+        ):
             self.assertIn(tid, list_proc.stdout)
 
         with tempfile.TemporaryDirectory() as tmp:

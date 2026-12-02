@@ -9,7 +9,176 @@ from __future__ import annotations
 
 from typing import Any
 
-from themes.formatting import clamp_pct, escape_html, format_inline
+from themes.formatting import clamp_pct, escape_html, format_inline, highlight_code
+
+SHARED_CODE_CSS = r"""
+/* ── Shared Code Block & Code Compare Primitives ─────────────────── */
+.code-block-wrap,
+.code-compare-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.code-compare-heading {
+  font-family: var(--font-mono, monospace);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--code-heading, inherit);
+  opacity: 0.85;
+}
+
+.code-compare-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  align-items: stretch;
+}
+
+.code-compare-grid.is-stack {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.code-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border: 1px solid var(--code-border, rgba(128, 128, 128, 0.35));
+  background: var(--code-bg, #16181d);
+  color: var(--code-fg, #e6edf3);
+  overflow: hidden;
+}
+
+.code-card.tone-positive {
+  border-color: var(--code-border-positive, var(--positive, #0e7a6d));
+}
+
+.code-card.tone-alert {
+  border-color: var(--code-border-alert, var(--accent, #d9381e));
+}
+
+.code-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  background: var(--code-head-bg, rgba(255, 255, 255, 0.05));
+  border-bottom: 1px solid var(--code-border, rgba(128, 128, 128, 0.28));
+  font-family: var(--font-mono, monospace);
+  font-size: 9.6px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--code-head-fg, var(--code-fg, #cbd5e1));
+}
+
+.code-card-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.code-badge {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  border: 1px solid currentColor;
+  color: var(--code-badge-neutral, #94a3b8);
+}
+
+.code-badge.tone-positive { color: var(--code-badge-positive, #34d399); }
+.code-badge.tone-alert { color: var(--code-badge-alert, #f87171); }
+.code-badge.tone-amber { color: var(--code-badge-amber, #fbbf24); }
+
+.code-pre {
+  margin: 0;
+  padding: 9px 11px;
+  font-family: var(--font-mono, monospace);
+  font-size: 11px;
+  line-height: 1.48;
+  tab-size: 2;
+  overflow-x: auto;
+  flex: 1;
+}
+
+.code-line {
+  display: flex;
+  align-items: baseline;
+  min-width: min-content;
+  padding: 0 3px;
+  margin: 0 -3px;
+}
+
+.code-line.is-hl {
+  background: var(--code-hl-bg, rgba(255, 200, 60, 0.13));
+  border-left: 2px solid var(--code-hl-bar, #f59e0b);
+  padding-left: 5px;
+}
+
+.code-line.is-add {
+  background: var(--code-add-bg, rgba(46, 160, 67, 0.16));
+  color: var(--code-add-fg, inherit);
+}
+
+.code-line.is-del {
+  background: var(--code-del-bg, rgba(248, 81, 73, 0.16));
+  color: var(--code-del-fg, inherit);
+}
+
+.code-line.is-hunk {
+  color: var(--tok-cmt, #8b949e);
+}
+
+.code-ln {
+  user-select: none;
+  flex-shrink: 0;
+  width: 2.1em;
+  padding-right: 0.75em;
+  text-align: right;
+  color: var(--code-ln, rgba(148, 163, 184, 0.5));
+  font-variant-numeric: tabular-nums;
+}
+
+.code-lc {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.tok-kw { color: var(--tok-kw, #ff7b72); font-weight: 600; }
+.tok-type { color: var(--tok-type, #79c0ff); }
+.tok-fn { color: var(--tok-fn, #d2a8ff); }
+.tok-str { color: var(--tok-str, #a5d6ff); }
+.tok-num { color: var(--tok-num, #ffa657); }
+.tok-attr { color: var(--tok-attr, #f2cc60); }
+.tok-cmt { color: var(--tok-cmt, #8b949e); font-style: italic; }
+
+.code-output {
+  padding: 5px 10px;
+  border-top: 1px dashed var(--code-border, rgba(128, 128, 128, 0.3));
+  background: var(--code-out-bg, rgba(0, 0, 0, 0.22));
+  font-family: var(--font-mono, monospace);
+  font-size: 10.3px;
+  line-height: 1.4;
+  color: var(--code-out-fg, #a7f3d0);
+  white-space: pre-wrap;
+}
+
+.code-caption {
+  font-size: 11px;
+  line-height: 1.38;
+  opacity: 0.84;
+}
+
+@media (max-width: 900px) {
+  .code-compare-grid { grid-template-columns: 1fr; }
+}
+"""
 
 
 def render_title_with_slashes(title: str) -> str:
@@ -337,6 +506,88 @@ def render_notes(block: dict[str, Any]) -> str:
     return f'<ul class="notes-list">{lis}</ul>'
 
 
+def _render_single_code_card(
+    pane: dict[str, Any],
+    *,
+    default_title: str = "",
+) -> str:
+    title = escape_html(pane.get("title") or pane.get("label") or default_title)
+    lang = str(pane.get("lang") or "")
+    badge = escape_html(pane.get("badge") or pane.get("tag") or (lang.upper() if lang else ""))
+    badge_tone = escape_html(pane.get("badge_tone") or pane.get("tone") or "neutral")
+    card_tone = escape_html(pane.get("tone") or "neutral")
+    line_numbers = bool(pane.get("line_numbers", False))
+    highlight_lines = pane.get("highlight_lines") or []
+    code_html = highlight_code(
+        str(pane.get("code") or ""),
+        lang=lang,
+        line_numbers=line_numbers,
+        highlight_lines=highlight_lines,
+    )
+
+    head_html = ""
+    if title or badge:
+        badge_html = (
+            f'<span class="code-badge tone-{badge_tone}">{badge}</span>'
+            if badge
+            else ""
+        )
+        head_html = (
+            '<div class="code-card-head">'
+            f'<span class="code-card-title">{title}</span>'
+            f"{badge_html}"
+            "</div>"
+        )
+
+    out_raw = pane.get("output")
+    out_html = (
+        f'<div class="code-output">{escape_html(out_raw)}</div>'
+        if out_raw is not None and str(out_raw).strip()
+        else ""
+    )
+
+    return (
+        f'<div class="code-card tone-{card_tone}">'
+        f"{head_html}"
+        f'<pre class="code-pre"><code>{code_html}</code></pre>'
+        f"{out_html}"
+        "</div>"
+    )
+
+
+def render_code_block(block: dict[str, Any]) -> str:
+    card = _render_single_code_card(block)
+    caption = block.get("caption")
+    cap_html = (
+        f'<div class="code-caption">{format_inline(caption)}</div>'
+        if caption
+        else ""
+    )
+    return f'<div class="code-block-wrap">{card}{cap_html}</div>'
+
+
+def render_code_compare(block: dict[str, Any]) -> str:
+    heading = escape_html(block.get("title") or "")
+    head_html = f'<div class="code-compare-heading">{heading}</div>' if heading else ""
+    layout = str(block.get("layout") or "split").strip().lower()
+    grid_cls = "code-compare-grid is-stack" if layout == "stack" else "code-compare-grid"
+    left_card = _render_single_code_card(block.get("left") or {}, default_title="BEFORE")
+    right_card = _render_single_code_card(block.get("right") or {}, default_title="AFTER")
+    caption = block.get("caption")
+    cap_html = (
+        f'<div class="code-caption">{format_inline(caption)}</div>'
+        if caption
+        else ""
+    )
+    return (
+        '<div class="code-compare-wrap">'
+        f"{head_html}"
+        f'<div class="{grid_cls}">{left_card}{right_card}</div>'
+        f"{cap_html}"
+        "</div>"
+    )
+
+
 def render_panel(
     section: dict[str, Any],
     index: int,
@@ -372,6 +623,10 @@ def render_panel(
             blocks_html.append(render_bar_list(block))
         elif btype == "notes":
             blocks_html.append(render_notes(block))
+        elif btype == "code_block":
+            blocks_html.append(render_code_block(block))
+        elif btype == "code_compare":
+            blocks_html.append(render_code_compare(block))
 
     return (
         '<section class="panel">'
@@ -519,7 +774,8 @@ def build_html_document(
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>{doc_title}</title>
-  <style>{css}</style>
+  <style>{SHARED_CODE_CSS}
+{css}</style>
 </head>
 <body>
   <div class="sheet">

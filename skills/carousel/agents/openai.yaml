@@ -1,0 +1,4 @@
+interface:
+  display_name: "Carousel"
+  short_description: "Generate multi-slide LinkedIn PDF carousels and social PNG slide decks"
+  default_prompt: "Use $carousel to turn verified repo features, code, and benchmarks into a multi-slide LinkedIn PDF carousel and PNG slide deck."

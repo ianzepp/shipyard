@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from themes.base import SHARED_CODE_CSS, render_code_block, render_code_compare
 from themes.formatting import clamp_pct, escape_html, format_inline
 
 THEME_META: dict[str, Any] = {
@@ -50,6 +51,26 @@ CSS = r"""
   --chip-bg: #f3f1eb;
   --bar-muted: #939598;
   --bar-paper: #e6e4de;
+  --code-bg: #171717;
+  --code-fg: #f0eee8;
+  --code-head-bg: #222220;
+  --code-head-fg: #d6d3ca;
+  --code-border: #141414;
+  --code-border-positive: #0e7a6d;
+  --code-border-alert: #d9381e;
+  --code-badge-neutral: #a8a49c;
+  --code-badge-positive: #4dd0bd;
+  --code-badge-alert: #ff775c;
+  --code-badge-amber: #f5b642;
+  --code-out-bg: #101010;
+  --code-out-fg: #6ee7b7;
+  --tok-kw: #ff7a5c;
+  --tok-type: #67d4c4;
+  --tok-fn: #f3c979;
+  --tok-str: #b9e4c9;
+  --tok-num: #fca572;
+  --tok-attr: #e5b869;
+  --tok-cmt: #8a867d;
   --font-sans: 'Inter', 'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif;
   --font-mono: 'JetBrains Mono', 'SF Mono', 'IBM Plex Mono', ui-monospace, 'Cascadia Code', Menlo, Monaco, Consolas, monospace;
 }
@@ -1250,6 +1271,8 @@ BLOCK_RENDERERS = {
     "receipts": _render_receipts,
     "bar_list": _render_bar_list,
     "notes": _render_notes,
+    "code_block": render_code_block,
+    "code_compare": render_code_compare,
 }
 
 
@@ -1389,7 +1412,8 @@ def render_document(spec: dict[str, Any]) -> str:
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>{doc_title}</title>
-  <style>{CSS}</style>
+  <style>{SHARED_CODE_CSS}
+{CSS}</style>
 </head>
 <body>
   <div class="sheet">

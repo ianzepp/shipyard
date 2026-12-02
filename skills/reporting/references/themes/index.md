@@ -9,6 +9,7 @@ aesthetics can live side by side and re-render the exact same data.
 | Theme ID | Name | Visual World | Best For | Spec |
 | --- | --- | --- | --- | --- |
 | `audit-broadsheet` *(default)* | Audit Broadsheet | Graph-paper stock, obsidian bars, vermilion + deep teal | High-density engineering audits, benchmark comparisons, postmortems, telemetry dossiers | [audit-broadsheet.md](audit-broadsheet.md) |
+| `studio-dark` | Studio Dark | Carbon-obsidian canvas, elevated slate cards, luminous IDE syntax tokens, coral-vermilion + emerald | Programming-language & SDK version release broadsheets, compiler changelogs, dark-feed X/GitHub cards | [studio-dark.md](studio-dark.md) |
 | `lab-notebook` | Lab Notebook | Aged ruled parchment, purely monochrome sepia ink & graphite, hatched bars, pinned notes | Research reports, experiment write-ups, mechanism-heavy benchmark analyses, B&W-safe printouts | [lab-notebook.md](lab-notebook.md) |
 | `field-notebook` | Field Notebook | Dot-grid survey paper, espresso ink, terracotta accents, sage wins, index tabs | Build logs, migration journeys, operational surveys, multi-stage engineering readouts | [field-notebook.md](field-notebook.md) |
 | `whiteboard-marker` | Whiteboard Marker | Porcelain dry-erase board, functional cobalt/crimson/green markers, sticky-note callouts | Sprint retros, architecture reviews, before/after comparisons, leadership/founder readouts | [whiteboard-marker.md](whiteboard-marker.md) |
@@ -21,6 +22,8 @@ themes registered in the renderer.
 
 - **Default to `audit-broadsheet`** when the user asks for an audit, telemetry
   breakdown, benchmark comparison, or dense dossier without naming a theme.
+- **Pick `studio-dark`** for programming-language or SDK release broadsheets,
+  syntax-heavy changelogs, or dark-mode social/announcement visuals.
 - **Pick `whiteboard-marker`** for stakeholder readouts, sprint/product reviews,
   or approachable before/after comparisons.
 - **Pick `lab-notebook`** for research experiments, ablation write-ups, or

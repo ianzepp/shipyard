@@ -1,0 +1,4 @@
+interface:
+  display_name: "Reel"
+  short_description: "Generate short-form animated technical MP4 videos for X and release launches"
+  default_prompt: "Use $reel to storyboard verified code, benchmarks, and release highlights and render a short-form animated H.264 MP4 video and poster image."

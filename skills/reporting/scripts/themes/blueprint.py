@@ -51,6 +51,28 @@ CSS = r"""
   --amber: #f5a623;
   --amber-tint: rgba(245, 166, 35, 0.12);
   --mint: #5ce6c8;
+  --code-bg: rgba(6, 16, 34, 0.92);
+  --code-fg: #eef7ff;
+  --code-head-bg: rgba(102, 212, 255, 0.11);
+  --code-head-fg: #9fd8f2;
+  --code-border: rgba(102, 212, 255, 0.42);
+  --code-border-positive: #5ce6c8;
+  --code-border-alert: #f5a623;
+  --code-badge-neutral: #9fd8f2;
+  --code-badge-positive: #5ce6c8;
+  --code-badge-alert: #f5a623;
+  --code-badge-amber: #f5a623;
+  --code-out-bg: rgba(4, 11, 24, 0.95);
+  --code-out-fg: #5ce6c8;
+  --code-hl-bg: rgba(245, 166, 35, 0.14);
+  --code-hl-bar: #f5a623;
+  --tok-kw: #f5a623;
+  --tok-type: #66d4ff;
+  --tok-fn: #eef7ff;
+  --tok-str: #5ce6c8;
+  --tok-num: #ffd166;
+  --tok-attr: #9fd8f2;
+  --tok-cmt: rgba(159, 216, 242, 0.58);
   --font-sans: 'Inter', 'Helvetica Neue', -apple-system, BlinkMacSystemFont, sans-serif;
   --font-mono: 'JetBrains Mono', 'SF Mono', 'IBM Plex Mono', ui-monospace, Menlo, Consolas, monospace;
 }

@@ -229,6 +229,53 @@ Compact bulleted list for methodology caveats, next actions, or concise takeaway
 }
 ```
 
+### `code_block`
+
+Verified source snippet, compiler diagnostic, or CLI invocation with optional
+line numbers, highlighted line indices, and pinned output strip.
+
+```json
+{
+  "type": "code_block",
+  "title": "POSTFIX GENERIS CALLABLE DISCIPLINE",
+  "lang": "faber",
+  "badge": "faber check ✓",
+  "badge_tone": "positive",
+  "line_numbers": true,
+  "highlight_lines": [1],
+  "code": "fn norm2(x: f64, y: f64) static -> f64 {\n    return (x * x + y * y).sqrt()\n}",
+  "output": "=> 5.0 (clif-jit · 0 heap allocs)",
+  "caption": "Verified with `faber check` against v1.28."
+}
+```
+
+### `code_compare`
+
+Side-by-side (`"layout": "split"`, default) or stacked (`"layout": "stack"`)
+before/after syntax, migration diff, or multi-locale surface comparison.
+
+```json
+{
+  "type": "code_compare",
+  "title": "CALLABLE MODIFIER SYNTAX // v1.27 VS v1.28",
+  "layout": "split",
+  "left": {
+    "label": "v1.27 PREFIX FORM",
+    "tag": "LEGACY",
+    "tone": "muted",
+    "lang": "faber",
+    "code": "static fn zero() -> i64 {\n    return 0\n}"
+  },
+  "right": {
+    "label": "v1.28 POSTFIX DISCIPLINE",
+    "tag": "CANONICAL",
+    "tone": "positive",
+    "lang": "faber",
+    "code": "fn zero() static -> i64 {\n    return 0\n}"
+  }
+}
+```
+
 ## Validation Rules
 
 `render-report.py` validates every spec before rendering:

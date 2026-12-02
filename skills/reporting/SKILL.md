@@ -1,6 +1,6 @@
 ---
 name: reporting
-description: Generate grounded, visually crafted statistical reports and dossier documents for human consumption. Separates verified data computation (denominators, deduping, polarity, git/log receipts) from pluggable visual themes (audit-broadsheet, lab-notebook, field-notebook, whiteboard-marker, and blueprint), rendering self-contained HTML5 plus optional high-DPI PNG and PDF exports. Use when asked to build an executive/engineering audit, benchmark comparison, sprint/release telemetry summary, postmortem dossier, or any visual report from logs, git history, CI, metrics, or structured datasets.
+description: Generate grounded, visually crafted statistical reports, version release broadsheets, and dossier documents for human consumption. Separates verified data computation (denominators, deduping, polarity, compiler/git/log receipts) from pluggable visual themes (audit-broadsheet, studio-dark, lab-notebook, field-notebook, whiteboard-marker, and blueprint), rendering self-contained HTML5 plus optional high-DPI PNG and PDF exports. Use when asked to build an executive/engineering audit, version release or language changelog broadsheet, benchmark comparison, sprint/release telemetry summary, postmortem dossier, or any visual report from logs, git history, CI, metrics, or structured datasets.
 ---
 
 # Reporting
@@ -19,7 +19,7 @@ Reporting strictly separates **data truth** from **visual presentation**:
    ([references/themes/index.md](references/themes/index.md)).
 
 Because the spec is theme-agnostic, the same verified report renders cleanly
-across all registered themes (`audit-broadsheet`, `lab-notebook`,
+across all registered themes (`audit-broadsheet`, `studio-dark`, `lab-notebook`,
 `field-notebook`, `whiteboard-marker`, `blueprint`) and any future theme added
 to `references/themes/` and `scripts/themes/`.
 
@@ -28,6 +28,7 @@ to `references/themes/` and `scripts/themes/`.
 | Mode | Use when | Deliverable |
 | --- | --- | --- |
 | **Broadsheet** *(default)* | Dense single-view audit, benchmark comparison, or executive dossier meant to be read at a glance or shared as an image | Self-contained HTML + high-DPI PNG (and/or PDF) using `audit-broadsheet` |
+| **Release Broadsheet** | Version release announcement, programming-language changelog, or SDK migration summary combining syntax diffs (`code_compare` / `code_block`), benchmark shifts, and commit receipts | Self-contained HTML + high-DPI PNG (`studio-dark` or `audit-broadsheet`) |
 | **Multi-Section Document** | Larger postmortem, quarterly review, or multi-domain analysis that spans multiple visual bands | Full-width + 2-column HTML + print-ready PDF |
 | **Data-Only / Refresh** | Re-running statistics against updated inputs or switching visual themes without rewriting prose | Updated `report.json` + re-rendered HTML/PNG/PDF |
 
@@ -88,8 +89,9 @@ to `references/themes/` and `scripts/themes/`.
      polarity naturally).
    - **Panel 03 (Evidence Receipts):** `receipts` ledger pairing exact commit
      SHAs, PR numbers, or `file:line` chips with 1–2 line factual findings.
-   - *(Optional)* `bar_list` for ranked top drivers and `notes` for compact
-     methodology caveats or action items.
+   - *(Optional)* `code_block` and `code_compare` for verified source snippets,
+     before/after syntax shifts, or CLI outputs; `bar_list` for ranked top
+     drivers; and `notes` for compact methodology caveats or action items.
    - **Footer:** uppercase `provenance` strip (tool, dedupe keys, exclusions) +
      compact `stamp` badge.
 5. **Validate and render:**
@@ -144,11 +146,13 @@ auto-detect installed Chrome/Chromium.
   rigor, denominators, deduplication, polarity, receipt standards, and anti-slop
   rules
 - [references/themes/index.md](references/themes/index.md) — registered visual
-  themes (`audit-broadsheet`, `lab-notebook`, `field-notebook`,
+  themes (`audit-broadsheet`, `studio-dark`, `lab-notebook`, `field-notebook`,
   `whiteboard-marker`, `blueprint`), selection heuristics, and instructions for
   adding new themes
 - [references/themes/audit-broadsheet.md](references/themes/audit-broadsheet.md) —
   default Swiss engineering dossier theme spec
+- [references/themes/studio-dark.md](references/themes/studio-dark.md) —
+  carbon-obsidian developer studio theme for language/SDK releases and dark feeds
 - [references/themes/lab-notebook.md](references/themes/lab-notebook.md) —
   monochrome aged-parchment researcher journal theme spec
 - [references/themes/field-notebook.md](references/themes/field-notebook.md) —

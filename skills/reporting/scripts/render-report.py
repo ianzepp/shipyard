@@ -33,6 +33,8 @@ SUPPORTED_BLOCKS = frozenset(
         "receipts",
         "bar_list",
         "notes",
+        "code_block",
+        "code_compare",
     }
 )
 
@@ -278,6 +280,31 @@ def _validate_block(
         items = block.get("items")
         if not isinstance(items, list) or not items:
             errors.append(f"{b_path}.items: required non-empty list of strings.")
+
+    elif btype == "code_block":
+        code = block.get("code")
+        if not isinstance(code, str) or not code.strip():
+            errors.append(f"{b_path}.code: required non-empty code string.")
+        hl = block.get("highlight_lines")
+        if hl is not None and (
+            not isinstance(hl, list)
+            or any(not isinstance(x, int) or isinstance(x, bool) or x < 1 for x in hl)
+        ):
+            errors.append(f"{b_path}.highlight_lines: must be a list of positive 1-based line integers.")
+
+    elif btype == "code_compare":
+        layout = block.get("layout")
+        if layout is not None and layout not in ("split", "stack"):
+            errors.append(f"{b_path}.layout: invalid value '{layout}' (expected 'split' or 'stack').")
+        for side in ("left", "right"):
+            pane = block.get(side)
+            if not isinstance(pane, dict):
+                errors.append(f"{b_path}.{side}: required pane object with 'label' and 'code'.")
+                continue
+            if not str(pane.get("label") or pane.get("title") or "").strip():
+                errors.append(f"{b_path}.{side}.label: required non-empty label.")
+            if not isinstance(pane.get("code"), str) or not pane["code"].strip():
+                errors.append(f"{b_path}.{side}.code: required non-empty code string.")
 
 
 def find_chrome_binary() -> str | None:

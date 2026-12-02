@@ -1,0 +1,4 @@
+interface:
+  display_name: "Herald"
+  short_description: "Generate synchronized release broadsheets, LinkedIn carousels, and X videos"
+  default_prompt: "Use $herald to inspect verified repository truth and generate a synchronized release broadsheet, LinkedIn PDF carousel, and X announcement MP4 video."

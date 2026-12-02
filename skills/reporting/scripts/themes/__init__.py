@@ -19,6 +19,7 @@ from themes import (
     blueprint,
     field_notebook,
     lab_notebook,
+    studio_dark,
     whiteboard_marker,
 )
 
@@ -29,6 +30,7 @@ THEMES: dict[str, ModuleType] = {
     blueprint.THEME_META["id"]: blueprint,
     field_notebook.THEME_META["id"]: field_notebook,
     lab_notebook.THEME_META["id"]: lab_notebook,
+    studio_dark.THEME_META["id"]: studio_dark,
     whiteboard_marker.THEME_META["id"]: whiteboard_marker,
 }
 

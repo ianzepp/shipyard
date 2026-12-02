@@ -146,7 +146,10 @@ counters each failure mode directly:
 | PR, merged PR, or commit range to verify independently | [`auditor`](skills/auditor/SKILL.md) | Pre-merge `COMMENT` review (`P0`–`P2`) or post-merge triage issues |
 | Proposed issue, PR, or migration needing blast-radius analysis | [`consequences`](skills/consequences/SKILL.md) | Read-only forward impact trace |
 | `README.md` to create, modernize, or sync after milestones | [`readme`](skills/readme/SKILL.md) | Ground-truth drift sync + modern GitHub GFM design |
-| Logs, benchmarks, or telemetry needing a visual report | [`reporting`](skills/reporting/SKILL.md) | Verified stats spec + themed HTML/PNG/PDF dossier (`audit-broadsheet`, `lab-notebook`, `field-notebook`, `whiteboard-marker`, `blueprint`) |
+| Logs, benchmarks, or version changes needing a visual dossier | [`reporting`](skills/reporting/SKILL.md) | Verified stats/code spec + 6-theme HTML/PNG/PDF broadsheet (`audit-broadsheet`, `studio-dark`, `lab-notebook`, `field-notebook`, `whiteboard-marker`, `blueprint`) |
+| Multi-slide technical deck or LinkedIn PDF carousel | [`carousel`](skills/carousel/SKILL.md) | Swipeable `4:5` / `1:1` / `16:9` PDF carousel + per-slide high-DPI PNGs |
+| Short-form animated code/benchmark video for X | [`reel`](skills/reel/SKILL.md) | Deterministic 30/60fps H.264 `yuv420p` `.mp4` + poster PNG + interactive HTML5 |
+| Full version release or flagship launch media kit | [`herald`](skills/herald/SKILL.md) | Git/tag intake + synchronized Release Broadsheet, LinkedIn Carousel, X Video, and post copy |
 | One small, obvious change | Just open a PR | Skip `factory` unless you want the full lifecycle |
 
 ## Install
@@ -214,7 +217,15 @@ Then invoke skills by name (for example, `$goal-forge`, `$factory`, or
 | [`consequences`](skills/consequences/SKILL.md) | Read-only forward blast-radius trace | Inspects an issue/PR/proposal and posts a concise impact trace |
 | [`red-green`](skills/red-green/SKILL.md) | Testability decomposition and two-wave unit coverage loops | Broad and incremental modes; ends at a clearance gate |
 | [`readme`](skills/readme/SKILL.md) | Modern GitHub `README.md` design and ground-truth repo sync | Standalone utility (great before releases or after milestones); includes `scripts/readme-audit.py` |
-| [`reporting`](skills/reporting/SKILL.md) | Grounded statistical reports and visual dossiers for human consumption | Theme-agnostic JSON data contract + 5 visual themes (`audit-broadsheet`, `lab-notebook`, `field-notebook`, `whiteboard-marker`, `blueprint`); includes `scripts/render-report.py` for HTML/PNG/PDF |
+| [`reporting`](skills/reporting/SKILL.md) | Grounded statistical reports, release broadsheets, and visual dossiers | Theme-agnostic JSON spec (`code_block`, `code_compare`, KPIs, shift tracks, receipts) + 6 visual themes (`audit-broadsheet`, `studio-dark`, `lab-notebook`, `field-notebook`, `whiteboard-marker`, `blueprint`); includes `scripts/render-report.py` for HTML/PNG/PDF |
+
+### Release & Launch Media
+
+| Skill | Purpose |
+| --- | --- |
+| [`carousel`](skills/carousel/SKILL.md) | Multi-slide technical carousels and info decks across all 6 Shipyard themes; exports zero-margin LinkedIn multi-page PDFs (`1080×1350` `4:5`, `1:1`, `16:9`) and per-slide PNGs via `scripts/render-carousel.py` |
+| [`reel`](skills/reel/SKILL.md) | Short-form animated technical videos (`15–35s` H.264 `yuv420p` `.mp4` + poster PNG) with deterministic frame-stepped code typing, dual-surface reveals, lowering pipelines, and racing benchmark counters via `scripts/render-reel.py` |
+| [`herald`](skills/herald/SKILL.md) | Release & launch media orchestrator: runs deterministic multi-repo git/tag intake and builds a synchronized Release Broadsheet, LinkedIn Carousel, X Video, and announcement copy in one command (`scripts/herald-pack.py`) |
 
 ## GitHub Workflow
 
@@ -279,7 +290,7 @@ Shipyard works with **coarse granularity** and **zero repo bookkeeping files**:
 skills/<name>/
   SKILL.md            name, description, and procedure
   references/         detail loaded only when needed
-  scripts/            deterministic helpers (polish, cleanliness, readme, reporting)
+  scripts/            deterministic helpers (polish, cleanliness, readme, reporting, carousel, reel, herald)
   agents/openai.yaml  display metadata for compatible harnesses
 assets/               animated hero & dual-theme pipeline SVGs + card icons
 .claude-plugin/       Claude Code plugin and marketplace manifests
