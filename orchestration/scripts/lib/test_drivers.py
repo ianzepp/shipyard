@@ -192,7 +192,8 @@ model = os.environ['SHIPYARD_MODEL']
 if model in os.environ.get('FAIL_MODELS', '').split(','):
  print(json.dumps({'type':'message_end','message':{'role':'assistant','stopReason':'error','errorMessage':'usage limit reached for test'}}), flush=True)
  sys.exit(int(os.environ.get('FAIL_RC', '0')))
-print(json.dumps({'type':'message_end','message':{'role':'assistant','provider':'p','model':model,'usage':{'input':5,'output':2,'totalTokens':7}}}), flush=True)
+if not os.environ.get('END_ONLY'):
+ print(json.dumps({'type':'message_end','message':{'role':'assistant','provider':'p','model':model,'usage':{'input':5,'output':2,'totalTokens':7}}}), flush=True)
 print(json.dumps({'type':'agent_end','messages':[{'role':'assistant','content':[{'type':'text','text':'done ' + model}]}]}), flush=True)
 '''
 
@@ -237,6 +238,19 @@ print(json.dumps({'type':'agent_end','messages':[{'role':'assistant','content':[
         self.assertIn('run-driver: ran p/m2', result.stderr)
         self.assertIn('falling back', result.stderr)
         self.assertEqual(error_text, '')
+
+        result, usage, final_text, error_text = run(['m1', 'm2'], {'FAIL_MODELS': 'm1', 'END_ONLY': '1'})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(final_text, 'done m2')
+        self.assertEqual(error_text, '')
+        self.assertFalse(usage['error'])
+        self.assertTrue(usage['fallback_used'])
+
+        result, usage, final_text, error_text = run(['m1', 'm2'], {'FAIL_MODELS': 'm1,m2'})
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(usage['error'])
+        self.assertEqual(usage['candidate'], 'p/m2')
+        self.assertIn('usage limit reached for test', error_text)
 
         result, usage, final_text, error_text = run(['m1', 'm2'], {'FAIL_MODELS': 'm1,m2', 'FAIL_RC': '1'})
         self.assertEqual(result.returncode, 1, result.stderr)

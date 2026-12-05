@@ -68,6 +68,8 @@ def run_candidates(candidates, prompt, trusted, events):
         model = candidate.route + '/' + candidate.model
         has_fallback = index + 1 < len(candidates)
         print(f"run-driver: candidate [{index + 1}/{len(candidates)}] -> {model}", file=sys.stderr)
+        events.stdin.write(json.dumps({'type': 'run_candidate_start'}) + '\n')
+        events.stdin.flush()
         errors = []
         try:
             result = drivers.run(candidate, prompt, mode='implement', role=os.environ.get('PI_TIER', ''),
@@ -86,7 +88,7 @@ def run_candidates(candidates, prompt, trusted, events):
         cause = 'usage limit' if usage_limit_hit(candidate, (result.stderr or '') + '\n' + '\n'.join(errors)) else 'provider/driver error'
         if not has_fallback:
             print(f"run-driver: {model} failed ({cause}); no candidate left", file=sys.stderr)
-            return index, result.returncode, fallback_used
+            return index, result.returncode or (1 if len(candidates) > 1 else 0), fallback_used
         print(f"run-driver: {model} failed ({cause}); falling back to next candidate", file=sys.stderr)
         fallback_used = True
     raise AssertionError('no candidates')
@@ -119,7 +121,8 @@ def main():
         index, rc, fallback_used = run_candidates(candidates, prompt, data['trusted'], events)
         events.stdin.write(json.dumps({'type': 'run_candidates',
                                        'model': candidates[index].route + '/' + candidates[index].model,
-                                       'fallback_used': fallback_used}) + '\n')
+                                       'fallback_used': fallback_used,
+                                       'success': rc == 0 if len(candidates) > 1 else None}) + '\n')
         events.stdin.flush()
         return rc
     finally:
