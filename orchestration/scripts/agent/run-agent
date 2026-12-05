@@ -826,14 +826,58 @@ $REPLY"
 else
   git -c user.name="$GIT_COMMIT_NAME" -c user.email="$GIT_COMMIT_EMAIL" commit -q --no-verify -m "$MSG" || fail "commit"
 fi
-# A push can time out on GitHub's side (HTTP 408); retry before giving up finished work.
-pushed=0
+# Only emit recognized diagnostics, never arbitrary server text, URLs, credentials or headers.
+# The raw stderr file is private and is removed before either success or failure.
+push_err=$(mktemp "$RUNNER_TEMP/push-XXXXXX") || fail "create push diagnostics file"
+pushed=0; workflow_refusal=0; attempt=0; push_tail=""
 for wait in 0 20 60; do
   sleep $wait
-  if git push -q origin "HEAD:refs/heads/$BRANCH"; then pushed=1; break; fi
-  say "push failed; retrying"
+  attempt=$((attempt + 1))
+  if git push -q origin "HEAD:refs/heads/$BRANCH" 2>"$push_err"; then pushed=1; break; fi
+  if grep -qiE 'refusing to allow a GitHub App to create or update workflow|without `workflows` permission' "$push_err"; then
+    workflow_refusal=1
+  fi
+  push_diagnostics=$(python3 - "$push_err" <<'PYDIAG'
+import re, sys
+with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
+    lines = f.read().splitlines()
+# Fixed strings only: server-supplied text may contain secrets in any position.
+def diagnostic(line):
+    if re.search(r'refusing to allow a GitHub App to create or update workflow|without `workflows` permission', line, re.I):
+        return "GitHub App lacks workflows permission for a workflow update."
+    for pattern, message in (
+        (r'HTTP 408|\b408\b', "HTTP 408 (request timeout)."),
+        (r'\b403\b', "HTTP 403 (forbidden)."),
+        (r'\b401\b', "HTTP 401 (unauthorized)."),
+        (r'non-fast-forward', "Push rejected (non-fast-forward)."),
+        (r'Authentication failed', "Authentication failed."),
+        (r'Permission denied', "Permission denied."),
+        (r'Could not resolve host', "Could not resolve host."),
+        (r'repository not found', "Repository not found."),
+        (r'pre-receive hook declined', "Push rejected by pre-receive hook."),
+        (r'connection timed out', "Connection timed out."),
+        (r'failed to push some refs', "Failed to push some refs."),
+    ):
+        if re.search(pattern, line, re.I):
+            return message
+    return "[other push stderr redacted]"
+print("\n".join(diagnostic(line) for line in lines) or "[no push stderr]")
+PYDIAG
+)
+  printf 'run-agent: push attempt %s failed; sanitized stderr:\n%s\n' "$attempt" "$push_diagnostics"
+  push_tail=$(printf '%s\n' "$push_diagnostics" | tail -n 10 | head -c 2000)
+  [ "$workflow_refusal" = 1 ] && break
+  [ "$attempt" -lt 3 ] && say "push failed; retrying"
 done
-[ $pushed = 1 ] || fail "push $BRANCH (three attempts)"
+rm -f "$push_err"
+if [ "$pushed" != 1 ]; then
+  if [ "$workflow_refusal" = 1 ]; then
+    fail "push $BRANCH (workflow permission refusal; .github/workflows/ changes require human push)
+$push_tail"
+  fi
+  fail "push $BRANCH (three attempts)
+$push_tail"
+fi
 START=$(git rev-parse HEAD)   # the work is on its branch now: nothing left for save_wip
 JOIN=""                       # and any join is in it
 drop_wip
