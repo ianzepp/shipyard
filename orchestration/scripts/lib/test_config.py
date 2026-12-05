@@ -22,6 +22,28 @@ class ConfigTest(unittest.TestCase):
                 self.assertIn("epic", config.skip_labels(td))
                 self.assertEqual(config.prompt_addendum("triage", td), "")
 
+    def test_reconcile_settings(self):
+        self.assertEqual(config.required_checks(cfg={}), ["pr-review"])
+        self.assertEqual(config.reconcile_limits(cfg={}), {"max_rounds": 3, "max_merge_rounds": 3})
+        cfg = {"repo": {"required_checks": ["check", "pr-review"], "max_rounds": 4, "max_merge_rounds": 2}}
+        self.assertEqual(config.required_checks(cfg=cfg), ["check", "pr-review"])
+        self.assertEqual(config.reconcile_limits(cfg=cfg), {"max_rounds": 4, "max_merge_rounds": 2})
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / '.github/shipyard/config.toml'
+            path.parent.mkdir(parents=True)
+            path.write_text('[repo]\nrequired_checks=["ci"]\nmax_rounds=5\n')
+            self.assertEqual(config.required_checks(td), ["ci"])
+            self.assertEqual(config.reconcile_limits(td)["max_rounds"], 5)
+        for bad in ([], [""], ["  "], [1], "ci", None):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                config.required_checks(cfg={"repo": {"required_checks": bad}})
+        for key in ("max_rounds", "max_merge_rounds"):
+            for bad in (0, -1, True, 1.5, "3", None):
+                with self.subTest(key=key, bad=bad), self.assertRaises(ValueError):
+                    config.reconcile_limits(cfg={"repo": {key: bad}})
+        with self.assertRaises(ValueError):
+            config.required_checks(cfg={"repo": []})
+
     def test_repo_config_and_prompt_file(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
