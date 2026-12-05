@@ -1,10 +1,12 @@
 import json
 import os
+import runpy
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'agent/pi-json'
 
@@ -70,6 +72,82 @@ model = "m"
         result = self.run_role()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('untrusted checkout', result.stderr)
+
+    def test_launch_and_environment_failures_fall_back(self):
+        for first_provider, expected in (
+            ('driver = "command"\ncommand = ["/nonexistent/shipyard-driver"]', 'exited 127'),
+            ('driver = "command"\ncommand = ["/bin/true"]\n[providers.first.env_from]\nKEY = "SHIPYARD_TEST_MISSING_KEY"', 'missing provider environment variable SHIPYARD_TEST_MISSING_KEY'),
+        ):
+            with self.subTest(first_provider=first_provider):
+                self.env.pop('SHIPYARD_TEST_MISSING_KEY', None)
+                self.save_main('''[providers.first]
+''' + first_provider + '''
+[providers.second]
+driver = "command"
+command = ["/bin/echo", "{\\"ok\\": true}"]
+[[roles]]
+name = "review"
+provider = "first"
+model = "m"
+order = 1
+[[roles]]
+name = "review"
+provider = "second"
+model = "m"
+order = 2
+''')
+                result = self.run_role()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(expected, result.stderr)
+                self.assertIn('falling back to next candidate', result.stderr)
+                self.assertEqual(json.loads(self.out.read_text())['structured_output'], {'ok': True})
+
+    def test_last_candidate_configuration_failure_reports_error(self):
+        self.env.pop('SHIPYARD_TEST_MISSING_KEY', None)
+        self.save_main('''[providers.first]
+driver = "command"
+command = ["/bin/true"]
+[providers.first.env_from]
+KEY = "SHIPYARD_TEST_MISSING_KEY"
+[[roles]]
+name = "review"
+provider = "first"
+model = "m"
+''')
+        result = self.run_role()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('missing provider environment variable SHIPYARD_TEST_MISSING_KEY', result.stderr)
+        self.assertIn('attempts=1', result.stderr)
+        self.assertNotIn('Traceback', result.stderr)
+        self.assertFalse(self.out.exists())
+
+    def test_oserror_launch_falls_back_and_cleans_prompt(self):
+        self.save_main('''[providers.first]
+driver = "command"
+command = ["/bin/true"]
+[providers.second]
+driver = "command"
+command = ["/bin/true"]
+[[roles]]
+name = "review"
+provider = "first"
+model = "m"
+order = 1
+[[roles]]
+name = "review"
+provider = "second"
+model = "m"
+order = 2
+''')
+        module = runpy.run_path(str(SCRIPT))
+        success = subprocess.CompletedProcess([], 0, '{"ok": true}', '')
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+             mock.patch.object(sys, 'argv', [str(SCRIPT), '--role', 'review', str(self.prompt), str(self.schema), str(self.out)]), \
+             mock.patch.object(module['drivers'], 'run', side_effect=[OSError('launch failed'), success]) as run:
+            module['main']()
+        self.assertEqual(run.call_count, 2)
+        self.assertTrue(all(not Path(call.args[1]).exists() for call in run.call_args_list))
+        self.assertEqual(json.loads(self.out.read_text())['structured_output'], {'ok': True})
 
     def test_provider_usage_limit_falls_back_without_delay(self):
         stub = self.bin / 'pi'

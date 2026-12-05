@@ -8,7 +8,7 @@ then runs the configured driver with a scrubbed environment and read-only tools.
 Retries on 429/1302 throttling with backoff (30s, 60s, 120s) and once on invalid JSON;
 a gtimeout kill (exit 124/137/143) is never retried, so the caller can still report failure.
 """
-import fcntl, json, os, re, shutil, signal, socket, sys, tempfile, time
+import fcntl, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
@@ -187,10 +187,15 @@ def main():
                     timeout_bin = shutil.which("gtimeout") or shutil.which("timeout")
                     if not timeout_bin:
                         raise RuntimeError("neither gtimeout nor timeout found on PATH")
-                    r = drivers.run(candidate, tmp_prompt, mode="role", role=role or tier or "",
-                                    schema_file="" if raw_mode else schema_file,
-                                    trusted=bool(trusted_ref) or os.environ.get("GITHUB_EVENT_NAME") != "pull_request",
-                                    timeout_prefix=[timeout_bin, "-k", str(KILL_GRACE_SECONDS), str(attempt_s)])
+                    launch_error = False
+                    try:
+                        r = drivers.run(candidate, tmp_prompt, mode="role", role=role or tier or "",
+                                        schema_file="" if raw_mode else schema_file,
+                                        trusted=bool(trusted_ref) or os.environ.get("GITHUB_EVENT_NAME") != "pull_request",
+                                        timeout_prefix=[timeout_bin, "-k", str(KILL_GRACE_SECONDS), str(attempt_s)])
+                    except (OSError, ValueError) as exc:
+                        launch_error = True
+                        r = subprocess.CompletedProcess([], 1, "", f"pi-json: driver launch/configuration failed: {exc}\n")
                     elapsed = int(time.time() - t0)
                 finally:
                     try:
@@ -236,7 +241,7 @@ def main():
                     if is_usage_limit and has_fallback:
                         print(f"pi-json: {model} hit usage limit; falling back to next candidate", file=sys.stderr)
                         break
-                    if attempt < len(backoffs) and not is_usage_limit and (is_throttle or attempt == 0):
+                    if attempt < len(backoffs) and not launch_error and r.returncode not in (126, 127) and not is_usage_limit and (is_throttle or attempt == 0):
                         wait = backoffs[attempt]
                         if can_sleep_before_attempt(deadline, wait):
                             attempt += 1
