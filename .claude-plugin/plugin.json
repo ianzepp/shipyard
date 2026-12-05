@@ -1,10 +1,10 @@
 {
   "name": "shipyard",
-  "description": "Engineering pipeline and release media skills built around GitHub issues, pull requests, and ground-truth repository state: explore, file grounded issues, plan, slice, build reviewed PRs, polish, audit, and generate verified READMEs, reports, release broadsheets, LinkedIn carousels, and X launch videos.",
+  "description": "Interactive engineering and release media skills plus reusable GitHub Actions orchestration and onboarding, built around GitHub issues, pull requests, and ground-truth repository state: explore, file grounded issues, plan, slice, build reviewed PRs, polish, audit, and generate verified READMEs, reports, release broadsheets, LinkedIn carousels, and X launch videos.",
   "version": "0.3.0",
   "author": { "name": "Ian Zepp" },
   "homepage": "https://github.com/ianzepp/shipyard",
   "repository": "https://github.com/ianzepp/shipyard",
   "license": "MIT",
-  "keywords": ["skills", "github", "issues", "pull-requests", "planning", "code-review", "reporting", "release-media"]
+  "keywords": ["skills", "github", "issues", "pull-requests", "planning", "code-review", "reporting", "release-media", "orchestration", "onboard"]
 }

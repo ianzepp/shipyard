@@ -14,6 +14,7 @@ Reusable, org-agnostic GitHub Actions workflows and pipeline scripts for turning
 | `shipyard-status-claimed.yml` | `issues: [labeled]` (`status:claimed`) | Event-driven round-1 implementation on an agent lane |
 | `shipyard-agent.yml` | `workflow_dispatch` | Follow-up implement / fix / merge / part rounds |
 | `shipyard-pr-review.yml` | `pull_request` | Read-only LLM PR review (`blocking` vs `follow-up`) |
+| `shipyard-needs-cso.yml` | `issues: [labeled]` (`needs:cso`) | Security ruling and automated routing |
 | `shipyard-needs-cto.yml` | `issues: [labeled]` (`needs:cto`) | Binding technical ruling + automated routing |
 | `shipyard-needs-judge.yml` | `issues: [labeled]` (`needs:judge`) | Binding review-dispute adjudication on failed PRs |
 | `shipyard-status-reject.yml` | `issues: [labeled]` (`status:reject`) | Reviews `no-change-open` agent rejections + scrubs illegal `Done when` items |
