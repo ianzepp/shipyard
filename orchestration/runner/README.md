@@ -44,7 +44,19 @@ docker build --platform linux/arm64 -t shipyard-runner:arm64 orchestration/runne
 
 ## Disposable JIT mode
 
-The entrypoint supports GitHub's single-use Just-In-Time runner configuration:
+The entrypoint supports GitHub's single-use Just-In-Time runner configuration. Before the first
+run, initialize the new named volume as root so the image's UID 1000 runner can write to it:
+
+```bash
+docker volume create shipyard-lane
+docker run --rm --user 0 --entrypoint chown \
+  -v shipyard-lane:/lane shipyard-runner:local 1000:1000 /lane
+```
+
+This changes only the volume root, not existing files. For an existing lane, ensure its contents
+are writable by UID 1000 as well; review ownership before changing it.
+
+Then start the runner:
 
 ```bash
 docker run --rm \
