@@ -176,6 +176,16 @@ class ModelsStarterTests(unittest.TestCase):
             self.assertIn('If the reusable workflow declares LLM_ENV', content)
             self.assertEqual('#   AGENT_TOKEN:' in content, name != 'pr-review.yml')
 
+    def test_explicit_secrets_for_cross_org_callers(self):
+        files = bootstrap.render_callers(
+            '["runner"]', 'main', include_ceo=True, include_audit=True, include_cso=True, explicit_secrets=True,
+        )
+        for name, content in files.items():
+            self.assertNotIn('secrets: inherit', content, name)
+            self.assertIn('      APP_ID: ${{ secrets.APP_ID }}\n', content, name)
+            self.assertIn('      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}\n', content, name)
+            self.assertEqual('      AGENT_TOKEN: ${{ secrets.AGENT_TOKEN }}\n' in content, name != 'pr-review.yml', name)
+
 
 class LabelsTests(unittest.TestCase):
     def test_auditor_label(self):

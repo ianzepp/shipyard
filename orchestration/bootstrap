@@ -89,7 +89,15 @@ def write_models(root: Path, *, dry: bool) -> None:
     print(f"wrote {target}")
 
 
-def render_callers(runs_on: str, ref: str, *, include_ceo: bool, include_audit: bool, include_cso: bool = False) -> dict[str, str]:
+def render_callers(
+    runs_on: str,
+    ref: str,
+    *,
+    include_ceo: bool,
+    include_audit: bool,
+    include_cso: bool = False,
+    explicit_secrets: bool = False,
+) -> dict[str, str]:
     # Validate JSON array early.
     parsed = json.loads(runs_on)
     if not isinstance(parsed, list) or not all(isinstance(x, str) for x in parsed):
@@ -536,10 +544,20 @@ jobs:
       runs_on: '{ro}'
       shipyard_ref: {ref}
 """
-    return {name: add_secret_guidance(name, content) for name, content in files.items()}
+    return {name: add_secret_guidance(name, content, explicit_secrets=explicit_secrets) for name, content in files.items()}
 
 
-def add_secret_guidance(name: str, content: str) -> str:
+def add_secret_guidance(name: str, content: str, *, explicit_secrets: bool = False) -> str:
+    if explicit_secrets:
+        # Cross-org callers cannot use `secrets: inherit` in GitHub Actions; pass secrets explicitly.
+        mapping = (
+            "    secrets:\n"
+            "      APP_ID: ${{ secrets.APP_ID }}\n"
+            "      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}\n"
+        )
+        if name != "pr-review.yml":
+            mapping += "      AGENT_TOKEN: ${{ secrets.AGENT_TOKEN }}\n"
+        return content.replace("    secrets: inherit\n", mapping)
     # Keep the auditor caller identical to its checked-in workflow.
     if name == "needs-auditor.yml":
         return content
@@ -596,6 +614,7 @@ def main() -> int:
     ap.add_argument("--include-ceo", action="store_true", help="Also scaffold needs-ceo.yml")
     ap.add_argument("--include-cso", action="store_true", help="Also scaffold needs-cso.yml")
     ap.add_argument("--include-audit", action="store_true", help="Also scaffold pr-audit.yml")
+    ap.add_argument("--explicit-secrets", action="store_true", help="Pass APP_ID/APP_PRIVATE_KEY explicitly instead of `secrets: inherit` (auto-enabled for cross-org repos)")
     ap.add_argument("--dry-run", action="store_true", help="Print actions without mutating GitHub or disk")
     args = ap.parse_args()
 
@@ -612,7 +631,17 @@ def main() -> int:
     if args.labels:
         sync_labels(args.repo, dry=args.dry_run)
     if args.workflows:
-        files = render_callers(args.runs_on, args.ref, include_ceo=args.include_ceo, include_audit=args.include_audit, include_cso=args.include_cso)
+        shipyard_owner = SHIPYARD_REPO.split("/", 1)[0].lower()
+        target_owner = args.repo.split("/", 1)[0].lower() if args.repo and "/" in args.repo else shipyard_owner
+        explicit = args.explicit_secrets or (target_owner != shipyard_owner)
+        files = render_callers(
+            args.runs_on,
+            args.ref,
+            include_ceo=args.include_ceo,
+            include_audit=args.include_audit,
+            include_cso=args.include_cso,
+            explicit_secrets=explicit,
+        )
         write_workflows(args.workflows, files, dry=args.dry_run)
     return 0
 
