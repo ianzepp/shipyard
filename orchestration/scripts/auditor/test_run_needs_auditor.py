@@ -107,9 +107,9 @@ class RunnerTests(unittest.TestCase):
         mutations = [c for c in self.calls if '-f' in c or '-X' in c]
         self.assertEqual(len(mutations), 3)
         self.assertIn('<!-- auditor-report run:42 sha:abcdef -->', mutations[0][-1])
-        self.assertIn('needs%3Aauditor', mutations[1][-1])
-        self.assertIn('state=closed', mutations[2])
-        self.assertIn('state_reason=completed', mutations[2])
+        self.assertIn('state=closed', mutations[1])
+        self.assertIn('state_reason=completed', mutations[1])
+        self.assertIn('needs%3Aauditor', mutations[2][-1])
 
     def test_model_failure_and_invalid_output_leave_open(self):
         for failure, malformed in ((True, False), (False, True)):
@@ -130,6 +130,81 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(len(mutations), 2)
         self.assertIn('Audit failed', mutations[0][-1])
         self.assertIn('DELETE', mutations[1])
+
+    def test_coverage_pagination_and_report(self):
+        self.issue['body'] = ' '.join(f'#{n}' for n in range(2, 34))
+        original = self.gh
+        def gh(*args, **kwargs):
+            path = args[-1]
+            if path == 'repos/o/r/issues/2':
+                self.calls.append(args)
+                return json.dumps({'number': 2, 'pull_request': {}, 'comments': 205})
+            if path in ('repos/o/r/issues/2/comments?per_page=100', 'repos/o/r/issues/2/comments?per_page=100&page=2'):
+                self.calls.append(args)
+                return json.dumps([{'body': 'comment'}] * 100)
+            return original(*args, **kwargs)
+        original_pi = self.run_pi
+        def run_pi(cmd, **kwargs):
+            prompt = Path(cmd[-3]).read_text()
+            self.assertIn('Omitted references: #32, #33', prompt)
+            self.assertIn('Reference #2 comments truncated: 5 omitted', prompt)
+            return original_pi(cmd, **kwargs)
+        with patch.object(a, 'gh', side_effect=gh), patch.object(a.subprocess, 'run', side_effect=run_pi):
+            self.assertEqual(a.main(), 0)
+        body = next(c[-1] for c in self.calls if 'body=<!-- auditor-report' in c[-1])
+        self.assertIn('Omitted references: #32, #33', body)
+        self.assertIn('Reference #2 comments truncated: 5 omitted', body)
+        self.assertTrue(any(c[-1].endswith('comments?per_page=100&page=2') for c in self.calls))
+
+    def test_configured_cap_and_unavailable_comment_page(self):
+        original = self.gh
+        def gh(*args, **kwargs):
+            if args[-1] == 'repos/o/r/issues/2/comments?per_page=100':
+                self.calls.append(args)
+                return ''
+            return original(*args, **kwargs)
+        def run_pi(cmd, **kwargs):
+            prompt = Path(cmd[-3]).read_text()
+            self.assertIn('Omitted references: #3', prompt)
+            self.assertIn('Reference #2 comments page 1 unavailable', prompt)
+            Path(cmd[-1]).write_text(json.dumps(self.result))
+            return type('Proc', (), {'returncode': 0})()
+        with patch.dict(os.environ, {'AUDITOR_MAX_REFS': '1'}), patch.object(a, 'gh', side_effect=gh), patch.object(a.subprocess, 'run', side_effect=run_pi):
+            self.assertEqual(a.main(), 0)
+        body = next(c[-1] for c in self.calls if 'body=<!-- auditor-report' in c[-1])
+        self.assertIn('Omitted references: #3', body)
+        self.assertIn('Reference #2 comments page 1 unavailable', body)
+
+    def test_mutation_failures_preserve_label(self):
+        for failure in ('close', 'failure_comment'):
+            with self.subTest(failure=failure):
+                self.calls.clear()
+                self.failure = failure == 'failure_comment'
+                original = self.gh
+                def gh(*args, **kwargs):
+                    if ('state=closed' in args and failure == 'close') or (failure == 'failure_comment' and any('Audit failed' in x for x in args)):
+                        self.calls.append(args)
+                        raise RuntimeError('posting or close failed')
+                    return original(*args, **kwargs)
+                with patch.object(a, 'gh', side_effect=gh), self.assertRaises(RuntimeError):
+                    a.main()
+                self.assertFalse(any('DELETE' in c for c in self.calls))
+
+    def test_public_disclosure_and_redaction(self):
+        self.public = True
+        token = 'ghp_' + 'a' * 30
+        self.result['report_markdown'] = 'token ' + token
+        original = self.run_pi
+        def run_pi(cmd, **kwargs):
+            prompt = Path(cmd[-3]).read_text()
+            for text in ('raw unpatched exploit payloads', 'step-by-step vulnerability reproduction', 'needs:cso', 'private security escrow'):
+                self.assertIn(text, prompt)
+            return original(cmd, **kwargs)
+        with patch.object(a.subprocess, 'run', side_effect=run_pi):
+            self.assertEqual(a.main(), 0)
+        body = next(c[-1] for c in self.calls if 'body=<!-- auditor-report' in c[-1])
+        self.assertNotIn(token, body)
+        self.assertIn('[REDACTED]', body)
 
     def test_wrapped_model_output(self):
         self.assertEqual(a.validate({'structured_output': self.result, 'model': 'test'}), self.result)
