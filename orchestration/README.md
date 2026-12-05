@@ -317,6 +317,8 @@ Shipyard creates `shipyard/issue-<n>` branches by default. `[repo].branch_prefix
 
 If an executable `.github/shipyard/check-changed` exists in the repository, `run-agent` delegates local hand-in verification to it automatically.
 
+If `.github/shipyard/setup-env` (fallback `.shipyard/setup-env`) exists on `refs/remotes/origin/main`, every lane-based Shipyard workflow runs it right after checkout via `orchestration/scripts/lane/setup-env`. The hook is read strictly from `refs/remotes/origin/main` (never from a PR branch), runs with GitHub/LLM tokens scrubbed and `REPO_DIR`, `SHIPYARD_REPO_DIR`, `SHIPYARD_STAGE`, `LIBRARY_HOME`, `GITHUB_ENV`, `GITHUB_PATH`, and `RUNNER_TEMP` available (`LANE_DIR` is optional on non-lane runners), and appends validated `GITHUB_ENV` / absolute `GITHUB_PATH` entries while blocking overwrites of protected Shipyard, runner, credential, or loader variables. Because `pr-review` runs with `cwd` in the PR working tree, hooks must not execute or source files from the working tree. Keep machine-local paths in runner `.env` and use `setup-env` for repo-owned environment policy.
+
 ### Periodic workflow dispatch
 
 Declare schedules in `.github/shipyard/config.toml` (the named workflow must exist and support `workflow_dispatch`):
@@ -350,7 +352,7 @@ Layer 1 is the built-in role prompt and its safety rules. Layer 2 loads `context
 
 Available starter archetypes: `github-automation` (Actions trust boundaries), `cloudflare-worker` (edge and tenant isolation), `web-api` (API security), `compiler` (toolchain safety), and `ios-app` (mobile security). Enable packs with `[repo]` `archetypes = ["github-automation"]` in `.github/shipyard/config.toml`; list multiple names to compose them in order. Each pack supplies shared context and selected role checklists; missing role files are optional. All selected packs share the Layer 2 byte cap, so combining many can truncate later content.
 
-Config resolution is `SHIPYARD_CONFIG`, `.github/shipyard/config.toml`, `.github/shipyard.toml`, then legacy `.shipyard/config.toml`. Local `run-agent` and `check-changed` hooks prefer `.github/shipyard/` with a legacy `.shipyard/` fallback.
+Config resolution is `SHIPYARD_CONFIG`, `.github/shipyard/config.toml`, `.github/shipyard.toml`, then legacy `.shipyard/config.toml`. Local `run-agent`, `check-changed`, and `setup-env` hooks prefer `.github/shipyard/` with a legacy `.shipyard/` fallback.
 
 ### CSO security audits
 

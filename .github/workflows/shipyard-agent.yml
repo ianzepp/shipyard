@@ -130,6 +130,11 @@ jobs:
             echo "LIBRARY_HOME=$LANE_DIR/repos"
             echo "AGENT_SCRIPT=$agent_script"
           } >> "$GITHUB_ENV"
+      - name: Setup repo env
+        working-directory: ${{ env.REPO_DIR }}
+        env:
+          SHIPYARD_STAGE: agent
+        run: python3 "$SHIPYARD_TOOLS/lane/setup-env"
       - name: Run the agent
         working-directory: ${{ env.REPO_DIR }}
         env:

@@ -1,0 +1,434 @@
+#!/usr/bin/env python3
+"""lane/setup-env: run an optional repo-owned environment hook from the trusted default branch.
+
+Looks up `.github/shipyard/setup-env` (fallback `.shipyard/setup-env`) strictly in the trusted
+git ref (default `refs/remotes/origin/main`) — never the working tree — so untrusted PR branches
+cannot inject code. Secrets and API tokens are scrubbed before execution; the hook writes to
+staged `GITHUB_ENV` and `GITHUB_PATH` files that are validated against protected-key and
+absolute-path rules before being merged into the job's real `GITHUB_ENV` and `GITHUB_PATH`.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+CANDIDATE_PATHS = (".github/shipyard/setup-env", ".shipyard/setup-env")
+VALID_MODES = ("100644", "100755")
+VALID_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+LINE_SPLIT_RE = re.compile(r"\r\n|\n|\r")
+DEFAULT_TRUSTED_REF = "refs/remotes/origin/main"
+DEFAULT_TIMEOUT_S = 60
+
+SCRUB_EXACT_ENV = frozenset({
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_READ_TOKEN",
+    "GH_FALLBACK_TOKEN",
+    "APP_TOKEN",
+    "APP_KEY",
+    "AGENT_TOKEN",
+    "DISPATCH_TOKEN",
+    "SHIPYARD_API_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+    "SHIPYARD_LLM_ENV",
+    "LLM_ENV",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "ZAI_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "OPENROUTER_API_KEY",
+    "GITHUB_STATE",
+    "GITHUB_OUTPUT",
+    "GITHUB_STEP_SUMMARY",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+})
+
+SCRUB_PREFIXES = ("GIT_CONFIG_",)
+SCRUB_SUFFIXES = (
+    "_TOKEN",
+    "_SECRET",
+    "_PRIVATE_KEY",
+    "_PASSWORD",
+    "_API_KEY",
+    "_ACCESS_KEY",
+    "_SECRET_KEY",
+)
+
+PROTECTED_ENV_KEYS = frozenset({
+    # Shipyard workflow / script wiring & control plane
+    "ORG_TOOLS",
+    "SHIPYARD_TOOLS",
+    "REPO_DIR",
+    "AGENT_SCRIPT",
+    "REVIEW_TOOLS",
+    "AUDIT_REF",
+    "PR_HEAD_SHA",
+    "PR_BASE_SHA",
+    "CHAINING_TOKEN_AVAILABLE",
+    "SHIPYARD_CLI",
+    "SHIPYARD_API_URL",
+    "MODELS_TOML",
+    "SHIPYARD_MODELS_TOML",
+    "MODELS_TOML_URL",
+    "MODELS_TOML_TOKEN",
+    "SHIPYARD_CONFIG",
+    "SHIPYARD_TRUSTED_BOTS",
+    "SHIPYARD_TRUSTED_REF",
+    "SHIPYARD_SKIP_LABELS",
+    "SHIPYARD_GATE_LABEL",
+    "SHIPYARD_GATE_RULED_LABEL",
+    "SHIPYARD_BRANCH_PREFIX",
+    "SHIPYARD_CHECK_CHANGED",
+    "SHIPYARD_STAGE",
+    "SHIPYARD_REPO_DIR",
+    "SHIPYARD_SETUP_ENV_TIMEOUT_S",
+    "SHIPYARD_LLM_ENV",
+    "LLM_ENV",
+    "TOKEN_USAGE_LOG",
+    "SHIPYARD_TOKEN_USAGE_LOG",
+    "LANE_DIR",
+    "LANE_REPO",
+    "LANE_CLONE_URL",
+    "LANE_WARM_REPO",
+    # Credentials & auth
+    "GH_TOKEN",
+    "GH_READ_TOKEN",
+    "GH_FALLBACK_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "APP_TOKEN",
+    "APP_KEY",
+    "AGENT_TOKEN",
+    "DISPATCH_TOKEN",
+    # Interpreter / shell / loader / git execution hooks
+    "PATH",
+    "HOME",
+    "BASH_ENV",
+    "ENV",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "PYTHONHOME",
+    "NODE_OPTIONS",
+    "GIT_SSH_COMMAND",
+    "GIT_EXEC_PATH",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+})
+
+PROTECTED_ENV_PREFIXES = (
+    "GITHUB_",
+    "ACTIONS_",
+    "RUNNER_",
+    "GIT_CONFIG_",
+    "LD_",
+    "DYLD_",
+)
+
+
+def is_protected_env_key(key: str) -> bool:
+    upper = key.upper()
+    return (
+        upper in PROTECTED_ENV_KEYS
+        or upper.startswith(PROTECTED_ENV_PREFIXES)
+        or upper.endswith(SCRUB_SUFFIXES)
+    )
+
+
+def normalize_trusted_ref(ref: str) -> str:
+    """Qualify short `origin/<name>` refs to `refs/remotes/origin/<name>` so local branches/tags cannot shadow them."""
+    ref = ref.strip()
+    if ref.startswith("origin/"):
+        return f"refs/remotes/{ref}"
+    return ref
+
+
+def _git(repo: Path, *args: str, text: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=text,
+    )
+
+
+def find_trusted_hook(
+    repo: Path,
+    trusted_ref: str,
+    *,
+    strict_ref: bool = False,
+) -> tuple[str, str, str, str] | None:
+    """Return (rel_path, git_mode, blob_sha, resolved_ref) for the hook in trusted_ref, or None if absent."""
+    qref = normalize_trusted_ref(trusted_ref)
+    rev = _git(repo, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{qref}^{{commit}}")
+    if rev.returncode != 0:
+        if strict_ref:
+            raise RuntimeError(f"trusted ref {qref!r} could not be resolved to a commit")
+        return None
+    commit_sha = rev.stdout.strip()
+    if not commit_sha:
+        if strict_ref:
+            raise RuntimeError(f"trusted ref {qref!r} resolved to empty commit")
+        return None
+
+    for rel in CANDIDATE_PATHS:
+        ls = _git(repo, "ls-tree", commit_sha, "--", rel)
+        if ls.returncode != 0:
+            raise RuntimeError(f"git ls-tree failed for {qref}:{rel}: {ls.stderr.strip()}")
+        line = ls.stdout.strip()
+        if not line:
+            continue
+        meta, _, _path = line.partition("\t")
+        parts = meta.split()
+        if len(parts) != 3:
+            raise RuntimeError(f"unexpected git ls-tree output for {rel}: {line!r}")
+        mode, obj_type, sha = parts
+        if obj_type != "blob" or mode not in VALID_MODES:
+            raise RuntimeError(
+                f"refusing {rel} from {qref}: expected regular file blob (100644/100755), "
+                f"got {obj_type} mode {mode}"
+            )
+        return rel, mode, sha, qref
+    return None
+
+
+def scrub_env(base_env: dict[str, str]) -> dict[str, str]:
+    """Return a copy of base_env with credentials and runner output handles removed."""
+    cleaned: dict[str, str] = {}
+    for key, val in base_env.items():
+        upper = key.upper()
+        if (
+            upper in SCRUB_EXACT_ENV
+            or upper.startswith(SCRUB_PREFIXES)
+            or upper.endswith(SCRUB_SUFFIXES)
+        ):
+            continue
+        cleaned[key] = val
+    return cleaned
+
+
+def _split_runner_lines(content: str) -> list[str]:
+    """Match actions/runner StreamReader.ReadLine() semantics (CRLF, LF, CR only)."""
+    if not content:
+        return []
+    return LINE_SPLIT_RE.split(content)
+
+
+def parse_and_validate_github_env(content: str) -> tuple[list[str], list[str]]:
+    """Validate staged GITHUB_ENV content and return (key_names, normalized_lines)."""
+    if "\x00" in content:
+        raise ValueError("NUL byte not allowed in GITHUB_ENV")
+    lines = _split_runner_lines(content)
+    out_lines: list[str] = []
+    keys: list[str] = []
+    i = 0
+    while i < len(lines):
+        raw = lines[i]
+        if not raw:
+            i += 1
+            continue
+        heredoc_pos = raw.find("<<")
+        eq_pos = raw.find("=")
+        if heredoc_pos != -1 and (eq_pos == -1 or heredoc_pos < eq_pos):
+            key = raw[:heredoc_pos]
+            delim = raw[heredoc_pos + 2 :]
+            if not VALID_ENV_KEY_RE.match(key):
+                raise ValueError(f"invalid GITHUB_ENV key {key!r}")
+            if not delim:
+                raise ValueError(f"missing heredoc delimiter for GITHUB_ENV key {key!r}")
+            if is_protected_env_key(key):
+                raise ValueError(f"setup-env may not overwrite protected key {key!r}")
+            block = [raw]
+            i += 1
+            closed = False
+            while i < len(lines):
+                body_line = lines[i]
+                block.append(body_line)
+                i += 1
+                if body_line == delim:
+                    closed = True
+                    break
+            if not closed:
+                raise ValueError(f"unterminated heredoc for GITHUB_ENV key {key!r}")
+            keys.append(key)
+            out_lines.extend(block)
+        elif eq_pos != -1:
+            key = raw[:eq_pos]
+            if not VALID_ENV_KEY_RE.match(key):
+                raise ValueError(f"invalid GITHUB_ENV key {key!r}")
+            if is_protected_env_key(key):
+                raise ValueError(f"setup-env may not overwrite protected key {key!r}")
+            keys.append(key)
+            out_lines.append(raw)
+            i += 1
+        else:
+            raise ValueError(f"malformed GITHUB_ENV line: {raw!r}")
+    return keys, out_lines
+
+
+def parse_and_validate_github_path(content: str) -> list[str]:
+    """Validate staged GITHUB_PATH content and return non-empty absolute path entries."""
+    if "\x00" in content:
+        raise ValueError("NUL byte not allowed in GITHUB_PATH")
+    entries: list[str] = []
+    for raw in _split_runner_lines(content):
+        if not raw:
+            continue
+        if not raw.strip():
+            raise ValueError("whitespace-only entry not allowed in GITHUB_PATH")
+        if os.pathsep in raw:
+            raise ValueError(f"path separator {os.pathsep!r} not allowed in GITHUB_PATH entry {raw!r}")
+        if not os.path.isabs(raw):
+            raise ValueError(f"relative path not allowed in GITHUB_PATH: {raw!r}")
+        entries.append(raw)
+    return entries
+
+
+def _append_lines(path: Path, lines: list[str]) -> None:
+    """Append newline-terminated lines, preserving a newline boundary if the existing file lacks one."""
+    needs_leading_nl = False
+    if path.exists() and path.stat().st_size > 0:
+        with path.open("rb") as fh:
+            fh.seek(-1, os.SEEK_END)
+            needs_leading_nl = fh.read(1) != b"\n"
+    with path.open("a", encoding="utf-8") as fh:
+        if needs_leading_nl:
+            fh.write("\n")
+        fh.write("\n".join(lines) + "\n")
+
+
+def _parse_timeout(raw: str | None) -> int:
+    if not raw:
+        return DEFAULT_TIMEOUT_S
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"invalid SHIPYARD_SETUP_ENV_TIMEOUT_S={raw!r}") from exc
+    if val <= 0:
+        raise ValueError(f"SHIPYARD_SETUP_ENV_TIMEOUT_S must be positive, got {val}")
+    return val
+
+
+def run_setup_env(
+    repo: Path,
+    *,
+    trusted_ref: str = DEFAULT_TRUSTED_REF,
+    strict_ref: bool = False,
+    github_env_path: Path | None = None,
+    github_path_path: Path | None = None,
+    stage: str = "",
+    timeout_s: int = DEFAULT_TIMEOUT_S,
+) -> tuple[bool, list[str], list[str]]:
+    """Run trusted setup-env hook if present. Returns (ran, env_keys, path_entries)."""
+    found = find_trusted_hook(repo, trusted_ref, strict_ref=strict_ref)
+    if found is None:
+        return False, [], []
+    rel, mode, sha, qref = found
+
+    blob = _git(repo, "cat-file", "-p", sha, text=False)
+    if blob.returncode != 0:
+        raise RuntimeError(f"git cat-file failed for {sha}: {blob.stderr.decode('utf-8', 'replace').strip()}")
+
+    temp_parent = os.environ.get("RUNNER_TEMP") or None
+    if temp_parent and not Path(temp_parent).is_dir():
+        temp_parent = None
+
+    with tempfile.TemporaryDirectory(prefix="shipyard-setup-env-", dir=temp_parent) as td:
+        td_path = Path(td)
+        hook_file = td_path / "setup-env"
+        stage_env = td_path / "github_env"
+        stage_path = td_path / "github_path"
+        stage_env.write_text("", encoding="utf-8")
+        stage_path.write_text("", encoding="utf-8")
+        hook_file.write_bytes(blob.stdout)
+
+        if mode == "100755":
+            os.chmod(hook_file, 0o700)
+            cmd = [str(hook_file)]
+        else:
+            os.chmod(hook_file, 0o600)
+            cmd = ["bash", str(hook_file)]
+
+        hook_env = scrub_env(dict(os.environ))
+        hook_env["GITHUB_ENV"] = str(stage_env)
+        hook_env["GITHUB_PATH"] = str(stage_path)
+        hook_env["REPO_DIR"] = str(repo)
+        hook_env["SHIPYARD_REPO_DIR"] = str(repo)
+        if stage:
+            hook_env["SHIPYARD_STAGE"] = stage
+
+        try:
+            proc = subprocess.run(cmd, cwd=str(repo), env=hook_env, timeout=timeout_s)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"{rel} from {qref} timed out after {timeout_s}s") from exc
+        except OSError as exc:
+            raise RuntimeError(f"failed to execute {rel} from {qref}: {exc}") from exc
+
+        if proc.returncode != 0:
+            raise RuntimeError(f"{rel} from {qref} exited with status {proc.returncode}")
+
+        env_keys, env_lines = parse_and_validate_github_env(stage_env.read_text(encoding="utf-8"))
+        path_entries = parse_and_validate_github_path(stage_path.read_text(encoding="utf-8"))
+
+        if env_lines and github_env_path is not None:
+            _append_lines(github_env_path, env_lines)
+        if path_entries and github_path_path is not None:
+            _append_lines(github_path_path, path_entries)
+
+    key_list = f" [{', '.join(env_keys)}]" if env_keys else ""
+    print(
+        f"setup-env: applied {rel} from {qref} "
+        f"({len(env_keys)} env var(s){key_list}, {len(path_entries)} path entry(ies))"
+    )
+    return True, env_keys, path_entries
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Run trusted repo-owned .github/shipyard/setup-env hook.")
+    parser.add_argument("repo", nargs="?", default=None, help="Target repo checkout (default: $REPO_DIR or cwd)")
+    parser.add_argument(
+        "--ref",
+        default=None,
+        help=f"Trusted git ref to read hook from (default: $SHIPYARD_TRUSTED_REF or {DEFAULT_TRUSTED_REF})",
+    )
+    parser.add_argument(
+        "--stage",
+        default=os.environ.get("SHIPYARD_STAGE", ""),
+        help="Optional Shipyard stage name exposed as SHIPYARD_STAGE",
+    )
+    args = parser.parse_args(argv)
+
+    env_ref = (os.environ.get("SHIPYARD_TRUSTED_REF") or "").strip()
+    explicit_ref = bool(args.ref or env_ref)
+    trusted_ref = (args.ref or env_ref or DEFAULT_TRUSTED_REF).strip()
+
+    repo = Path(args.repo or os.environ.get("REPO_DIR") or os.getcwd()).resolve()
+    gh_env = Path(os.environ["GITHUB_ENV"]) if os.environ.get("GITHUB_ENV") else None
+    gh_path = Path(os.environ["GITHUB_PATH"]) if os.environ.get("GITHUB_PATH") else None
+
+    try:
+        timeout_s = _parse_timeout(os.environ.get("SHIPYARD_SETUP_ENV_TIMEOUT_S"))
+        run_setup_env(
+            repo,
+            trusted_ref=trusted_ref,
+            strict_ref=explicit_ref,
+            github_env_path=gh_env,
+            github_path_path=gh_path,
+            stage=args.stage,
+            timeout_s=timeout_s,
+        )
+    except (RuntimeError, ValueError) as exc:
+        print(f"setup-env: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

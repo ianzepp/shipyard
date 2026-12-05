@@ -214,7 +214,9 @@ repository can run the full issue-to-PR pipeline automatically (`status:triage` 
 4. **Customize optionally** via `.github/shipyard/config.toml` (legacy
    `.shipyard/config.toml` is also supported), including trusted bots and prompt
    addenda. An executable `.github/shipyard/check-changed` supplies a custom proof
-   check. Managed branches default to `shipyard/issue-<n>`; the prefix is configurable.
+   check, and `.github/shipyard/setup-env` (read strictly from `origin/main` with
+   tokens scrubbed) can export repo-specific `GITHUB_ENV` / `GITHUB_PATH` entries.
+   Managed branches default to `shipyard/issue-<n>`; the prefix is configurable.
 5. **Start the loop:** label an issue `status:triage` + `status:auto`. For local
    verification of Shipyard itself, run `python3 orchestration/check`; the
    repository's [CI workflow](.github/workflows/ci.yml) runs the same check.

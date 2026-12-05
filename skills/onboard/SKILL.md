@@ -196,7 +196,7 @@ triage = ".github/shipyard/prompts/triage.md"
 plan = ".github/shipyard/prompts/plan.md"
 ```
 
-If an executable `.github/shipyard/check-changed` script exists in the repo, `run-agent` delegates local hand-in verification to it automatically (otherwise it validates `.commit-message` and runs `cargo fmt` + `cargo check --locked --all-targets` on touched Rust crates if `Cargo.toml` is present).
+If an executable `.github/shipyard/check-changed` script exists in the repo, `run-agent` delegates local hand-in verification to it automatically (otherwise it validates `.commit-message` and runs `cargo fmt` + `cargo check --locked --all-targets` on touched Rust crates if `Cargo.toml` is present). If `.github/shipyard/setup-env` exists on `origin/main`, lane workflows run it after checkout (from `origin/main` only, with tokens scrubbed) to apply repo-owned `GITHUB_ENV` / `GITHUB_PATH` settings.
 
 ### Event-driven PR reconciliation
 
@@ -235,7 +235,7 @@ Layer 1 is the built-in role prompt and its safety rules. Layer 2 loads `context
 
 Available starter archetypes: `github-automation` (Actions trust boundaries), `cloudflare-worker` (edge and tenant isolation), `web-api` (API security), `compiler` (toolchain safety), and `ios-app` (mobile security). Enable packs with `[repo]` `archetypes = ["github-automation"]` in `.github/shipyard/config.toml`; list multiple names to compose them in order. Each pack supplies shared context and selected role checklists; missing role files are optional. All selected packs share the Layer 2 byte cap, so combining many can truncate later content.
 
-Config resolution is `SHIPYARD_CONFIG`, `.github/shipyard/config.toml`, `.github/shipyard.toml`, then legacy `.shipyard/config.toml`. Local `run-agent` and `check-changed` hooks prefer `.github/shipyard/` with a legacy `.shipyard/` fallback.
+Config resolution is `SHIPYARD_CONFIG`, `.github/shipyard/config.toml`, `.github/shipyard.toml`, then legacy `.shipyard/config.toml`. Local `run-agent`, `check-changed`, and `setup-env` hooks prefer `.github/shipyard/` with a legacy `.shipyard/` fallback.
 
 ## 5. Wire Control Plane & Smoke-Test
 

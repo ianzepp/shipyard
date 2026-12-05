@@ -121,7 +121,7 @@ class ConfigTest(unittest.TestCase):
             lane = root / "trees" / "org-repo-01"
             lane.mkdir(parents=True)
             with mock.patch.dict(os.environ, {"LANE_DIR": str(lane)}, clear=True):
-                self.assertEqual(config.resolve_models_toml(), models)
+                self.assertEqual(config.resolve_models_toml(lane), models)
                 self.assertEqual(config.resolve_usage_log(), root / "cache" / "token-usage.jsonl")
 
 

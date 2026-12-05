@@ -113,6 +113,11 @@ jobs:
             echo "REPO_DIR=$repo"
             echo "LIBRARY_HOME=$LANE_DIR/repos"
           } >> "$GITHUB_ENV"
+      - name: Setup repo env
+        working-directory: ${{ env.REPO_DIR }}
+        env:
+          SHIPYARD_STAGE: pr-review
+        run: python3 "$SHIPYARD_TOOLS/lane/setup-env"
       - name: Review
         working-directory: ${{ env.REPO_DIR }}
         env:
