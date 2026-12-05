@@ -98,7 +98,25 @@ def write_context(directory, thread, ref_source):
                 coverage.append(f"Reference #{n} comments truncated: {total - len(comments)} omitted")
             elif not isinstance(total, int):
                 coverage.append(f"Reference #{n} comments limited to 200; additional count unknown")
-        sections += ["\n## Comments\n", json.dumps(comments, ensure_ascii=False)]
+        # Reserve space for complete serialized comments before the final snapshot cap.
+        # An oversized issue itself must not silently consume the comments section.
+        prefix = "\n".join(sections) + "\n\n## Comments\n\n"
+        if len(prefix) + 2 > 500000:
+            prefix = prefix[:500000 - len("\n[snapshot truncated]\n\n## Comments\n\n[]")] + "\n[snapshot truncated]\n\n## Comments\n\n"
+            coverage.append(f"Reference #{n} snapshot truncated")
+        encoded_comments = []
+        remaining = 500000 - len(prefix) - 2  # JSON array brackets
+        for comment in comments:
+            encoded = json.dumps(comment, ensure_ascii=False)
+            cost = len(encoded) + (2 if encoded_comments else 0)
+            if cost > remaining:
+                break
+            encoded_comments.append(encoded)
+            remaining -= cost
+        omitted = len(comments) - len(encoded_comments)
+        if omitted:
+            coverage.append(f"Reference #{n} comments truncated by snapshot size: {omitted} omitted")
+        sections = [prefix + "[" + ", ".join(encoded_comments) + "]"]
         if "pull_request" in item:
             pr = api(f"{base}/pulls/{n}", check=False) or {}
             for name, path in (("PR", f"{base}/pulls/{n}"), ("Files", f"{base}/pulls/{n}/files?per_page=100"), ("Reviews", f"{base}/pulls/{n}/reviews?per_page=100"), ("Checks", f"{base}/commits/{(pr.get('head') or {}).get('sha', '')}/check-runs?per_page=100"), ("Commit status", f"{base}/commits/{(pr.get('head') or {}).get('sha', '')}/status")):

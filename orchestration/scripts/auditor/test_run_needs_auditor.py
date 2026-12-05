@@ -156,6 +156,49 @@ class RunnerTests(unittest.TestCase):
         self.assertIn('Reference #2 comments truncated: 5 omitted', body)
         self.assertTrue(any(c[-1].endswith('comments?per_page=100&page=2') for c in self.calls))
 
+    def test_snapshot_size_reports_complete_omitted_comments(self):
+        original = self.gh
+        def gh(*args, **kwargs):
+            path = args[-1]
+            if path == 'repos/o/r/issues/2':
+                return json.dumps({'number': 2, 'pull_request': {}, 'comments': 205})
+            if path in ('repos/o/r/issues/2/comments?per_page=100', 'repos/o/r/issues/2/comments?per_page=100&page=2'):
+                return json.dumps([{'body': 'x' * 6000}] * 100)
+            return original(*args, **kwargs)
+        def run_pi(cmd, **kwargs):
+            directory = Path(cmd[-3]).parent
+            prompt = Path(cmd[-3]).read_text()
+            snapshot = (directory / 'reference-2.md').read_text()
+            comments = json.loads(snapshot.split('## Comments\n\n', 1)[1].split('\n\n## PR', 1)[0])
+            self.assertGreater(len(comments), 0)
+            self.assertLess(len(comments), 200)
+            self.assertIn(f'Reference #2 comments truncated by snapshot size: {200 - len(comments)} omitted', prompt)
+            self.assertIn('Reference #2 comments truncated: 5 omitted', prompt)
+            self.omitted = 200 - len(comments)
+            Path(cmd[-1]).write_text(json.dumps(self.result))
+            return type('Proc', (), {'returncode': 0})()
+        with patch.object(a, 'gh', side_effect=gh), patch.object(a.subprocess, 'run', side_effect=run_pi):
+            self.assertEqual(a.main(), 0)
+        body = next(c[-1] for c in self.calls if 'body=<!-- auditor-report' in c[-1])
+        self.assertIn(f'Reference #2 comments truncated by snapshot size: {self.omitted} omitted', body)
+        self.assertIn('Reference #2 comments truncated: 5 omitted', body)
+
+    def test_oversized_reference_preserves_comment_omission_count(self):
+        original = self.gh
+        def gh(*args, **kwargs):
+            if args[-1] == 'repos/o/r/issues/2':
+                return json.dumps({'number': 2, 'body': 'x' * 500000})
+            if args[-1] == 'repos/o/r/issues/2/comments?per_page=100':
+                return json.dumps([{'body': 'comment'}])
+            return original(*args, **kwargs)
+        with patch.object(a, 'gh', side_effect=gh):
+            coverage = a.write_context(Path(self.tmp.name), '', '#2')
+        snapshot = (Path(self.tmp.name) / 'reference-2.md').read_text()
+        self.assertLessEqual(len(snapshot), 500000)
+        self.assertTrue(snapshot.endswith('## Comments\n\n[]'))
+        self.assertIn('Reference #2 snapshot truncated', coverage)
+        self.assertIn('Reference #2 comments truncated by snapshot size: 1 omitted', coverage)
+
     def test_configured_cap_and_unavailable_comment_page(self):
         original = self.gh
         def gh(*args, **kwargs):
