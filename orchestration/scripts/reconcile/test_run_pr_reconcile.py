@@ -31,7 +31,9 @@ class ReconcileTest(unittest.TestCase):
         self.runs = []
         self.reviews = []
         self.calls = []
-        self.locks = set()
+        self.locks = {}
+        self.commits = {x * 40: {'tree': {'sha': 'tree'}, 'message': 'head'} for x in 'acde'}
+        self.run_status = 'in_progress'
         self.permissions = {'writer': 'write', 'bad': 'read'}
         self.cfg = {}
         self.patch = mock.patch.object(runner.gh_tokens, 'run_gh', side_effect=self.gh)
@@ -52,18 +54,34 @@ class ReconcileTest(unittest.TestCase):
         self.calls.append((path, method, data))
         prefix = 'repos/org/repo'
         suffix = path[len(prefix):]
+        if suffix == '/git/commits' and method == 'POST':
+            sha = f'{len(self.commits):040x}'
+            self.commits[sha] = {'tree': {'sha': data['tree']}, 'message': data['message'],
+                                 'parents': data['parents']}
+            return json.dumps({'sha': sha})
+        if suffix.startswith('/git/commits/') and method == 'GET':
+            return json.dumps(self.commits[suffix.rsplit('/', 1)[-1]])
         if suffix == '/git/refs' and method == 'POST':
             ref = data['ref'].removeprefix('refs/')
             if ref in self.locks:
                 raise RuntimeError('HTTP 422 reference already exists')
-            self.locks.add(ref)
+            self.locks[ref] = data['sha']
             return '{}'
         if suffix.startswith('/git/ref/heads/shipyard-reconcile-lock/'):
-            if suffix.removeprefix('/git/ref/') not in self.locks:
+            ref = suffix.removeprefix('/git/ref/')
+            if ref not in self.locks:
                 raise RuntimeError('HTTP 404')
+            return json.dumps({'object': {'sha': self.locks[ref]}})
+        if suffix.startswith('/git/refs/heads/shipyard-reconcile-lock/') and method == 'PATCH':
+            ref = suffix.removeprefix('/git/refs/')
+            if ref not in self.locks:
+                raise RuntimeError('HTTP 404')
+            if self.locks[ref] not in self.commits[data['sha']]['parents']:
+                raise RuntimeError('HTTP 422 not a fast forward')
+            self.locks[ref] = data['sha']
             return '{}'
         if suffix.startswith('/git/refs/heads/shipyard-reconcile-lock/') and method == 'DELETE':
-            self.locks.remove(suffix.removeprefix('/git/refs/'))
+            del self.locks[suffix.removeprefix('/git/refs/')]
             return '{}'
         if method != 'GET':
             if suffix == '/issues/4/comments':
@@ -78,6 +96,7 @@ class ReconcileTest(unittest.TestCase):
         elif suffix.startswith('/issues/4/comments?'): result = [self.issue_comments]
         elif suffix.startswith('/issues/9/comments?'): result = [self.pr_comments]
         elif suffix.startswith('/actions/runs?'): result = [{'workflow_runs': self.runs}]
+        elif suffix.startswith('/actions/runs/'): result = {'status': self.run_status}
         elif suffix == '/commits/main': result = {'sha': MAIN}
         elif '/check-runs?' in suffix: result = [{'check_runs': self.checks}]
         elif '/statuses?' in suffix: result = [self.statuses]
@@ -159,10 +178,10 @@ class ReconcileTest(unittest.TestCase):
                 original = runner.gh_tokens.run_gh
                 def fail_dispatch(args, **kwargs):
                     if args[1].endswith('/dispatches'):
-                        raise RuntimeError('HTTP 503')
+                        raise RuntimeError('HTTP 422 rejected')
                     return original(args, **kwargs)
                 with mock.patch.object(runner.gh_tokens, 'run_gh', side_effect=fail_dispatch):
-                    with self.assertRaisesRegex(RuntimeError, '503'):
+                    with self.assertRaisesRegex(RuntimeError, '422'):
                         self.run_pr()
                 self.assertFalse(self.locks)
                 comments = self.pr_comments if conflict else self.issue_comments
@@ -193,6 +212,122 @@ class ReconcileTest(unittest.TestCase):
                 self.assertEqual(len(self.writes('/actions/workflows/agent.yml/dispatches')), 1)
                 self.assertFalse(self.locks)
                 self.calls.clear()
+
+    def test_claim_commits_are_unique_within_same_run(self):
+        instance = runner.Reconciler('org/repo', {}, True)
+        first = instance.lock_commit(SHA, 'working')
+        second = instance.lock_commit(SHA, 'working')
+        self.assertNotEqual(self.commits[first]['message'], self.commits[second]['message'])
+
+    def test_abandoned_working_lock_recovers_only_after_owner_finishes(self):
+        instance = runner.Reconciler('org/repo', {}, True)
+        ref = 'heads/shipyard-reconcile-lock/pr-9'
+        self.locks[ref] = instance.lock_commit(SHA, 'working')
+        self.run_pr()
+        self.assertFalse(self.writes('/pulls/9/merge'))
+        self.assertIn(ref, self.locks)
+        self.run_status = 'completed'
+        with mock.patch.dict(os.environ, {'RUN_ID': '1000'}):
+            self.run_pr()
+        self.assertEqual(len(self.writes('/pulls/9/merge')), 1)
+        self.assertFalse(self.locks)
+
+    def test_ambiguous_dispatch_and_interruption_keep_claim_for_fix_and_merge(self):
+        import subprocess
+        errors = (RuntimeError('HTTP 503'), RuntimeError('HTTP 408'), RuntimeError('HTTP 429'),
+                  RuntimeError('connection reset'), subprocess.TimeoutExpired('gh', 90), KeyboardInterrupt())
+        for conflict in (False, True):
+            for error in errors:
+                with self.subTest(conflict=conflict, error=str(error)):
+                    self.pr['mergeable_state'] = 'dirty' if conflict else 'clean'
+                    self.checks[0]['conclusion'] = 'failure'
+                    original = runner.gh_tokens.run_gh
+                    def fail_after_accept(args, **kwargs):
+                        if args[1].endswith('/dispatches'):
+                            original(args, **kwargs)  # GitHub accepted, response lost
+                            raise error
+                        return original(args, **kwargs)
+                    with mock.patch.object(runner.gh_tokens, 'run_gh', side_effect=fail_after_accept):
+                        expected = KeyboardInterrupt if isinstance(error, KeyboardInterrupt) else RuntimeError
+                        with self.assertRaises(expected):
+                            self.run_pr()
+                    self.assertTrue(self.locks)
+                    self.run_status = 'completed'
+                    with mock.patch.dict(os.environ, {'RUN_ID': '1000'}):
+                        self.run_pr()
+                    self.assertEqual(len(self.writes('/actions/workflows/agent.yml/dispatches')), 1)
+                    self.assertTrue(self.locks)
+                    self.locks.clear()
+                    self.calls.clear()
+                    self.run_status = 'in_progress'
+
+    def test_unknown_and_legacy_claims_are_not_stolen(self):
+        ref = 'heads/shipyard-reconcile-lock/pr-9'
+        instance = runner.Reconciler('org/repo', {}, True)
+        self.run_status = 'completed'
+        for sha in (SHA, instance.lock_commit(SHA, 'unrecognized')):
+            with self.subTest(sha=sha):
+                self.locks[ref] = sha
+                self.run_pr()
+                self.assertEqual(self.locks[ref], sha)
+                self.assertFalse(self.writes('/pulls/9/merge'))
+
+    def test_completed_dispatch_marker_allows_abandoned_lock_recovery(self):
+        self.checks[0]['conclusion'] = 'failure'
+        original = runner.gh_tokens.run_gh
+        def interrupt_after_marker(args, **kwargs):
+            result = original(args, **kwargs)
+            if args[1].endswith('/issues/4/comments'):
+                raise KeyboardInterrupt()
+            return result
+        with mock.patch.object(runner.gh_tokens, 'run_gh', side_effect=interrupt_after_marker):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_pr()
+        self.assertTrue(self.locks)
+        self.run_status = 'completed'
+        with mock.patch.dict(os.environ, {'RUN_ID': '1000'}):
+            self.run_pr()
+        self.assertFalse(self.locks)
+        self.assertEqual(len(self.writes('/actions/workflows/agent.yml/dispatches')), 1)
+
+    def test_competing_recoveries_cannot_both_acquire(self):
+        instance = runner.Reconciler('org/repo', {}, True)
+        ref = 'heads/shipyard-reconcile-lock/pr-9'
+        self.locks[ref] = instance.lock_commit(SHA, 'working')
+        self.run_status = 'completed'
+        original = runner.gh_tokens.run_gh
+        nested = []
+        def race(args, **kwargs):
+            if '/git/refs/' + ref in args[1] and 'PATCH' in args and not nested:
+                nested.append(True)
+                with mock.patch.dict(os.environ, {'RUN_ID': '1001'}):
+                    self.run_pr()
+            return original(args, **kwargs)
+        with mock.patch.object(runner.gh_tokens, 'run_gh', side_effect=race):
+            with mock.patch.dict(os.environ, {'RUN_ID': '1000'}):
+                self.run_pr()
+        self.assertTrue(nested)
+        self.assertEqual(len(self.writes('/pulls/9/merge')), 1)
+        self.assertFalse(self.locks)
+
+    def test_competing_recovery_cannot_overwrite_live_successor(self):
+        instance = runner.Reconciler('org/repo', {}, True)
+        ref = 'heads/shipyard-reconcile-lock/pr-9'
+        self.locks[ref] = instance.lock_commit(SHA, 'working')
+        self.run_status = 'completed'
+        original = runner.gh_tokens.run_gh
+        successor = []
+        def race(args, **kwargs):
+            if '/git/refs/' + ref in args[1] and 'PATCH' in args and not successor:
+                with mock.patch.dict(os.environ, {'RUN_ID': '1001'}):
+                    successor.append(instance.lock_commit(self.locks[ref], 'working'))
+                self.locks[ref] = successor[0]
+            return original(args, **kwargs)
+        with mock.patch.object(runner.gh_tokens, 'run_gh', side_effect=race):
+            with mock.patch.dict(os.environ, {'RUN_ID': '1000'}):
+                self.run_pr()
+        self.assertEqual(self.locks[ref], successor[0])
+        self.assertFalse(self.writes('/pulls/9/merge'))
 
     def test_lock_errors_do_not_mask_unrelated_failures(self):
         original = runner.gh_tokens.run_gh

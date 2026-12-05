@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import sys
 import tomllib
+import uuid
 from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'lib'))
@@ -39,7 +40,11 @@ def labels(obj):
 
 
 class MarkerWriteError(RuntimeError):
-    """Dispatch succeeded but its durable record could not be written."""
+    """Dispatch succeeded or may have succeeded without a durable record."""
+
+
+class DispatchUncertainError(MarkerWriteError):
+    """The dispatch request may have been accepted."""
 
 
 class Reconciler:
@@ -100,13 +105,27 @@ class Reconciler:
         return api(f'{self.base}/issues/{issue}/comments', 'POST', {'body': body})
 
     def marked_dispatch(self, number, marker, *args):
-        self.dispatch(*args)
+        # Persist intent before sending the request, including enough information
+        # to recognize a completed marker if this workflow is interrupted.
+        self.lock_uncertain = True
+        self.lock_state('dispatching', number, marker)
+        try:
+            self.dispatch(*args)
+        except Exception as exc:
+            # Only an explicit client rejection proves GitHub did not accept it.
+            # Timeouts, connection failures, and server errors are ambiguous.
+            status = re.search(r'\bHTTP (4\d\d)\b', str(exc)) if isinstance(exc, RuntimeError) else None
+            if status and status.group(1) not in ('408', '429'):
+                self.lock_uncertain = False
+                raise
+            raise DispatchUncertainError('dispatch acceptance uncertain') from exc
         try:
             self.post_comment(number, marker)
         except Exception as exc:
             # Dispatch was accepted; retain the lock rather than risk another
             # dispatch when its durable record could not be written.
             raise MarkerWriteError('dispatch accepted but marker write failed') from exc
+        self.lock_uncertain = False
 
     def dispatch(self, issue, branch, agent, round_, mode, feedback):
         api(f'{self.base}/actions/workflows/agent.yml/dispatches', 'POST', {
@@ -154,6 +173,60 @@ class Reconciler:
                 results[required] = 'failure'
         return results
 
+    def lock_commit(self, parent, phase, number=None, marker=None):
+        commit = api(f'{self.base}/git/commits/{parent}')
+        # A unique child is required even for parallel jobs in the same run;
+        # otherwise identical Git commits could let both fast-forwards succeed.
+        state = {'owner': os.environ.get('RUN_ID', ''), 'phase': phase,
+                 'number': number, 'marker': marker, 'nonce': uuid.uuid4().hex}
+        result = api(f'{self.base}/git/commits', 'POST', {
+            'message': 'shipyard-pr-reconcile ' + json.dumps(state, sort_keys=True),
+            'tree': commit['tree']['sha'], 'parents': [parent]})
+        return result['sha']
+
+    def lock_state(self, phase, number=None, marker=None):
+        sha = self.lock_commit(self.lock_sha, phase, number, marker)
+        api(f'{self.base}/git/refs/{self.lock_ref}', 'PATCH', {'sha': sha, 'force': False})
+        self.lock_sha = sha
+
+    def recover_lock(self, ref):
+        existing = api(f'{self.base}/git/ref/{ref}')
+        sha = existing['object']['sha']
+        commit = api(f'{self.base}/git/commits/{sha}')
+        message = commit.get('message', '')
+        if not message.startswith('shipyard-pr-reconcile '):
+            return False  # legacy or unrecognized claims require inspection
+        try:
+            state = json.loads(message.removeprefix('shipyard-pr-reconcile '))
+            owner = state['owner']
+            phase = state['phase']
+            if not isinstance(owner, str) or not re.fullmatch(r'[1-9][0-9]*', owner):
+                return False
+            if phase not in ('working', 'dispatching'):
+                return False
+        except (ValueError, KeyError, TypeError):
+            return False
+        run = api(f'{self.base}/actions/runs/{owner}')
+        if run.get('status') != 'completed':
+            return False
+        if phase == 'dispatching':
+            number, marker = state.get('number'), state.get('marker')
+            if not isinstance(number, int) or not isinstance(marker, str) or not marker:
+                return False
+            if not any(marker in (c.get('body') or '') for c in self.comments(number)):
+                return False  # acceptance remains uncertain; never replay it
+        # A non-force fast-forward is a compare-and-swap: only one recovery
+        # can advance this particular abandoned commit, even under concurrency.
+        new_sha = self.lock_commit(sha, 'working')
+        try:
+            api(f'{self.base}/git/refs/{ref}', 'PATCH', {'sha': new_sha, 'force': False})
+        except RuntimeError as exc:
+            if re.search(r'\bHTTP (404|409|422)\b', str(exc)):
+                return False
+            raise
+        self.lock_sha = new_sha
+        return True
+
     def reconcile(self, pr):
         number = pr['number']
         if (not self.branch_issue(pr) or pr.get('state') != 'open' or pr.get('draft')
@@ -161,25 +234,26 @@ class Reconciler:
             return
         if self.public and not self.trusted((pr.get('user') or {}).get('login', '')):
             return
-        # Git ref creation is atomic across targeted runs and sweeps. Never
-        # steal a lock: a crashed holder may have dispatched before it stopped.
+        # Each claim is a commit containing its owner and dispatch phase.
+        # Ref creation and non-force fast-forwards serialize competing runs.
         ref = f'heads/shipyard-reconcile-lock/pr-{number}'
+        self.lock_ref = ref
+        self.lock_sha = self.lock_commit(pr['head']['sha'], 'working')
         try:
-            api(f'{self.base}/git/refs', 'POST', {'ref': 'refs/' + ref, 'sha': pr['head']['sha']})
+            api(f'{self.base}/git/refs', 'POST', {'ref': 'refs/' + ref, 'sha': self.lock_sha})
         except RuntimeError as exc:
             if '422' not in str(exc):
                 raise
-            api(f'{self.base}/git/ref/{ref}')  # distinguish an existing lock from other 422s
-            print(f'PR {number}: reconciliation locked')
-            return
-        release = True
+            if not self.recover_lock(ref):
+                print(f'PR {number}: reconciliation locked')
+                return
+        self.lock_uncertain = False
         try:
             self._reconcile_locked(pr)
         except MarkerWriteError as exc:
-            release = False
             raise RuntimeError(f'{exc}; inspect dispatch before removing lock {ref}') from exc
         finally:
-            if release:
+            if not self.lock_uncertain:
                 api(f'{self.base}/git/refs/{ref}', 'DELETE')
 
     def _reconcile_locked(self, pr):
