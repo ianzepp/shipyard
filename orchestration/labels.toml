@@ -117,6 +117,11 @@ color = "e4e669"
 description = "Automated CEO orchestration report issue"
 
 [[labels]]
+name = "cto-report"
+color = "e4e669"
+description = "Automated CTO batch review report issue"
+
+[[labels]]
 name = "needs:compact"
 color = "bfdadc"
 description = "Queued for issue compaction into a clean replacement"

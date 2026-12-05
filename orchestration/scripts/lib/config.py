@@ -25,6 +25,7 @@ DEFAULT_SKIP_LABELS = frozenset({
     "status:releasing",
     "needs:ceo",
     "ceo-report",
+    "cto-report",
     "needs:release",
     "release",
     "needs:compact",
