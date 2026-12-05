@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""orchestration/check: local & CI verification for Shipyard orchestration tests, syntax, and workflows."""
+from __future__ import annotations
+
+import os
+import py_compile
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+ORCH = ROOT / "orchestration"
+SCRIPTS = ORCH / "scripts"
+WORKFLOWS = ROOT / ".github" / "workflows"
+
+
+def run_step(label: str, cmd: list[str], *, env: dict[str, str] | None = None, cwd: Path = ROOT) -> None:
+    print(f"==> {label}", flush=True)
+    proc = subprocess.run(cmd, cwd=str(cwd), env=env)
+    if proc.returncode != 0:
+        raise SystemExit(f"FAILED: {label} (exit {proc.returncode})")
+
+
+def check_python_compile() -> None:
+    print("==> py_compile orchestration scripts", flush=True)
+    count = 0
+    for path in sorted(ORCH.rglob("*")):
+        if not path.is_file() or "__pycache__" in path.parts:
+            continue
+        if path.suffix == ".py" or path.read_bytes()[:40].startswith(b"#!/usr/bin/env python3"):
+            py_compile.compile(str(path), doraise=True)
+            count += 1
+    print(f"    compiled {count} Python files OK", flush=True)
+
+
+def check_bash_syntax() -> None:
+    print("==> bash -n shell scripts", flush=True)
+    count = 0
+    for path in sorted(ORCH.rglob("*")):
+        if not path.is_file() or "__pycache__" in path.parts:
+            continue
+        first = path.read_bytes()[:40]
+        if first.startswith((b"#!/bin/bash", b"#!/usr/bin/env bash")):
+            proc = subprocess.run(["bash", "-n", str(path)], capture_output=True, text=True)
+            if proc.returncode != 0:
+                raise SystemExit(f"bash -n failed for {path}:\n{proc.stderr}")
+            count += 1
+    print(f"    checked {count} Bash scripts OK", flush=True)
+
+
+def validate_workflow_yaml(path: Path) -> None:
+    text = path.read_text(encoding="utf-8")
+    try:
+        import yaml  # type: ignore
+    except ImportError:
+        yaml = None
+    if yaml is not None:
+        doc = yaml.safe_load(text)
+        if not isinstance(doc, dict) or "jobs" not in doc:
+            raise SystemExit(f"invalid workflow YAML (missing jobs): {path}")
+
+    # Enforce unique keys under top-level `permissions:` blocks even without PyYAML.
+    in_perm = False
+    seen: set[str] = set()
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        if raw == "permissions:":
+            in_perm = True
+            seen = set()
+            continue
+        if in_perm:
+            if raw.startswith("  ") and ":" in raw and not raw.lstrip().startswith("#"):
+                key = raw.strip().split(":", 1)[0]
+                if key in seen:
+                    raise SystemExit(f"duplicate permission key {key!r} at {path}:{lineno}")
+                seen.add(key)
+            elif raw.strip():
+                in_perm = False
+
+
+def check_workflows() -> None:
+    print("==> validate workflows and bootstrap callers", flush=True)
+    wfs = sorted(WORKFLOWS.glob("*.yml"))
+    if not wfs:
+        raise SystemExit(f"no workflow files found in {WORKFLOWS}")
+    for wf in wfs:
+        validate_workflow_yaml(wf)
+    with tempfile.TemporaryDirectory() as td:
+        subprocess.run(
+            [sys.executable, str(ORCH / "bootstrap"), "example/demo",
+             "--workflows", td, "--include-ceo", "--include-audit"],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+        generated = sorted(Path(td).glob("*.yml"))
+        for g in generated:
+            validate_workflow_yaml(g)
+    print(f"    validated {len(wfs)} repo workflows + {len(generated)} bootstrap callers OK", flush=True)
+
+
+def run_unit_tests() -> None:
+    print("==> unit tests", flush=True)
+    test_files = sorted(
+        p for p in ORCH.rglob("*test*.py")
+        if p.is_file() and "__pycache__" not in p.parts
+    )
+    if not test_files:
+        raise SystemExit("no unit test files found under orchestration/")
+    for tf in test_files:
+        rel = tf.relative_to(ROOT)
+        env = dict(os.environ)
+        paths = [str(tf.parent), str(SCRIPTS / "lib"), str(ROOT)]
+        if env.get("PYTHONPATH"):
+            paths.append(env["PYTHONPATH"])
+        env["PYTHONPATH"] = os.pathsep.join(paths)
+        run_step(f"unittest {rel}", [sys.executable, "-m", "unittest", tf.stem], env=env, cwd=ROOT)
+
+
+def main() -> int:
+    check_python_compile()
+    check_bash_syntax()
+    check_workflows()
+    run_unit_tests()
+    print("ALL CHECKS PASSED")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
