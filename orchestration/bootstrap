@@ -14,6 +14,9 @@ Examples:
   # Scaffold with custom runner labels and optional CEO/PR-audit workflows
   ./orchestration/bootstrap owner/repo --workflows .github/workflows \
     --runs-on '["self-hosted","shipyard"]' --include-ceo --include-audit
+
+  # Scaffold with optional event-driven PR reconciliation caller
+  ./orchestration/bootstrap owner/repo --workflows .github/workflows --include-pr-reconcile
 """
 from __future__ import annotations
 
@@ -98,6 +101,7 @@ def render_callers(
     include_ceo: bool,
     include_audit: bool,
     include_cso: bool = False,
+    include_pr_reconcile: bool = False,
     include_status_pick: bool = False,
     explicit_secrets: bool = False,
 ) -> dict[str, str]:
@@ -592,6 +596,40 @@ jobs:
       runs_on: '{ro}'
       shipyard_ref: {ref}
 """
+    if include_pr_reconcile:
+        files["pr-reconcile.yml"] = f"""name: PR Reconcile
+run-name: "PR Reconcile ${{{{ inputs.pr && format('#{{0}}', inputs.pr) || format('({{0}})', github.event_name) }}}}"
+
+on:
+  workflow_run:
+    workflows: ["CI", "PR review"]
+    types: [completed]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Optional PR number (leave empty to sweep open managed PRs)
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  actions: write
+  checks: read
+  contents: write
+  issues: write
+  pull-requests: write
+
+jobs:
+  reconcile:
+    uses: {SHIPYARD_REPO}/.github/workflows/shipyard-pr-reconcile.yml@{ref}
+    secrets: inherit
+    with:
+      pr: ${{{{ format('{{0}}', github.event.workflow_run.pull_requests[0].number || inputs.pr || '') }}}}
+      runs_on: '{ro}'
+      shipyard_ref: {ref}
+"""
     return {name: add_secret_guidance(name, content, explicit_secrets=explicit_secrets) for name, content in files.items()}
 
 
@@ -673,6 +711,7 @@ def main() -> int:
     ap.add_argument("--include-ceo", action="store_true", help="Also scaffold needs-ceo.yml")
     ap.add_argument("--include-cso", action="store_true", help="Also scaffold needs-cso.yml")
     ap.add_argument("--include-audit", action="store_true", help="Also scaffold pr-audit.yml")
+    ap.add_argument("--include-pr-reconcile", action="store_true", help="Also scaffold pr-reconcile.yml for event-driven PR reconciliation")
     ap.add_argument("--include-status-pick", action="store_true", help="Also scaffold status-pick.yml")
     ap.add_argument("--explicit-secrets", action="store_true", help="Pass APP_ID/APP_PRIVATE_KEY explicitly instead of `secrets: inherit` (auto-enabled for cross-org repos)")
     ap.add_argument("--dry-run", action="store_true", help="Print actions without mutating GitHub or disk")
@@ -700,6 +739,7 @@ def main() -> int:
             include_ceo=args.include_ceo,
             include_audit=args.include_audit,
             include_cso=args.include_cso,
+            include_pr_reconcile=args.include_pr_reconcile,
             include_status_pick=args.include_status_pick,
             explicit_secrets=explicit,
         )

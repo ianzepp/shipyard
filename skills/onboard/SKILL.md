@@ -183,6 +183,9 @@ skip_labels = []
 strip_label_prefixes = ["size:", "peer:", "verify:"]
 gate_label = ""            # e.g. "rfc" or "language" for operator-gated design changes
 gate_ruled_label = ""      # defaults to "<gate_label>:ruled"
+required_checks = ["pr-review"] # check contexts that must pass before reconcile merges a managed PR
+max_rounds = 3                  # fix rounds dispatched for failing required checks before bouncing
+max_merge_rounds = 3            # merge-conflict recovery dispatches before bouncing
 max_concurrent_prs = 4     # active managed PRs + claimed issues without a PR
 default_tier = "t2"        # agent:<tier> applied to newly claimed issues
 
@@ -194,6 +197,10 @@ plan = ".github/shipyard/prompts/plan.md"
 ```
 
 If an executable `.github/shipyard/check-changed` script exists in the repo, `run-agent` delegates local hand-in verification to it automatically (otherwise it validates `.commit-message` and runs `cargo fmt` + `cargo check --locked --all-targets` on touched Rust crates if `Cargo.toml` is present).
+
+### Event-driven PR reconciliation
+
+Scaffold the optional caller with `./orchestration/bootstrap <owner>/<repo> --workflows .github/workflows --include-pr-reconcile`. It writes `pr-reconcile.yml` delegating to `ianzepp/shipyard/.github/workflows/shipyard-pr-reconcile.yml@<ref>`, which reconciles managed PRs inside Actions and replaces the hub reconciler's 90s PR polling loop for that repository. Triggers: `workflow_run` (`CI`, `PR review`, `completed`) reconciles the associated PR or sweeps all open managed PRs when the run has none; `push` to `main` sweeps open managed PRs, including bounded merge-conflict recovery; `workflow_dispatch` takes an optional `pr` number for a targeted run or full sweep. Passing PRs are squash-merged, failing required checks dispatch `fix` rounds up to `[repo].max_rounds`, conflicts dispatch merge recovery up to `[repo].max_merge_rounds`, and exhausted rounds bounce the issue to `needs:human`. Required checks come from `[repo].required_checks` (default `["pr-review"]`). After enabling it, set `reconciler = false` for the repo in the hub `repos.toml` so the polling loop does not race the event-driven merges and dispatches.
 
 ### Periodic workflow dispatch
 
@@ -233,7 +240,7 @@ Config resolution is `SHIPYARD_CONFIG`, `.github/shipyard/config.toml`, `.github
    - `Status Triage` runs as `<app-slug>[bot]` and transitions to `status:ready`
    - `Status Ready` chains immediately and promotes to `status:pick`
    - Slot allocator claims (`status:claimed`) → `Status Claimed` opens `shipyard/issue-<n>` PR (customize the namespace with `[repo].branch_prefix` in `.github/shipyard/config.toml`)
-   - `PR review` runs and passes → reconciler squash-merges and deletes the branch
+   - `PR review` runs and passes → reconciler squash-merges and deletes the branch (hub reconciler, or `pr-reconcile.yml` when event-driven reconciliation is enabled)
 
 ## Troubleshooting
 
