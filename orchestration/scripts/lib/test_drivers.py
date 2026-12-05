@@ -160,7 +160,7 @@ class RunDriverTest(unittest.TestCase):
             snapshot = root / 'snapshot'
             result = subprocess.run([sys.executable, str(script), '--resolve', 't3', str(snapshot)],
                                     env=env, check=True, capture_output=True, text=True)
-            self.assertEqual(json.loads(snapshot.read_text())['candidate']['model'], 'm3')
+            self.assertEqual(json.loads(snapshot.read_text())['candidates'][0]['model'], 'm3')
             self.assertIn("PI_MODEL=p/m3", result.stdout)
 
     def test_implementer_writes_events_and_uses_frozen_configuration(self):
@@ -193,6 +193,9 @@ for e in [ {'type':'tool_execution_start','toolName':'read','args':{'path':'x'}}
             self.assertIn('read `x`', actions.read_text())
             self.assertEqual(final.read_text(), 'done')
             self.assertEqual(json.loads(usage.read_text())['input'], 5)
+            usage_rec = json.loads(usage.read_text())
+            self.assertEqual(usage_rec['candidate'], 'p/m')
+            self.assertFalse(usage_rec['fallback_used'])
             stub.write_text('''#!/usr/bin/env python3
 import json
 print(json.dumps({'type':'message_end','message':{'role':'assistant','stopReason':'error','errorMessage':'provider unavailable'}}))
@@ -200,6 +203,81 @@ print(json.dumps({'type':'message_end','message':{'role':'assistant','stopReason
             result = subprocess.run([sys.executable, str(script), *map(str, (snapshot, prompt, actions, final, usage))], env=env, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('provider unavailable', (root / 'final.error').read_text())
+
+    def test_candidate_chain_falls_back_and_reports_exhaustion(self):
+        import subprocess
+        stub_text = '''#!/usr/bin/env python3
+import json, os, sys
+model = os.environ['SHIPYARD_MODEL']
+if model in os.environ.get('FAIL_MODELS', '').split(','):
+ print(json.dumps({'type':'message_end','message':{'role':'assistant','stopReason':'error','errorMessage':'usage limit reached for test'}}), flush=True)
+ sys.exit(int(os.environ.get('FAIL_RC', '0')))
+if not os.environ.get('END_ONLY'):
+ print(json.dumps({'type':'message_end','message':{'role':'assistant','provider':'p','model':model,'usage':{'input':5,'output':2,'totalTokens':7}}}), flush=True)
+print(json.dumps({'type':'agent_end','messages':[{'role':'assistant','content':[{'type':'text','text':'done ' + model}]}]}), flush=True)
+'''
+
+        def run(models, extra_env):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                stub = root / 'wrapper'
+                stub.write_text(stub_text)
+                stub.chmod(0o755)
+                cfg = root / 'models.toml'
+                rows = ''.join(f'[[models]]\ntier="t1"\nprovider="p"\nmodel="{model}"\norder={order}\n'
+                               for order, model in enumerate(models, 1))
+                cfg.write_text('[providers.p]\ndriver="command"\ncommand=[' + json.dumps(str(stub)) + ']\n' + rows)
+                env = dict(os.environ, MODELS_TOML=str(cfg), REPO_DIR=str(root), PI_TIER='t1', **extra_env)
+                env.pop('GITHUB_EVENT_NAME', None)
+                env.pop('SHIPYARD_TRUSTED_REF', None)
+                script = Path(__file__).resolve().parents[1] / 'agent/run-driver'
+                snapshot, prompt, actions, final, usage = [root / x for x in ('snapshot', 'prompt', 'actions', 'final', 'usage')]
+                prompt.write_text('brief')
+                subprocess.run([sys.executable, str(script), '--resolve', 't1', str(snapshot)], env=env, check=True, capture_output=True)
+                cfg.write_text('invalid = [')
+                result = subprocess.run([sys.executable, str(script), *map(str, (snapshot, prompt, actions, final, usage))],
+                                        env=env, capture_output=True, text=True)
+                error = Path(str(final) + '.error')
+                return (result, json.loads(usage.read_text()) if usage.exists() else {},
+                        final.read_text() if final.exists() else '',
+                        error.read_text() if error.exists() else '')
+
+        result, usage, final_text, error_text = run(['m1'], {'FAIL_MODELS': ''})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(final_text, 'done m1')
+        self.assertEqual(usage['candidate'], 'p/m1')
+        self.assertFalse(usage['fallback_used'])
+        self.assertIn('run-driver: ran p/m1', result.stderr)
+        self.assertEqual(error_text, '')
+
+        result, usage, final_text, error_text = run(['m1', 'm2'], {'FAIL_MODELS': 'm1'})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(final_text, 'done m2')
+        self.assertEqual(usage['candidate'], 'p/m2')
+        self.assertTrue(usage['fallback_used'])
+        self.assertIn('run-driver: ran p/m2', result.stderr)
+        self.assertIn('falling back', result.stderr)
+        self.assertEqual(error_text, '')
+
+        result, usage, final_text, error_text = run(['m1', 'm2'], {'FAIL_MODELS': 'm1', 'END_ONLY': '1'})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(final_text, 'done m2')
+        self.assertEqual(error_text, '')
+        self.assertFalse(usage['error'])
+        self.assertTrue(usage['fallback_used'])
+
+        result, usage, final_text, error_text = run(['m1', 'm2'], {'FAIL_MODELS': 'm1,m2'})
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(usage['error'])
+        self.assertEqual(usage['candidate'], 'p/m2')
+        self.assertIn('usage limit reached for test', error_text)
+
+        result, usage, final_text, error_text = run(['m1', 'm2'], {'FAIL_MODELS': 'm1,m2', 'FAIL_RC': '1'})
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(usage['candidate'], 'p/m2')
+        self.assertTrue(usage['fallback_used'])
+        self.assertIn('usage limit reached for test', error_text)
+        self.assertIn('falling back', result.stderr)
 
     def test_termination_keeps_streamed_reply_and_cleans_temp_dir(self):
         import subprocess
