@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""A small gh api-compatible REST redirect; otherwise pass through to gh."""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+
+class FieldAction(argparse.Action):
+    def __call__(self, parser, namespace, value, option_string=None):
+        fields = getattr(namespace, self.dest, None) or []
+        fields.append((value, option_string in ("-F", "--field")))
+        setattr(namespace, self.dest, fields)
+
+
+def parser():
+    p = argparse.ArgumentParser(prog="shipyard api")
+    p.add_argument("-X", "--method")
+    p.add_argument("-f", "--raw-field", dest="fields", action=FieldAction)
+    p.add_argument("-F", "--field", dest="fields", action=FieldAction)
+    p.add_argument("--input")
+    p.add_argument("--paginate", action="store_true")
+    p.add_argument("--slurp", action="store_true")
+    p.add_argument("-H", "--header", action="append", default=[])
+    p.add_argument("-q", "--jq")
+    p.add_argument("endpoint")
+    return p
+
+
+def read_file(name):
+    if name == "-":
+        return sys.stdin.read()
+    with open(name, encoding="utf-8") as f:
+        return f.read()
+
+
+def typed(value):
+    if value.startswith("@"):
+        return read_file(value[1:])
+    if value in ("true", "false", "null") or re.fullmatch(r"-?(0|[1-9][0-9]*)", value):
+        return json.loads(value)
+    return value
+
+
+def fields(args):
+    result = {}
+    for field, convert in args.fields or []:
+        key, sep, value = field.partition("=")
+        if not sep or not key:
+            raise ValueError("fields must be in key=value form")
+        value = typed(value) if convert else value
+        if key.endswith("[]"):
+            key = key[:-2]
+            if not key:
+                raise ValueError("array field requires a name")
+            if key in result and not isinstance(result[key], list):
+                raise ValueError("field used as both scalar and array")
+            result.setdefault(key, []).append(value)
+        else:
+            if key in result and isinstance(result[key], list):
+                raise ValueError("field used as both scalar and array")
+            result[key] = value
+    return result
+
+
+class SameOriginRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old = urllib.parse.urlsplit(req.full_url)
+        new = urllib.parse.urlsplit(newurl)
+        if (old.scheme, old.netloc) != (new.scheme, new.netloc):
+            raise ValueError("redirect points to a different origin")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def main(argv):
+    if not argv or argv[0] != "api":
+        print("usage: shipyard api [flags] <endpoint>", file=sys.stderr)
+        return 2
+    if not os.environ.get("SHIPYARD_API_URL"):
+        os.execvp("gh", ["gh", *argv])
+    args = parser().parse_args(argv[1:])
+    token = os.environ.get("SHIPYARD_API_TOKEN") or os.environ.get("GH_TOKEN") or ""
+    secrets = [x for x in (token, os.environ.get("GH_TOKEN"), os.environ.get("SHIPYARD_API_TOKEN")) if x]
+
+    def safe(text):
+        for secret in secrets:
+            text = text.replace(secret, "[REDACTED]")
+        return text
+
+    try:
+        data = fields(args)
+        method = (args.method or ("POST" if data or args.input is not None else "GET")).upper()
+        url = os.environ["SHIPYARD_API_URL"].rstrip("/") + "/" + args.endpoint.lstrip("/")
+        body = None
+        if data and (method == "GET" or args.input is not None):
+            query = []
+            for key, val in data.items():
+                for item in val if isinstance(val, list) else [val]:
+                    query.append((key + "[]" if isinstance(val, list) else key,
+                                  json.dumps(item) if not isinstance(item, str) else item))
+            url += ("&" if "?" in url else "?") + urllib.parse.urlencode(query)
+        elif data:
+            body = json.dumps(data).encode()
+        if args.input is not None:
+            body = read_file(args.input).encode()
+        headers = {"Accept": "application/vnd.github+json"}
+        if token:
+            headers["Authorization"] = "Bearer " + token
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        for header in args.header:
+            name, sep, value = header.partition(":")
+            if not sep or not name.strip():
+                raise ValueError("headers must be in 'Name: Value' form")
+            headers[name.strip()] = value.strip()
+            if name.strip().lower() == "authorization":
+                secrets.append(value.strip())
+                secrets.extend(value.strip().split())
+        origin = urllib.parse.urlsplit(url)
+        opener = urllib.request.build_opener(SameOriginRedirect())
+        pages = []
+        while url:
+            req = urllib.request.Request(url, data=body, headers=headers, method=method)
+            with opener.open(req) as response:
+                raw = response.read().decode("utf-8")
+                link = response.headers.get("Link", "")
+            if args.paginate or args.slurp or args.jq:
+                pages.append(json.loads(raw))
+            else:
+                sys.stdout.write(raw)
+                return 0
+            url = None
+            if args.paginate:
+                for part in link.split(","):
+                    match = re.search(r'<([^>]+)>\s*;[^,]*\brel\s*=\s*"?next"?', part)
+                    if match:
+                        url = urllib.parse.urljoin(req.full_url, match.group(1))
+                        target = urllib.parse.urlsplit(url)
+                        if (target.scheme, target.netloc) != (origin.scheme, origin.netloc):
+                            raise ValueError("pagination link points to a different origin")
+                        break
+        if args.slurp:
+            output = pages
+        elif len(pages) > 1 and all(isinstance(p, list) for p in pages):
+            output = [item for page in pages for item in page]
+        elif len(pages) == 1:
+            output = pages[0]
+        else:
+            output = pages
+        if args.jq:
+            values = pages if args.paginate and not args.slurp else [output]
+            for value in values:
+                proc = subprocess.run(["jq", "-r", args.jq],
+                                      input=json.dumps(value, ensure_ascii=False), text=True)
+                if proc.returncode:
+                    return proc.returncode
+            return 0
+        print(json.dumps(output, ensure_ascii=False))
+        return 0
+    except urllib.error.HTTPError as exc:
+        snippet = safe(exc.read().decode("utf-8", "replace"))[:1024]
+        print(f"HTTP {exc.code}: {snippet}", file=sys.stderr)
+    except (OSError, ValueError, urllib.error.URLError) as exc:
+        print(safe(f"shipyard api: {exc}"), file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

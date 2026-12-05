@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import os
 import subprocess
+from pathlib import Path
 
 SCRUB_ENV_KEYS = (
+    "SHIPYARD_API_TOKEN",
     "GH_TOKEN",
     "GITHUB_TOKEN",
     "GH_READ_TOKEN",
@@ -130,8 +132,9 @@ def run_gh(
         env = dict(os.environ)
         env["GH_TOKEN"] = read_tok
 
+    command = [str(Path(__file__).resolve().parents[2] / "shipyard"), *args] if args and args[0] == "api" else ["gh", *args]
     proc = subprocess.run(
-        ["gh", *args],
+        command,
         capture_output=True,
         text=True,
         input=inp,
@@ -141,7 +144,7 @@ def run_gh(
     if proc.returncode != 0 and use_read and write_tok and _is_forbidden_error(proc.stderr or proc.stdout):
         _read_token_disabled = True
         proc = subprocess.run(
-            ["gh", *args],
+            command,
             capture_output=True,
             text=True,
             input=inp,
