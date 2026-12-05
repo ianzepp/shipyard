@@ -76,6 +76,39 @@ review = "custom.md"
             self.assertLessEqual(len(layer.encode()), prompts.MAX_LAYER_BYTES)
             self.assertTrue(layer.endswith(prompts.TRUNCATION))
 
+    def test_builtin_archetype_packs_compose_without_truncation(self):
+        packs = prompts.ARCHETYPES
+        expected = {
+            'github-automation': {'context', 'cso', 'review'},
+            'cloudflare-worker': {'context', 'cso', 'cto', 'review'},
+            'web-api': {'context', 'cso', 'cto', 'review'},
+            'compiler': {'context', 'cso', 'cto', 'review'},
+            'ios-app': {'context', 'cso', 'cto', 'review'},
+        }
+        directories = {p.name for p in packs.iterdir() if p.is_dir()}
+        self.assertTrue(expected.keys() <= directories)
+        for name in sorted(directories):
+            with self.subTest(pack=name):
+                files = sorted((packs / name).glob('*.md'))
+                self.assertIn('context', {p.stem for p in files})
+                self.assertTrue(expected.get(name, set()) <= {p.stem for p in files})
+                self.put('.github/shipyard/config.toml', f'[repo]\narchetypes = ["{name}"]\n')
+                config.clear_cache()
+                for file in files:
+                    text = file.read_text(encoding='utf-8').strip()
+                    self.assertTrue(text, str(file))
+                    self.assertLessEqual(file.stat().st_size, 2048, str(file))
+                roles = {p.stem for p in files} - {'context'}
+                for role in sorted(roles | {'ceo'}):
+                    with self.subTest(role=role):
+                        result = prompts.compose_role_overlay(role, self.root)
+                        layer = result.split('Layer 2:\n', 1)[1]
+                        self.assertLessEqual(len(layer.encode('utf-8')), prompts.MAX_LAYER_BYTES)
+                        self.assertNotIn(prompts.TRUNCATION, layer)
+                        for file in (packs / name / 'context.md', packs / name / f'{role}.md'):
+                            if file.exists():
+                                self.assertIn(f'Archetype {name}/{file.name}:\n{file.read_text(encoding="utf-8").strip()}', layer)
+
     def test_review_ref_isolates_config_and_files(self):
         subprocess.run(['git', 'init', '-q', str(self.root)], check=True)
         subprocess.run(['git', '-C', str(self.root), 'config', 'user.email', 'test@example.com'], check=True)
