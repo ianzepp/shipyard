@@ -1,0 +1,243 @@
+"""Execute configured LLM CLIs with a provider-scoped environment."""
+import json
+import os
+import subprocess
+import shutil
+import tempfile
+import tomllib
+from pathlib import Path
+
+import models
+import config as shipyard_config
+
+
+def load_config(trusted_ref=None):
+    """Load trusted repository config without accepting a checkout-backed fallback."""
+    if not trusted_ref:
+        return shipyard_config.load_models_config()
+    root = shipyard_config.find_repo_root()
+    repo = shipyard_config._repo_models(root, trusted_ref)
+    try:
+        needs_fallback = repo is None
+        if repo is not None:
+            with repo.open('rb') as f:
+                needs_fallback = bool(tomllib.load(f).get('inherit_runner', False))
+        if needs_fallback:
+            fallback = shipyard_config._fallback_models()
+            if root is not None and fallback.resolve().is_relative_to(root.resolve()):
+                raise ValueError('untrusted checkout cannot be used as a models fallback')
+        if repo is not None:
+            return shipyard_config._load_repo_models(repo)[0]
+        fallback = shipyard_config._fallback_models()
+        if not fallback.is_file():
+            return {}
+        with fallback.open('rb') as f:
+            return shipyard_config._validate_models(tomllib.load(f))
+    finally:
+        if repo is not None:
+            repo.unlink(missing_ok=True)
+
+
+def run(candidate, prompt_file, *, mode='role', role='', schema_file='', trusted=True,
+        timeout_prefix=(), event_sink=None):
+    cfg = candidate.provider_cfg
+    if cfg.driver == 'command' and not trusted:
+        raise ValueError('command driver requires trusted configuration')
+    env = models.build_provider_env(cfg)
+    env.update(SHIPYARD_MODE=mode, SHIPYARD_ROLE=role, SHIPYARD_MODEL=candidate.model,
+               SHIPYARD_REASONING=candidate.reasoning, SHIPYARD_PROMPT_FILE=prompt_file,
+               SHIPYARD_SCHEMA_FILE=schema_file, SHIPYARD_READ_ONLY='1' if mode == 'role' else '0')
+    prompt = Path(prompt_file).read_text(encoding='utf-8')
+    with tempfile.TemporaryDirectory(prefix='shipyard-pi-') if cfg.driver == 'pi' and (cfg.base_url or cfg.base_url_env or cfg.api or cfg.api_key_env) else _null_dir() as directory:
+        if directory:
+            env['PI_CODING_AGENT_DIR'] = directory
+            provider = {'models': [{'id': candidate.model, 'name': candidate.model}]}
+            url = cfg.base_url or (env.get(cfg.base_url_env) if cfg.base_url_env else None)
+            if url: provider['baseUrl'] = url
+            if cfg.api: provider['api'] = cfg.api
+            if cfg.api_key_env: provider['apiKey'] = cfg.api_key_env
+            path = Path(directory) / 'models.json'
+            path.write_text(json.dumps({'providers': {candidate.route: provider}}), encoding='utf-8')
+            path.chmod(0o600)
+            skills = Path.home() / '.pi/agent/skills'
+            if skills.is_dir(): shutil.copytree(skills, Path(directory) / 'skills', symlinks=False)
+        if cfg.driver == 'pi':
+            argv = ['pi', '--mode', 'json', '--no-session']
+            if mode == 'role': argv += ['--no-mcp']
+            argv += ['--model', candidate.route + '/' + candidate.model]
+            if candidate.reasoning: argv += ['--thinking', candidate.reasoning]
+            if mode == 'role': argv += ['--tools', 'read,grep,find,ls']
+            argv += cfg.extra_args + ['@' + prompt_file]
+        elif cfg.driver == 'claude':
+            argv = ['claude', '-p', '--output-format', 'stream-json', '--verbose', '--model', candidate.model]
+            argv += ['--allowedTools', 'Read,Grep,Glob,LS'] if mode == 'role' else ['--dangerously-skip-permissions']
+            argv += cfg.extra_args
+        elif cfg.driver == 'codex':
+            argv = ['codex', 'exec', '--json'] + (['--sandbox', 'read-only'] if mode == 'role' else ['--full-auto']) + ['--model', candidate.model] + cfg.extra_args
+        else:
+            argv = cfg.command + cfg.extra_args
+        with tempfile.TemporaryFile(mode='w+', encoding='utf-8') as errors, tempfile.TemporaryFile(mode='w+', encoding='utf-8') as inp:
+            if cfg.driver != 'pi':
+                inp.write(prompt)
+                inp.seek(0)
+            proc = subprocess.Popen([*timeout_prefix, *argv], stdin=inp, stdout=subprocess.PIPE,
+                                    stderr=errors, text=True, env=env)
+            try:
+                normalizer = Normalizer(cfg.driver, candidate)
+                output = []
+                for line in proc.stdout:
+                    for event in normalizer.feed(line):
+                        if event_sink: event_sink(event)
+                        else: output.append(event)
+                for event in normalizer.finish():
+                    if event_sink: event_sink(event)
+                    else: output.append(event)
+                rc = proc.wait()
+                errors.seek(0)
+                return subprocess.CompletedProcess(argv, rc, ''.join(output), errors.read())
+            finally:
+                proc.stdout.close()
+                if proc.poll() is None:
+                    try:
+                        proc.terminate()
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+
+
+
+class _null_dir:
+    def __enter__(self): return None
+    def __exit__(self, *args): pass
+
+
+class Normalizer:
+    """Translate Claude/Codex streams to the pi event contract."""
+    def __init__(self, driver, candidate):
+        self.driver, self.candidate = driver, candidate
+        self.text = ''
+        self.plain = []
+        self.seen = False
+
+    def emit(self, event):
+        return json.dumps(event) + '\n'
+
+    def feed(self, line):
+        if self.driver == 'pi':
+            return [line]
+        try:
+            event = json.loads(line)
+        except ValueError:
+            self.plain.append(line)
+            return []
+        if not isinstance(event, dict) or 'type' not in event:
+            self.plain.append(line)
+            return []
+        kind = event['type']
+        if self.driver == 'command':
+            if kind not in ('agent_start', 'agent_end', 'turn_start', 'turn_end', 'message_start', 'message_update', 'message_end', 'tool_execution_start', 'tool_execution_update', 'tool_execution_end'):
+                self.plain.append(line)
+                return []
+            self.seen = True
+            return [line]
+        out = []
+        if self.driver == 'claude':
+            if kind == 'assistant':
+                msg = event.get('message') or {}
+                for part in msg.get('content') or []:
+                    if part.get('type') == 'text': self.text = part.get('text', '')
+                    if part.get('type') == 'tool_use':
+                        out.append({'type': 'tool_execution_start', 'toolName': part.get('name'), 'args': part.get('input')})
+            elif kind == 'result':
+                self.text = event.get('result') or self.text
+                usage = event.get('usage') or {}
+                out += self._usage(usage, event.get('total_cost_usd'), event.get('is_error') and self.text)
+                if not event.get('is_error'): out.append(self._end())
+        elif self.driver == 'codex':
+            if kind == 'item.completed':
+                item = event.get('item') or {}
+                if item.get('type') == 'agent_message': self.text = item.get('text', '')
+                elif item.get('type') in ('command_execution', 'file_change', 'mcp_tool_call'):
+                    out.append({'type': 'tool_execution_start', 'toolName': item.get('type'), 'args': {'command': item.get('command', ''), 'path': item.get('path', '')}})
+            elif kind == 'turn.completed':
+                out += self._usage(event.get('usage') or {}, None, None)
+                out.append(self._end())
+            elif kind in ('turn.failed', 'error'):
+                out += self._usage({}, None, str(event.get('error') or event.get('message') or 'provider error'))
+        return [self.emit(e) for e in out]
+
+    def _usage(self, u, cost, error):
+        inp = u.get('input_tokens', 0) or 0
+        output = u.get('output_tokens', 0) or 0
+        usage = {'input': inp, 'output': output, 'cacheRead': u.get('cache_read_input_tokens', u.get('cached_input_tokens', 0)),
+                 'cacheWrite': u.get('cache_creation_input_tokens', 0), 'totalTokens': inp + output, 'cost': {'total': cost or 0}}
+        msg = {'role': 'assistant', 'provider': self.candidate.provider, 'model': self.candidate.model, 'usage': usage}
+        if error: msg.update(stopReason='error', errorMessage=str(error))
+        return [{'type': 'message_end', 'message': msg}]
+
+    def _end(self):
+        return {'type': 'agent_end', 'messages': [{'role': 'assistant', 'content': [{'type': 'text', 'text': self.text}]}]}
+
+    def finish(self):
+        if self.plain and not self.seen:
+            self.text = ''.join(self.plain)
+            return [self.emit(self._end())]
+        return []
+
+
+def parse_pi_json_stream(raw_stdout):
+    """Parse `pi --mode json` NDJSON stdout -> (final_text, usage_dict, provider, model, err_msg)."""
+    usage = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "reasoning": 0, "total": 0, "cost_usd": 0.0, "turns": 0}
+    provider = model = ""
+    pending_error = ""
+    reply = ""
+    plain_lines = []
+    saw_json = False
+    for line in (raw_stdout or "").splitlines():
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            plain_lines.append(line)
+            continue
+        if not isinstance(ev, dict) or "type" not in ev:
+            plain_lines.append(line)
+            continue
+        saw_json = True
+        kind = ev.get("type")
+        if kind == "message_end":
+            msg = ev.get("message") or {}
+            if msg.get("role") == "assistant":
+                u = msg.get("usage") or {}
+                if u:
+                    usage["input"] += int(u.get("input") or 0)
+                    usage["output"] += int(u.get("output") or 0)
+                    usage["cache_read"] += int(u.get("cacheRead") or 0)
+                    usage["cache_write"] += int(u.get("cacheWrite") or 0)
+                    usage["reasoning"] += int(u.get("reasoning") or 0)
+                    usage["total"] += int(u.get("totalTokens") or 0)
+                    usage["cost_usd"] += float((u.get("cost") or {}).get("total") or 0.0)
+                    usage["turns"] += 1
+                provider = msg.get("provider") or provider
+                model = msg.get("model") or model
+            if msg.get("stopReason") == "error":
+                pending_error = str(msg.get("errorMessage") or "unknown provider error")
+            elif msg.get("role") == "assistant":
+                pending_error = ""
+        elif kind == "agent_end":
+            for msg in reversed(ev.get("messages") or []):
+                if msg.get("role") != "assistant":
+                    continue
+                parts = msg.get("content") or []
+                txt = "\n".join(p.get("text", "") for p in parts if isinstance(p, dict) and p.get("type") == "text")
+                if txt.strip():
+                    reply = txt.strip()
+                    break
+    if not saw_json:
+        reply = "\n".join(plain_lines)
+    return reply, usage, provider, model, pending_error
+
+

@@ -4,17 +4,17 @@
 
 Resolves the model, provider route, reasoning level, and budget from `models.toml`
 (via `MODELS_TOML`, `$LANE_DIR/../../cache/models.toml`, or `~/.config/shipyard/models.toml`),
-then runs `pi` headlessly with read-only tools (no GH_TOKEN, no session, no MCP).
+then runs the configured driver with a scrubbed environment and read-only tools.
 Retries on 429/1302 throttling with backoff (30s, 60s, 120s) and once on invalid JSON;
 a gtimeout kill (exit 124/137/143) is never retried, so the caller can still report failure.
 """
-import fcntl, json, os, re, shutil, socket, subprocess, sys, tempfile, time, tomllib
+import fcntl, json, os, re, shutil, signal, socket, sys, tempfile, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import config as shipyard_config
-
-MODELS_TOML = str(shipyard_config.resolve_models_toml())
+import models
+import drivers
 
 # Exit codes of a gtimeout kill (124 = timeout, 137 = -k SIGKILL, 143 = SIGTERM).
 KILL_EXIT_CODES = {124, 137, 143}
@@ -63,95 +63,12 @@ def record_usage(rec):
         pass
 
 
-def parse_pi_json_stream(raw_stdout):
-    """Parse `pi --mode json` NDJSON stdout -> (final_text, usage_dict, provider, model, err_msg)."""
-    usage = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "reasoning": 0, "total": 0, "cost_usd": 0.0, "turns": 0}
-    provider = model = ""
-    pending_error = ""
-    reply = ""
-    plain_lines = []
-    saw_json = False
-    for line in (raw_stdout or "").splitlines():
-        try:
-            ev = json.loads(line)
-        except ValueError:
-            plain_lines.append(line)
-            continue
-        if not isinstance(ev, dict) or "type" not in ev:
-            plain_lines.append(line)
-            continue
-        saw_json = True
-        kind = ev.get("type")
-        if kind == "message_end":
-            msg = ev.get("message") or {}
-            if msg.get("role") == "assistant":
-                u = msg.get("usage") or {}
-                if u:
-                    usage["input"] += int(u.get("input") or 0)
-                    usage["output"] += int(u.get("output") or 0)
-                    usage["cache_read"] += int(u.get("cacheRead") or 0)
-                    usage["cache_write"] += int(u.get("cacheWrite") or 0)
-                    usage["reasoning"] += int(u.get("reasoning") or 0)
-                    usage["total"] += int(u.get("totalTokens") or 0)
-                    usage["cost_usd"] += float((u.get("cost") or {}).get("total") or 0.0)
-                    usage["turns"] += 1
-                provider = msg.get("provider") or provider
-                model = msg.get("model") or model
-            if msg.get("stopReason") == "error":
-                pending_error = str(msg.get("errorMessage") or "unknown provider error")
-            elif msg.get("role") == "assistant":
-                pending_error = ""
-        elif kind == "agent_end":
-            for msg in reversed(ev.get("messages") or []):
-                if msg.get("role") != "assistant":
-                    continue
-                parts = msg.get("content") or []
-                txt = "\n".join(p.get("text", "") for p in parts if isinstance(p, dict) and p.get("type") == "text")
-                if txt.strip():
-                    reply = txt.strip()
-                    break
-    if not saw_json:
-        reply = "\n".join(plain_lines)
-    return reply, usage, provider, model, pending_error
+parse_pi_json_stream = drivers.parse_pi_json_stream
 
 
-def resolve_all(role=None, tier=None):
-    with open(MODELS_TOML, "rb") as f:
-        cfg = tomllib.load(f)
-    if role:
-        rows = sorted(
-            (r for r in cfg.get("roles", []) if r.get("name") == role and r.get("enabled", True)),
-            key=lambda r: r.get("order", 99),
-        )
-        if not rows:
-            raise RuntimeError(f"no enabled role {role!r} in {MODELS_TOML}")
-        out = []
-        for r in rows:
-            if r.get("tier") and not r.get("model"):
-                tier_rows = sorted(
-                    (m for m in cfg.get("models", []) if m.get("tier") == r["tier"] and m.get("enabled", True)),
-                    key=lambda m: m.get("order", 99),
-                )
-                if not tier_rows:
-                    raise RuntimeError(f"no enabled model for tier {r['tier']!r} (from role {role!r}) in {MODELS_TOML}")
-                for m in tier_rows:
-                    budget = int(r.get("budget_min") or m.get("budget_min", 30)) * 60
-                    out.append((f"{m.get('route') or m['provider']}/{m['model']}", m.get("reasoning", ""), budget))
-            else:
-                out.append((f"{r.get('route') or r['provider']}/{r['model']}", r.get("reasoning", ""), int(r.get("budget_min", 25)) * 60))
-        return out
-    if tier:
-        rows = sorted(
-            (r for r in cfg.get("models", []) if r.get("tier") == tier and r.get("enabled", True)),
-            key=lambda r: r.get("order", 99),
-        )
-        if not rows:
-            raise RuntimeError(f"no enabled model for tier {tier!r} in {MODELS_TOML}")
-        return [
-            (f"{r.get('route') or r['provider']}/{r['model']}", r.get("reasoning", ""), int(r.get("budget_min", 30)) * 60)
-            for r in rows
-        ]
-    raise RuntimeError("pass --role <name> or --tier <t0|t1|t2>")
+def resolve_all(role=None, tier=None, trusted_ref=None):
+    cfg = drivers.load_config(trusted_ref=trusted_ref)
+    return models.resolve_candidates(cfg, role=role, tier=tier)
 
 
 def extract_json(text):
@@ -180,12 +97,17 @@ def extract_json(text):
 def main():
     args = sys.argv[1:]
     role = tier = None
+    trusted_ref = os.environ.get("SHIPYARD_TRUSTED_REF") or ("origin/main" if os.environ.get("GITHUB_EVENT_NAME") == "pull_request" else None)
     raw_mode = False
     max_seconds = None
     pos = []
     i = 0
     while i < len(args):
-        if args[i] == "--role" and i + 1 < len(args):
+        if args[i] == "--trusted-ref":
+            if i + 1 >= len(args) or not args[i + 1]:
+                sys.exit("pi-json: --trusted-ref requires a ref")
+            trusted_ref, i = args[i + 1], i + 2
+        elif args[i] == "--role" and i + 1 < len(args):
             role, i = args[i + 1], i + 2
         elif args[i] == "--tier" and i + 1 < len(args):
             tier, i = args[i + 1], i + 2
@@ -209,7 +131,7 @@ def main():
             i += 1
 
     deadline = time.monotonic() + max_seconds if max_seconds is not None else None
-    candidates = resolve_all(role=role, tier=tier)
+    candidates = resolve_all(role=role, tier=tier, trusted_ref=trusted_ref)
     if raw_mode:
         if len(pos) < 2:
             sys.exit(__doc__)
@@ -222,10 +144,6 @@ def main():
         schema_text = open(schema_file, encoding="utf-8", errors="replace").read().strip()
 
     base_prompt = open(prompt_file, encoding="utf-8", errors="replace").read()
-    env = {
-        k: v for k, v in os.environ.items()
-        if k not in ("GH_TOKEN", "GITHUB_TOKEN", "GH_READ_TOKEN", "APP_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "DISPATCH_TOKEN")
-    }
     backoffs = [30, 60, 120]
     last_rc = 1
     run_start = time.time()
@@ -235,7 +153,9 @@ def main():
     run_succeeded = False
 
     try:
-        for idx, (model, thinking, budget_s) in enumerate(candidates):
+        for idx, candidate in enumerate(candidates):
+            model = candidate.route + "/" + candidate.model
+            thinking, budget_s = candidate.reasoning, candidate.budget_s
             has_fallback = idx + 1 < len(candidates)
             final_provider = model.split("/", 1)[0] if "/" in model else ""
             final_model = model.split("/", 1)[1] if "/" in model else model
@@ -267,15 +187,10 @@ def main():
                     timeout_bin = shutil.which("gtimeout") or shutil.which("timeout")
                     if not timeout_bin:
                         raise RuntimeError("neither gtimeout nor timeout found on PATH")
-                    cmd = [
-                        timeout_bin, "-k", str(KILL_GRACE_SECONDS), str(attempt_s),
-                        "pi", "--mode", "json", "--no-session", "--no-mcp",
-                        "--model", model,
-                        *(["--thinking", thinking] if thinking else []),
-                        "--tools", "read,grep,find,ls",
-                        f"@{tmp_prompt}",
-                    ]
-                    r = subprocess.run(cmd, capture_output=True, text=True, env=env)
+                    r = drivers.run(candidate, tmp_prompt, mode="role", role=role or tier or "",
+                                    schema_file="" if raw_mode else schema_file,
+                                    trusted=bool(trusted_ref) or os.environ.get("GITHUB_EVENT_NAME") != "pull_request",
+                                    timeout_prefix=[timeout_bin, "-k", str(KILL_GRACE_SECONDS), str(attempt_s)])
                     elapsed = int(time.time() - t0)
                 finally:
                     try:
@@ -308,7 +223,7 @@ def main():
                 combined = (r.stderr or "") + "\n" + stream_err + "\n" + reply_text
                 if r.returncode != 0 or stream_err:
                     last_rc = r.returncode or 1
-                    is_usage_limit = bool(re.search(r'usage_limit_reached|usage limit has been reached|"code"\s*:\s*"?1308"?|Usage limit reached for', combined, re.I))
+                    is_usage_limit = any(re.search(pattern, combined, re.I) for pattern in candidate.provider_cfg.usage_limit) or bool(re.search(r'usage_limit_reached|usage limit has been reached|"code"\s*:\s*"?1308"?|Usage limit reached for', combined, re.I))
                     is_throttle = bool(THROTTLE_RE.search(combined))
                     print(f"pi-json: {model} exited {last_rc} after {elapsed} s", file=sys.stderr)
                     if r.returncode in KILL_EXIT_CODES:
@@ -429,4 +344,5 @@ def main():
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     main()

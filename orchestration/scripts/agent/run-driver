@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""Resolve and run an implementer driver, streaming the pi-events contract."""
+import os
+import json
+import dataclasses
+import signal
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
+import drivers
+import models
+
+
+def resolve(lane):
+    ref = os.environ.get('SHIPYARD_TRUSTED_REF') or ('origin/main' if os.environ.get('GITHUB_EVENT_NAME') == 'pull_request' else None)
+    cfg = drivers.load_config(trusted_ref=ref)
+    kw = {'tier': lane} if lane in ('t0', 't1', 't2') else {'legacy_name': lane}
+    return models.resolve_candidates(cfg, **kw)[0], ref
+
+
+def main():
+    if sys.argv[1] == '--resolve':
+        c, ref = resolve(sys.argv[2])
+        fd = os.open(sys.argv[3], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, 'w') as f:
+            json.dump({'candidate': dataclasses.asdict(c), 'trusted': bool(ref) or os.environ.get('GITHUB_EVENT_NAME') != 'pull_request'}, f)
+        print('PI_MODEL=' + shlex.quote(c.route + '/' + c.model))
+        print('PI_THINKING=' + shlex.quote(c.reasoning))
+        print('TOML_BUDGET_S=' + str(c.budget_s))
+        return 0
+    snapshot, prompt, actions, final, usage = sys.argv[1:]
+    with open(snapshot) as f:
+        data = json.load(f)
+    row = data['candidate']
+    row['provider_cfg'] = models.ProviderConfig(**row['provider_cfg'])
+    c = models.ModelCandidate(**row)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    events = subprocess.Popen([sys.executable, str(Path(__file__).with_name('pi-events')), actions, final, usage],
+                              stdin=subprocess.PIPE, text=True,
+                              preexec_fn=lambda: signal.signal(signal.SIGTERM, signal.SIG_IGN))
+    try:
+        result = drivers.run(c, prompt, mode='implement', role=os.environ.get('PI_TIER', ''),
+                             trusted=data['trusted'],
+                             event_sink=lambda line: (events.stdin.write(line), events.stdin.flush()))
+        if result.stderr:
+            print(result.stderr, file=sys.stderr, end='')
+        return result.returncode
+    finally:
+        events.stdin.close()
+        events.wait()
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (ValueError, OSError) as exc:
+        print('run-driver:', exc, file=sys.stderr)
+        sys.exit(1)
