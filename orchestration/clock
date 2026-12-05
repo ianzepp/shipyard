@@ -154,7 +154,15 @@ def sweep(repo, dry, *, implement=True, cfg=None):
             if not dry:
                 api(f'repos/{repo}/issues/{issue["number"]}/labels/{quote("status:claimed", safe="")}', 'DELETE')
             if pick_exists:
-                dispatch(repo, 'status-pick.yml', {'issue': str(issue['number'])}, dry)
+                try:
+                    dispatch(repo, 'status-pick.yml', {'issue': str(issue['number'])}, dry)
+                except (APIError, ValueError, KeyError) as exc:
+                    if not dry:
+                        try:
+                            api(f'repos/{repo}/issues/{issue["number"]}/labels', 'POST', {'labels': ['status:claimed']})
+                        except (APIError, ValueError, KeyError) as restore_exc:
+                            print(f'{repo}: issue #{issue["number"]}: restore status:claimed: {restore_exc}', file=sys.stderr)
+                    raise exc
         except (APIError, ValueError, KeyError) as exc:
             print(f'{repo}: issue #{issue.get("number")}: {exc}', file=sys.stderr)
 

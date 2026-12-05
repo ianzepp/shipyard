@@ -117,6 +117,30 @@ class SweepTests(unittest.TestCase):
         self.assertTrue(any(m == 'DELETE' and '/issues/4/labels/status%3Aclaimed' in e for e, m, b in writes))
         self.assertTrue(any('status-pick.yml/dispatches' in e and b['inputs'] == {'issue': '4'} for e, m, b in writes))
 
+    def test_failed_pick_dispatch_restores_claim_and_retries(self):
+        self.setup_data()
+        original = self.api
+        failures = {'remaining': 1}
+
+        def failing_dispatch(endpoint, method='GET', body=None, **kw):
+            if '/status-pick.yml/dispatches' in endpoint and method == 'POST' and failures['remaining']:
+                failures['remaining'] -= 1
+                self.calls.append((endpoint, method, body))
+                raise clock.APIError('HTTP 500')
+            return original(endpoint, method=method, body=body, **kw)
+
+        with patch.object(clock, 'api', side_effect=failing_dispatch):
+            clock.sweep('o/r', False)
+        writes = [(e, m, b) for e, m, b in self.calls if m != 'GET']
+        self.assertTrue(any(m == 'DELETE' and '/issues/4/labels/status%3Aclaimed' in e for e, m, b in writes))
+        self.assertTrue(any(m == 'POST' and e.endswith('/issues/4/labels') and b == {'labels': ['status:claimed']} for e, m, b in writes))
+
+        self.calls.clear()
+        self.run_sweep()
+        writes = [(e, m, b) for e, m, b in self.calls if m != 'GET']
+        self.assertTrue(any(m == 'DELETE' and '/issues/4/labels/status%3Aclaimed' in e for e, m, b in writes))
+        self.assertTrue(any('status-pick.yml/dispatches' in e and b['inputs'] == {'issue': '4'} for e, m, b in writes))
+
     def test_absent_workflows_and_dry_run(self):
         self.setup_data()
         self.available.clear()
