@@ -4,8 +4,15 @@ on:
   workflow_call:
     inputs:
       issue:
-        required: true
+        description: Optional issue number (leave empty for scheduled batch review of unaudited merged PRs)
+        required: false
         type: string
+        default: ''
+      max_prs:
+        description: Maximum merged PRs to review in scheduled batch mode
+        required: false
+        type: string
+        default: '8'
       runs_on:
         description: JSON array of runner labels
         required: false
@@ -28,7 +35,7 @@ jobs:
   cto:
     runs-on: ${{ fromJSON(inputs.runs_on) }}
     concurrency:
-      group: needs-cto-${{ github.repository }}-${{ inputs.issue }}
+      group: needs-cto-${{ github.repository }}-${{ inputs.issue || 'review' }}
       cancel-in-progress: false
     timeout-minutes: 35
     steps:
@@ -54,7 +61,7 @@ jobs:
           permission-contents: read
           permission-issues: write
           permission-metadata: read
-          permission-pull-requests: read
+          permission-pull-requests: write
       - name: Fetch Shipyard tools
         env:
           SHIPYARD_REF: ${{ inputs.shipyard_ref }}
@@ -100,6 +107,7 @@ jobs:
         env:
           REPO: ${{ github.repository }}
           ISSUE: ${{ inputs.issue }}
+          MAX_PRS: ${{ inputs.max_prs }}
           ACTOR: ${{ github.actor }}
           EVENT_NAME: ${{ github.event_name }}
           GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.AGENT_TOKEN || github.token }}

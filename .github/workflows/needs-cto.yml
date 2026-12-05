@@ -1,5 +1,5 @@
 name: Needs CTO
-run-name: "Needs CTO #${{ github.event_name == 'issues' && github.event.issue.number || inputs.issue }}"
+run-name: "Needs CTO ${{ github.event_name == 'issues' && format('#{0}', github.event.issue.number) || (inputs.issue != '' && format('#{0}', inputs.issue) || '(review)') }}"
 
 on:
   issues:
@@ -7,13 +7,17 @@ on:
   workflow_dispatch:
     inputs:
       issue:
-        description: Issue number
-        required: true
+        description: Issue number (leave empty for scheduled batch PR review)
+        required: false
+      max_prs:
+        description: Maximum merged PRs to review in scheduled batch mode
+        required: false
+        default: '8'
 
 permissions:
   contents: read
   issues: write
-  pull-requests: read
+  pull-requests: write
 
 jobs:
   cto:
@@ -22,5 +26,6 @@ jobs:
     secrets: inherit
     with:
       issue: ${{ github.event_name == 'issues' && format('{0}', github.event.issue.number) || inputs.issue }}
+      max_prs: ${{ inputs.max_prs || '8' }}
       runs_on: '["self-hosted", "shipyard"]'
       shipyard_ref: main
