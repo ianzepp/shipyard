@@ -168,6 +168,35 @@ class ShipyardTest(unittest.TestCase):
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertEqual(json.loads(p.stdout), ['api', '--unknown', 'endpoint', '-f', 'x=y'])
 
+    def test_forge_token_read_routing_and_fallback(self):
+        env = {'SHIPYARD_API_URL': self.url, 'GH_TOKEN': 'write-secret',
+               'GH_READ_TOKEN': 'read-secret', 'SHIPYARD_API_TOKEN': 'forge-secret'}
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(json.loads(gh_tokens.run_gh(['api', 'thing']))['auth'], 'Bearer read-secret')
+            self.assertFalse(gh_tokens._read_token_disabled)
+            self.assertEqual(json.loads(gh_tokens.run_gh(['api', 'thing', '-f', 'x=y']))['auth'], 'Bearer forge-secret')
+            self.server.calls.clear()
+            self.assertEqual(json.loads(gh_tokens.run_gh(['api', 'fallback']))['auth'], 'Bearer forge-secret')
+            self.assertEqual([c[2].get('Authorization') for c in self.server.calls],
+                             ['Bearer read-secret', 'Bearer forge-secret'])
+            self.assertTrue(gh_tokens._read_token_disabled)
+            self.assertEqual(json.loads(gh_tokens.run_gh(['api', 'thing']))['auth'], 'Bearer forge-secret')
+
+    def test_forge_token_fallback_without_gh_token(self):
+        env = {'SHIPYARD_API_URL': self.url, 'GH_READ_TOKEN': 'read-secret',
+               'SHIPYARD_API_TOKEN': 'forge-secret'}
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(json.loads(gh_tokens.run_gh(['api', 'fallback']))['auth'], 'Bearer forge-secret')
+            self.assertEqual([c[2].get('Authorization') for c in self.server.calls],
+                             ['Bearer read-secret', 'Bearer forge-secret'])
+            self.assertTrue(gh_tokens._read_token_disabled)
+
+    def test_read_token_equal_to_gh_token_still_overrides_forge_token(self):
+        env = {'SHIPYARD_API_URL': self.url, 'GH_TOKEN': 'read-secret',
+               'GH_READ_TOKEN': 'read-secret', 'SHIPYARD_API_TOKEN': 'forge-secret'}
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(json.loads(gh_tokens.run_gh(['api', 'thing']))['auth'], 'Bearer read-secret')
+
     def test_gh_tokens_routing_fallback_and_scrub(self):
         env = {'SHIPYARD_API_URL': self.url, 'GH_TOKEN': 'write-secret', 'GH_READ_TOKEN': 'read-secret'}
         with mock.patch.dict(os.environ, env, clear=True):

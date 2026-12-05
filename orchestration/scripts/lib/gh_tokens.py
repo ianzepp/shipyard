@@ -119,11 +119,13 @@ def run_gh(
     global _read_token_disabled
     read_tok = os.environ.get("GH_READ_TOKEN") or ""
     write_tok = os.environ.get("GH_TOKEN") or ""
+    api_redirect = bool(args and args[0] == "api" and os.environ.get("SHIPYARD_API_URL"))
+    fallback_tok = (os.environ.get("SHIPYARD_API_TOKEN") or write_tok) if api_redirect else write_tok
     use_read = (
         (not _read_token_disabled)
         and inp is None
         and bool(read_tok)
-        and read_tok != write_tok
+        and read_tok != fallback_tok
         and is_read_gh(args)
     )
 
@@ -131,6 +133,8 @@ def run_gh(
     if use_read:
         env = dict(os.environ)
         env["GH_TOKEN"] = read_tok
+        if api_redirect:
+            env.pop("SHIPYARD_API_TOKEN", None)
 
     command = [str(Path(__file__).resolve().parents[2] / "shipyard"), *args] if args and args[0] == "api" else ["gh", *args]
     proc = subprocess.run(
@@ -141,7 +145,7 @@ def run_gh(
         timeout=timeout,
         env=env,
     )
-    if proc.returncode != 0 and use_read and write_tok and _is_forbidden_error(proc.stderr or proc.stdout):
+    if proc.returncode != 0 and use_read and fallback_tok and _is_forbidden_error(proc.stderr or proc.stdout):
         _read_token_disabled = True
         proc = subprocess.run(
             command,
