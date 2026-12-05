@@ -86,6 +86,8 @@ From a checkout of `ianzepp/shipyard`:
 gh api -X PATCH repos/<owner>/<repo> -F delete_branch_on_merge=true
 ```
 
+The standard set includes `needs-auditor.yml` and the `needs:auditor` label. Apply the label to a trusted issue describing a PR, code area, search pattern, or issue-research scope (or dispatch the caller with the issue number). The runner supplies bounded read-only snapshots and uses a credential-scrubbed model; it posts a report and closes the issue on success. On model/output failure it removes the label, posts a failure note, and leaves the issue open. Public-repo actors and authors must be trusted. Configure an enabled `auditor` model role or rely on the `pr-audit` → `cto` → `pr-review` fallback; `AUDITOR_ROLE` overrides selection.
+
 Pass `--include-ceo` and/or `--include-audit` if you also want `needs-ceo.yml` or `pr-audit.yml`.
 
 ### Optional `.github/shipyard/config.toml`

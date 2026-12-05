@@ -18,9 +18,14 @@ Reusable, org-agnostic GitHub Actions workflows and pipeline scripts for turning
 | `shipyard-needs-cto.yml` | `issues: [labeled]` (`needs:cto`) | Binding technical ruling + automated routing |
 | `shipyard-needs-judge.yml` | `issues: [labeled]` (`needs:judge`) | Binding review-dispute adjudication on failed PRs |
 | `shipyard-status-reject.yml` | `issues: [labeled]` (`status:reject`) | Reviews `no-change-open` agent rejections + scrubs illegal `Done when` items |
+| `shipyard-needs-auditor.yml` | `issues: [labeled]` (`needs:auditor`) or dispatch | Read-only research of an issue-defined scope, followed by a report and close |
 | `shipyard-needs-compact.yml` | `issues: [labeled]` (`needs:compact` / long `needs:human`) | Compacts noisy issues into clean replacements preserving dependency edges |
 | `shipyard-needs-ceo.yml` | `issues: [labeled]` (`needs:ceo`) | Repo-wide pipeline health & backlog orchestration pass |
 | `shipyard-pr-audit.yml` | `workflow_dispatch` | Holistic post-merge PR audit against live `main` |
+
+### Read-only research
+
+Label an issue `needs:auditor` (or dispatch `needs-auditor.yml` with its number) to investigate a PR, code area, pattern, or open issues. The standard bootstrap includes this caller. Public-repository triggers and issue authors must be trusted. The runner snapshots the issue thread, referenced issues/PRs and bounded indexes, then runs a credential-scrubbed model with read-only tools. On success it posts a report, removes the label and closes the issue as completed; on model/output failure it posts a failure note, removes the label and leaves the issue open. No code or follow-up issues are created. Set `AUDITOR_ROLE` to override model selection; otherwise enabled roles are tried in order `auditor`, `pr-audit`, `cto`, `pr-review`. Optional `auditor` prompt overlays come from `origin/main` and cannot override safety rules.
 
 ## GitHub App Setup & Authentication
 
