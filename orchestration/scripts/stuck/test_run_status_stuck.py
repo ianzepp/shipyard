@@ -97,6 +97,35 @@ class RecoveryTests(unittest.TestCase):
         self.assertIn(('repos/org/repo/issues/7/labels', 'POST', {'labels': ['status:pick']}), self.writes())
         self.assertTrue(any('status%3Aclaimed' in p and m == 'DELETE' for p, m, _ in self.writes()))
         self.assertTrue(any('stuck-outcome: unblock-issue' in c for c in self.outcome()))
+        marker = next(i for i, (p, _, _) in enumerate(self.writes()) if p.endswith('/comments'))
+        self.assertTrue(all(marker < i for i, (p, _, _) in enumerate(self.writes()) if '/labels' in p))
+
+    def test_unblock_marker_failure_prevents_recovery(self):
+        self.verdict = 'unblock-issue'
+        old_api = self.api
+        def failed(path, method='GET', data=None, paginate=False):
+            if path.endswith('/comments') and method == 'POST': raise RuntimeError('HTTP 500')
+            return old_api(path, method, data, paginate)
+        self.api_patch.stop()
+        with patch.object(runner, 'api', side_effect=failed):
+            with self.assertRaisesRegex(RuntimeError, 'HTTP 500'): runner.main()
+        self.assertEqual(self.writes(), [])
+
+    def test_unblock_interruption_marker_prevents_retry(self):
+        self.verdict = 'unblock-issue'
+        old_api = self.api
+        def interrupted(path, method='GET', data=None, paginate=False):
+            if path.endswith('/comments') and method == 'POST':
+                self.comments.append({'user': {'login': 'bot'}, 'body': data['body']})
+            if path.endswith('/issues/7/labels') and method == 'POST': raise RuntimeError('HTTP 500')
+            return old_api(path, method, data, paginate)
+        self.api_patch.stop()
+        with patch.object(runner, 'api', side_effect=interrupted): runner.main()
+        self.calls.clear(); self.model_mock.reset_mock()
+        with patch.object(runner, 'api', side_effect=self.api): runner.main()
+        self.model_mock.assert_not_called()
+        self.assert_human('Previous stuck outcome')
+        self.assertFalse(any(d == {'labels': ['status:pick']} for _, _, d in self.writes()))
 
     def test_human(self):
         self.verdict = 'needs-human'; runner.main(); self.assert_human('Diagnosis')

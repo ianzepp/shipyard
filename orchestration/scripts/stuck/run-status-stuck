@@ -340,6 +340,7 @@ def main():
         remove_label(issue_path, 'status:stuck', best_effort=True)
         delete_branch()
     elif action == 'unblock-issue':
+        outcome(action, v['summary'], v['rationale'])
         try:
             api(linked_path + '/labels', 'POST', {'labels': ['status:pick']})
             for name in ('status:ready', 'status:claimed'):
@@ -348,7 +349,6 @@ def main():
         except RuntimeError as exc:
             human('Could not finish unblocking issue: ' + str(exc))
             return
-        outcome(action, v['summary'], v['rationale'])
 
 
 if __name__ == '__main__':
