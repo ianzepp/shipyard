@@ -1,0 +1,53 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["summary", "pr_verdicts", "bug_fixes", "arch_notes"],
+  "properties": {
+    "summary": {"type": "string", "description": "Concise batch summary in one to three sentences."},
+    "pr_verdicts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["pr", "status", "note"],
+        "properties": {
+          "pr": {"type": "integer"},
+          "status": {"enum": ["clean", "bug_fixes"]},
+          "note": {"type": "string"}
+        }
+      }
+    },
+    "bug_fixes": {
+      "type": "array",
+      "description": "New, concrete, reproducible defects only; no architectural advice or existing issues.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["pr", "title", "severity", "body"],
+        "properties": {
+          "pr": {"type": "integer"},
+          "title": {"type": "string"},
+          "severity": {"enum": ["P0", "P1", "P2"]},
+          "body": {"type": "string"}
+        }
+      }
+    },
+    "arch_notes": {
+      "type": "array",
+      "description": "Advisory only; each note cites both merged code and a concrete repository precedent.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["title", "prs", "code_ref", "precedent_ref", "concern", "suggestion"],
+        "properties": {
+          "title": {"type": "string"},
+          "prs": {"type": "array", "items": {"type": "integer"}},
+          "code_ref": {"type": "string", "description": "Merged code path:line."},
+          "precedent_ref": {"type": "string", "description": "Concrete existing repository precedent, ruling, or conflicting pattern."},
+          "concern": {"type": "string"},
+          "suggestion": {"type": "string"}
+        }
+      }
+    }
+  }
+}

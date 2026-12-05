@@ -325,6 +325,9 @@ Declare schedules in `.github/shipyard/config.toml` (the named workflow must exi
 [workflows."needs-ceo.yml"]
 every = "2h"
 
+[workflows."needs-cto.yml"]
+every = "1h"
+
 [workflows."needs-cso.yml"]
 every = "7d"
 
@@ -334,6 +337,8 @@ enabled = true
 ref = "main"
 inputs = { max_prs = "5" }
 ```
+
+The scheduled CTO batch reviews unaudited merged PRs since the last CTO cycle. Bug fixes become triage issues; architectural observations are advisory only. Query recent reports with `gh issue list --state closed --label cto-report`, then inspect their comments with `gh api repos/OWNER/REPO/issues/NUMBER/comments` for the separate `<!-- cto-arch-notes run:... -->` digest. Use `max_prs` to bound a batch (default 8).
 
 `every` accepts positive integer minutes, hours, days or weeks (`m`, `h`, `d`, `w`), or `hourly`, `daily`, `weekly`. `enabled` defaults to true; `enabled = false` or `every = "off"` disables scheduling. `ref` defaults to `main` and `inputs` to an empty table; input values are passed as strings. Tables without `every` are metadata, not schedules.
 

@@ -61,6 +61,13 @@ class RenderCallersTests(unittest.TestCase):
         rendered = bootstrap.render_callers('["runner"]', "release", include_ceo=False, include_audit=False)
         self.assertIn("shipyard_ref: release", rendered["needs-auditor.yml"])
 
+    def test_cto_caller_matches_checked_in_workflow(self):
+        files = bootstrap.render_callers('["self-hosted", "shipyard"]', "main", include_ceo=False, include_audit=False)
+        checked_in = (HERE.parent / ".github/workflows/needs-cto.yml").read_text()
+        self.assertEqual(files["needs-cto.yml"], bootstrap.add_secret_guidance("needs-cto.yml", checked_in))
+        self.assertIn("      max_prs:\n", checked_in)
+        self.assertIn("  pull-requests: write", checked_in)
+
     def test_stuck_caller_matches_checked_in_workflow(self):
         files = bootstrap.render_callers('["self-hosted", "shipyard"]', "main", include_ceo=False, include_audit=False)
         checked_in = (HERE.parent / ".github/workflows/status-stuck.yml").read_text()
