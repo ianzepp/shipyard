@@ -1,0 +1,292 @@
+import base64
+import copy
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import unittest
+from unittest import mock
+
+loader = importlib.machinery.SourceFileLoader('run_pr_reconcile', str(Path(__file__).with_name('run-pr-reconcile')))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+runner = importlib.util.module_from_spec(spec)
+loader.exec_module(runner)
+
+SHA = 'a' * 40
+MAIN = 'b' * 40
+
+
+class ReconcileTest(unittest.TestCase):
+    def setUp(self):
+        self.pr = {'number': 9, 'state': 'open', 'draft': False, 'assignees': [],
+                   'labels': [], 'created_at': '2020-01-01T00:00:00Z',
+                   'user': {'login': 'writer'}, 'mergeable': True, 'mergeable_state': 'clean',
+                   'head': {'ref': 'shipyard/issue-4', 'sha': SHA, 'repo': {'full_name': 'org/repo'}}}
+        self.issue = {'state': 'open', 'assignees': [], 'labels': [{'name': 'status:pick'}]}
+        self.issue_comments = [self.comment('<!-- agent-outcome: pr run:1 -->')]
+        self.pr_comments = []
+        self.checks = [{'name': 'pr-review / pr-review', 'status': 'completed', 'conclusion': 'success', 'id': 1}]
+        self.statuses = []
+        self.runs = []
+        self.reviews = []
+        self.calls = []
+        self.permissions = {'writer': 'write', 'bad': 'read'}
+        self.cfg = {}
+        self.patch = mock.patch.object(runner.gh_tokens, 'run_gh', side_effect=self.gh)
+        self.patch.start()
+        self.addCleanup(self.patch.stop)
+        self.env = mock.patch.dict(os.environ, {'RUN_ID': '999'}, clear=True)
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def comment(self, body, user='github-actions[bot]'):
+        return {'body': body, 'user': {'login': user}}
+
+    def gh(self, args, **kwargs):
+        self.assertEqual(args[0], 'api')
+        path = args[1]
+        method = args[args.index('-X') + 1] if '-X' in args else 'GET'
+        data = json.loads(kwargs['inp']) if kwargs.get('inp') else None
+        self.calls.append((path, method, data))
+        prefix = 'repos/org/repo'
+        suffix = path[len(prefix):]
+        if method != 'GET':
+            if suffix == '/issues/4/comments':
+                self.issue_comments.append(self.comment(data['body']))
+            if suffix == '/issues/9/comments':
+                self.pr_comments.append(self.comment(data['body']))
+            return json.dumps({'merged': True} if suffix.endswith('/merge') else {})
+        if suffix.startswith('/collaborators/'):
+            result = {'permission': self.permissions.get(suffix.split('/')[2], 'none')}
+        elif suffix == '/pulls/9': result = self.pr
+        elif suffix == '/issues/4': result = self.issue
+        elif suffix.startswith('/issues/4/comments?'): result = [self.issue_comments]
+        elif suffix.startswith('/issues/9/comments?'): result = [self.pr_comments]
+        elif suffix.startswith('/actions/runs?'): result = [{'workflow_runs': self.runs}]
+        elif suffix == '/commits/main': result = {'sha': MAIN}
+        elif '/check-runs?' in suffix: result = [{'check_runs': self.checks}]
+        elif '/statuses?' in suffix: result = [self.statuses]
+        elif suffix.startswith('/pulls/9/reviews?'): result = [self.reviews]
+        elif suffix == '/contents/.github/shipyard/config.toml?ref=main':
+            result = {'content': base64.b64encode(self.cfg.get('toml', b'')).decode()}
+        elif suffix == '': result = {'private': False}
+        elif suffix.startswith('/pulls?'): result = [[self.pr]]
+        else: raise AssertionError((path, method))
+        return json.dumps(result)
+
+    def run_pr(self, public=True):
+        runner.Reconciler('org/repo', {}, public).reconcile(copy.deepcopy(self.pr))
+
+    def writes(self, suffix):
+        return [(m, d) for p, m, d in self.calls if p.endswith(suffix) and m != 'GET']
+
+    def test_green_pinned_merge_and_branch_delete(self):
+        self.run_pr()
+        self.assertEqual(self.writes('/pulls/9/merge'), [('PUT', {'merge_method': 'squash', 'sha': SHA})])
+        self.assertEqual(self.writes('/git/refs/heads/shipyard/issue-4'), [('DELETE', None)])
+
+    def test_pending_or_missing_waits_and_latest_wins(self):
+        self.checks.append({'name': 'pr-review / pr-review', 'status': 'in_progress', 'id': 2})
+        self.run_pr()
+        self.assertFalse(self.writes('/pulls/9/merge'))
+        self.assertFalse(self.writes('/actions/workflows/agent.yml/dispatches'))
+        self.checks = []
+        self.run_pr()
+        self.assertFalse(self.writes('/pulls/9/merge'))
+
+    def test_fix_escalation_dedup_and_bounce(self):
+        self.checks[0]['conclusion'] = 'failure'
+        self.reviews = [{'state': 'CHANGES_REQUESTED', 'body': 'Fix the test', 'user': {'login': 'writer'}}]
+        self.run_pr()
+        dispatch = self.writes('/actions/workflows/agent.yml/dispatches')
+        self.assertEqual(dispatch[-1][1]['inputs']['agent'], 't1')
+        self.assertEqual(dispatch[-1][1]['inputs']['round'], '2')
+        self.assertIn('Fix the test', dispatch[-1][1]['inputs']['feedback'])
+        self.run_pr()
+        self.assertEqual(len(self.writes('/actions/workflows/agent.yml/dispatches')), 1)
+        self.issue_comments.append(self.comment('<!-- agent-outcome: pr run:2 -->'))
+        self.pr['head']['sha'] = 'c' * 40
+        self.run_pr()
+        dispatch = self.writes('/actions/workflows/agent.yml/dispatches')
+        self.assertEqual(dispatch[-1][1]['inputs']['agent'], 't0')
+        self.assertEqual(dispatch[-1][1]['inputs']['round'], '3')
+        self.issue_comments.append(self.comment('<!-- agent-outcome: pr run:3 -->'))
+        self.pr['head']['sha'] = 'd' * 40
+        self.run_pr()
+        self.assertEqual(self.writes('/pulls/9'), [('PATCH', {'state': 'closed'})])
+        self.assertEqual(self.writes('/issues/4/labels')[-1][1]['labels'], ['status:triage', 'status:auto'])
+        self.assertTrue(self.writes('/issues/4/labels/status%3Apick'))
+        self.assertTrue(self.writes('/issues/4/labels/status%3Aclaimed'))
+        self.assertIn('<!-- agent-bounced -->', self.issue_comments[-1]['body'])
+
+    def test_review_comment_blockers_and_merge_outcomes_do_not_consume_fix_rounds(self):
+        self.checks[0]['conclusion'] = 'failure'
+        self.issue_comments = [self.comment('<!-- agent-outcome: pr run:1 -->\n**Agent: done** · round 1/3'),
+                               self.comment('<!-- agent-outcome: pr run:2 -->\n**Agent: done** · round 1/3')]
+        self.reviews = [{'state': 'COMMENTED', 'body': '**PR review: 1 blocking** — repair it',
+                         'user': {'login': 'github-actions[bot]'}}]
+        self.run_pr()
+        inputs = self.writes('/actions/workflows/agent.yml/dispatches')[0][1]['inputs']
+        self.assertEqual(inputs['round'], '2')
+        self.assertIn('repair it', inputs['feedback'])
+
+    def test_each_matching_required_check_must_pass(self):
+        self.checks += [{'name': 'other / pr-review', 'status': 'completed', 'conclusion': 'failure', 'id': 2}]
+        self.run_pr()
+        self.assertFalse(self.writes('/pulls/9/merge'))
+        self.assertTrue(self.writes('/actions/workflows/agent.yml/dispatches'))
+
+    def test_conflict_dedup_and_limit(self):
+        self.pr['mergeable_state'] = 'dirty'
+        self.run_pr()
+        dispatch = self.writes('/actions/workflows/agent.yml/dispatches')
+        self.assertEqual(dispatch[0][1]['inputs']['mode'], 'merge')
+        self.assertEqual(dispatch[0][1]['inputs']['agent'], 't1')
+        self.run_pr()
+        self.assertEqual(len(self.writes('/actions/workflows/agent.yml/dispatches')), 1)
+        self.pr_comments.extend([self.comment(f'<!-- pr-reconcile-merge sha:{x * 40} main:{MAIN} -->') for x in 'cd'])
+        self.pr['head']['sha'] = 'e' * 40
+        self.run_pr()
+        self.assertTrue(self.writes('/pulls/9'))
+
+    def test_ineligible_issue_stuck_and_young_wait(self):
+        self.issue['labels'] = []
+        self.run_pr()
+        self.assertEqual(self.writes('/issues/9/labels'), [('POST', {'labels': ['status:stuck']})])
+        self.calls.clear()
+        import datetime
+        self.pr['created_at'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        self.run_pr()
+        self.assertFalse(self.writes('/issues/9/labels'))
+
+    def test_hardware_gates(self):
+        self.pr['labels'] = [{'name': 'needs:cuda'}]
+        self.run_pr()
+        self.assertFalse(self.writes('/pulls/9/merge'))
+        self.pr['labels'] = []
+        self.pr_comments = [self.comment('<!-- hw-verify-fail sha:' + SHA[:12] + ' -->')]
+        self.run_pr()
+        self.assertFalse(self.writes('/pulls/9/merge'))
+        self.pr_comments[0]['user']['login'] = 'bad'
+        self.run_pr()
+        self.assertTrue(self.writes('/pulls/9/merge'))
+
+    def test_active_run_by_issue_or_branch(self):
+        self.runs = [{'id': 2, 'path': '.github/workflows/status-claimed.yml', 'display_title': 'Status Claimed #4'}]
+        self.run_pr()
+        self.assertFalse(self.writes('/pulls/9/merge'))
+        self.runs = [{'id': 3, 'path': '.github/workflows/agent.yml', 'head_branch': 'shipyard/issue-4'}]
+        self.run_pr()
+        self.assertFalse(self.writes('/pulls/9/merge'))
+
+    def test_fork_and_untrusted_are_skipped(self):
+        self.pr['head']['repo']['full_name'] = 'fork/repo'
+        self.run_pr()
+        self.pr['head']['repo']['full_name'] = 'org/repo'
+        self.pr['user']['login'] = 'bad'
+        self.run_pr()
+        self.assertFalse(self.writes('/pulls/9/merge'))
+        self.assertFalse(self.writes('/actions/workflows/agent.yml/dispatches'))
+
+    def test_main_loads_remote_config_and_rejects_untrusted_actor(self):
+        self.cfg['toml'] = b'[repo]\nrequired_checks=["ci"]\n'
+        with mock.patch.dict(os.environ, {'REPO': 'org/repo', 'PR': '9', 'EVENT_NAME': 'workflow_dispatch', 'ACTOR': 'bad'}):
+            runner.main()
+        self.assertFalse(self.writes('/pulls/9/merge'))
+        self.assertFalse(any('/pulls/9' in p for p, _, _ in self.calls))
+        with mock.patch.dict(os.environ, {'REPO': 'org/repo', 'PR': '9', 'EVENT_NAME': 'workflow_dispatch', 'ACTOR': 'writer'}):
+            runner.main()
+        self.assertFalse(self.writes('/pulls/9/merge'))  # remote policy requires ci
+
+    def test_untrusted_markers_do_not_block_or_spend_rounds(self):
+        self.checks[0]['conclusion'] = 'failure'
+        self.issue_comments += [self.comment('<!-- agent-outcome: pr run:2 -->', 'bad'),
+                                self.comment(f'<!-- pr-reconcile-dispatch sha:{SHA} round:2 -->', 'bad')]
+        self.run_pr()
+        dispatch = self.writes('/actions/workflows/agent.yml/dispatches')
+        self.assertEqual(dispatch[0][1]['inputs']['round'], '2')
+
+    def test_status_pending_blocks_a_failed_check(self):
+        self.checks[0]['conclusion'] = 'failure'
+        self.statuses = [{'context': 'pr-review', 'state': 'pending', 'id': 2}]
+        self.run_pr()
+        self.assertFalse(self.writes('/actions/workflows/agent.yml/dispatches'))
+        self.assertFalse(self.writes('/pulls/9/merge'))
+
+    def test_missing_config_defaults_and_other_errors_propagate(self):
+        original = runner.gh_tokens.run_gh
+        def missing(args, **kwargs):
+            if '/contents/' in args[1]:
+                raise RuntimeError('HTTP 404')
+            return original(args, **kwargs)
+        with mock.patch.object(runner.gh_tokens, 'run_gh', side_effect=missing):
+            with mock.patch.dict(os.environ, {'REPO': 'org/repo', 'PR': '9', 'EVENT_NAME': 'push'}):
+                runner.main()
+        self.assertTrue(self.writes('/pulls/9/merge'))
+        def forbidden(args, **kwargs):
+            raise RuntimeError('HTTP 403')
+        with mock.patch.object(runner.gh_tokens, 'run_gh', side_effect=forbidden):
+            with mock.patch.dict(os.environ, {'REPO': 'org/repo'}), self.assertRaises(RuntimeError):
+                runner.main()
+
+    def test_unconfirmed_merge_never_deletes_branch(self):
+        original = runner.gh_tokens.run_gh
+        def unconfirmed(args, **kwargs):
+            if args[1].endswith('/merge'):
+                return '{"merged": false}'
+            return original(args, **kwargs)
+        with mock.patch.object(runner.gh_tokens, 'run_gh', side_effect=unconfirmed):
+            with self.assertRaises(RuntimeError):
+                self.run_pr()
+        self.assertFalse(self.writes('/git/refs/heads/shipyard/issue-4'))
+
+    def test_remote_policy_controls_prefix_bots_and_limits(self):
+        self.pr['head']['ref'] = 'custom/issue-4'
+        self.pr['user']['login'] = 'automation[bot]'
+        self.issue_comments = [self.comment('<!-- agent-outcome: pr run:1 -->', 'automation[bot]')]
+        self.checks[0]['conclusion'] = 'failure'
+        cfg = {'repo': {'trusted_bots': ['automation[bot]'], 'branch_prefix': 'custom', 'max_rounds': 1}}
+        runner.Reconciler('org/repo', cfg, True).reconcile(self.pr)
+        self.assertTrue(self.writes('/pulls/9'))
+        self.assertTrue(self.writes('/issues/4/labels'))
+        self.assertFalse(self.writes('/actions/workflows/agent.yml/dispatches'))
+
+    def test_sweep_and_ruled_gate(self):
+        self.cfg['toml'] = b'[repo]\ngate_label="policy"\n'
+        self.issue['labels'] += [{'name': 'policy'}, {'name': 'policy:ruled'}]
+        with mock.patch.dict(os.environ, {'REPO': 'org/repo', 'PR': '', 'EVENT_NAME': 'push'}):
+            runner.main()
+        self.assertTrue(self.writes('/pulls/9/merge'))
+        self.assertTrue(any(p.endswith('/pulls?state=open&per_page=100') for p, _, _ in self.calls))
+
+    def test_issue_missing_is_stuck_and_errors_are_not_hidden(self):
+        original = runner.gh_tokens.run_gh
+        def missing(args, **kwargs):
+            if args[1].endswith('/issues/4'):
+                raise RuntimeError('HTTP 404')
+            return original(args, **kwargs)
+        with mock.patch.object(runner.gh_tokens, 'run_gh', side_effect=missing):
+            self.run_pr()
+        self.assertTrue(self.writes('/issues/9/labels'))
+        def denied(args, **kwargs):
+            if args[1].endswith('/issues/4'):
+                raise RuntimeError('HTTP 403')
+            return original(args, **kwargs)
+        with mock.patch.object(runner.gh_tokens, 'run_gh', side_effect=denied):
+            with self.assertRaises(RuntimeError):
+                self.run_pr()
+
+    def test_status_check_and_gate_policy(self):
+        self.checks = []
+        self.statuses = [{'context': 'pr-review', 'state': 'success', 'id': 4}]
+        self.run_pr()
+        self.assertTrue(self.writes('/pulls/9/merge'))
+        self.calls.clear()
+        self.issue['labels'].append({'name': 'policy'})
+        runner.Reconciler('org/repo', {'repo': {'gate_label': 'policy'}}, True).reconcile(self.pr)
+        self.assertTrue(self.writes('/issues/9/labels'))
+
+
+if __name__ == '__main__':
+    unittest.main()

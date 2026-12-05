@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""Event-driven, REST-only reconciliation of managed pull requests."""
+import base64
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import tomllib
+from urllib.parse import quote
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'lib'))
+import config
+import gh_tokens
+
+
+def api(path, method='GET', data=None, *, paginate=False):
+    args = ['api', path]
+    if paginate:
+        args += ['--paginate', '--slurp']
+    if method != 'GET':
+        args += ['-X', method]
+    if data is not None:
+        args += ['--input', '-']
+    raw = gh_tokens.run_gh(args, inp=json.dumps(data) if data is not None else None)
+    if not raw.strip():
+        return None
+    return json.loads(raw)
+
+
+def pages(path, key=None):
+    result = api(path, paginate=True) or []
+    return [item for page in result for item in (page.get(key, []) if key else page)]
+
+
+def labels(obj):
+    return {x['name'] for x in obj.get('labels', [])}
+
+
+class Reconciler:
+    def __init__(self, repo, cfg, public):
+        self.repo = repo
+        self.base = 'repos/' + repo
+        self.public = public
+        self.bots = config.trusted_bots(cfg=cfg)
+        self.prefixes = config.managed_branch_prefixes(cfg=cfg)
+        self.gate, self.ruled = config.gate_labels(cfg=cfg)
+        self.checks = config.required_checks(cfg=cfg)
+        self.limits = config.reconcile_limits(cfg=cfg)
+        self.trust_cache = {}
+
+    def trusted(self, login):
+        if not login:
+            return False
+        if login in self.bots:
+            return True
+        if login not in self.trust_cache:
+            try:
+                permission = api(f'{self.base}/collaborators/{quote(login, safe="")}/permission')
+                self.trust_cache[login] = permission.get('permission') in ('write', 'maintain', 'admin')
+            except RuntimeError as exc:
+                if '404' not in str(exc):
+                    raise
+                self.trust_cache[login] = False
+        return self.trust_cache[login]
+
+    def comments(self, number):
+        comments = pages(f'{self.base}/issues/{number}/comments?per_page=100')
+        return [c for c in comments if self.trusted((c.get('user') or {}).get('login', ''))]
+
+    def branch_issue(self, pr):
+        head = pr.get('head') or {}
+        if ((head.get('repo') or {}).get('full_name') or '').lower() != self.repo.lower():
+            return None
+        for prefix in self.prefixes:
+            match = re.fullmatch(re.escape(prefix) + r'/issue-([1-9][0-9]*)(?:[-/][A-Za-z0-9._/-]+)?', head.get('ref') or '')
+            if match:
+                return int(match.group(1))
+        return None
+
+    def active(self, branch, issue):
+        for status in ('queued', 'in_progress'):
+            runs = pages(f'{self.base}/actions/runs?status={status}&per_page=100', 'workflow_runs')
+            for run in runs:
+                if str(run.get('id')) == os.environ.get('RUN_ID', ''):
+                    continue
+                if not (run.get('path') or '').split('@')[0].endswith(('/agent.yml', '/status-claimed.yml')):
+                    continue
+                title = run.get('display_title') or ''
+                if run.get('head_branch') == branch or re.search(rf'#{issue}(?!\d)', title):
+                    return True
+        return False
+
+    def post_comment(self, issue, body):
+        api(f'{self.base}/issues/{issue}/comments', 'POST', {'body': body})
+
+    def dispatch(self, issue, branch, agent, round_, mode, feedback):
+        api(f'{self.base}/actions/workflows/agent.yml/dispatches', 'POST', {
+            'ref': 'main', 'inputs': {'issue': str(issue), 'agent': agent, 'round': str(round_),
+                                     'mode': mode, 'branch': branch, 'feedback': feedback[:3000]}})
+
+    def bounce(self, pr, issue, reason):
+        api(f'{self.base}/pulls/{pr}', 'PATCH', {'state': 'closed'})
+        self.post_comment(issue, '<!-- agent-bounced -->\n' + reason)
+        for label in ('status:pick', 'status:claimed'):
+            try:
+                api(f'{self.base}/issues/{issue}/labels/{quote(label, safe="")}', 'DELETE')
+            except RuntimeError as exc:
+                if '404' not in str(exc):
+                    raise
+        api(f'{self.base}/issues/{issue}/labels', 'POST', {'labels': ['status:triage', 'status:auto']})
+
+    def check_results(self, sha):
+        checks = pages(f'{self.base}/commits/{sha}/check-runs?per_page=100&filter=all', 'check_runs')
+        statuses = pages(f'{self.base}/commits/{sha}/statuses?per_page=100')
+        # IDs are monotonic within each endpoint, even when a queued check has no
+        # started_at. Keep check runs and commit statuses separate until matching.
+        latest = {}
+        for kind, entries in (('check', checks), ('status', statuses)):
+            for entry in entries:
+                name = entry.get('name' if kind == 'check' else 'context', '')
+                key = (kind, name)
+                ident = entry.get('id') or 0
+                if key not in latest or ident > latest[key][0]:
+                    if kind == 'check':
+                        value = None if entry.get('status') != 'completed' else entry.get('conclusion') or 'failure'
+                    else:
+                        state = entry.get('state')
+                        value = None if state in ('pending', None) else state
+                    latest[key] = (ident, value)
+        results = {}
+        for required in self.checks:
+            matches = [v[1] for (_, name), v in latest.items()
+                       if name == required or name.endswith(' / ' + required)]
+            if not matches or None in matches:
+                results[required] = None
+            elif all(value == 'success' for value in matches):
+                results[required] = 'success'
+            else:
+                results[required] = 'failure'
+        return results
+
+    def reconcile(self, pr):
+        number = pr['number']
+        issue = self.branch_issue(pr)
+        if (not issue or pr.get('state') != 'open' or pr.get('draft') or pr.get('assignees')
+                or labels(pr) & {'status:stuck', 'needs:human'}):
+            return
+        if self.public and not self.trusted((pr.get('user') or {}).get('login', '')):
+            print(f'PR {number}: untrusted author')
+            return
+        # List endpoints omit mergeability; always use the full pull resource.
+        pr = api(f'{self.base}/pulls/{number}')
+        if (self.branch_issue(pr) != issue or pr.get('state') != 'open' or pr.get('draft')
+                or pr.get('assignees') or labels(pr) & {'status:stuck', 'needs:human'}):
+            return
+        if self.public and not self.trusted((pr.get('user') or {}).get('login', '')):
+            return
+        branch, sha = pr['head']['ref'], pr['head']['sha']
+        try:
+            linked = api(f'{self.base}/issues/{issue}')
+        except RuntimeError as exc:
+            if '404' not in str(exc):
+                raise
+            linked = {}
+        names = labels(linked)
+        ineligible = (linked.get('state') != 'open' or linked.get('assignees') or 'status:pick' not in names
+                      or bool(names & {'status:parked', 'needs:human'})
+                      or bool(self.gate and self.gate in names and self.ruled not in names))
+        if ineligible:
+            created = dt.datetime.fromisoformat(pr['created_at'].replace('Z', '+00:00'))
+            if (dt.datetime.now(dt.timezone.utc) - created).total_seconds() >= 600:
+                api(f'{self.base}/issues/{number}/labels', 'POST', {'labels': ['status:stuck']})
+            print(f'PR {number}: ineligible issue')
+            return
+        if self.active(branch, issue):
+            print(f'PR {number}: active run, waiting')
+            return
+        issue_comments = self.comments(issue)
+        outcome_bodies = [c.get('body') or '' for c in issue_comments
+                          if re.search(r'<!--\s*agent-outcome:', c.get('body') or '')]
+        # Merge recovery also posts an outcome, but retains its current round.
+        numbered = [int(m.group(1)) for body in outcome_bodies
+                    if (m := re.search(r'\bround\s+(\d+)\s*/\s*\d+', body))]
+        unnumbered = sum(not re.search(r'\bround\s+\d+\s*/\s*\d+', body) for body in outcome_bodies)
+        round_ = max(1, max(numbered, default=0) + unnumbered)
+
+        if pr.get('mergeable') is False or pr.get('mergeable_state') == 'dirty':
+            pr_comments = self.comments(number)
+            main = api(f'{self.base}/commits/main')['sha']
+            markers = [m for c in pr_comments for m in re.findall(r'<!--\s*pr-reconcile-merge\s+sha:([0-9a-f]+)\s+main:([0-9a-f]+)\s*-->', c.get('body') or '')]
+            if (sha, main) in markers:
+                return
+            if len(markers) >= self.limits['max_merge_rounds']:
+                self.bounce(number, issue, 'Merge conflict recovery limit reached.')
+                return
+            self.post_comment(number, f'<!-- pr-reconcile-merge sha:{sha} main:{main} -->')
+            self.dispatch(issue, branch, 't1', round_, 'merge', 'Merge current main into this branch and resolve conflicts.')
+            return
+        if labels(pr) & {'needs:cuda', 'needs:metal'}:
+            print(f'PR {number}: hardware gate')
+            return
+        pr_comments = self.comments(number)
+        for c in pr_comments:
+            for prefix in re.findall(r'<!--\s*hw-verify-fail\s+sha:([0-9a-f]+)\b[^>]*-->', c.get('body') or ''):
+                if sha.startswith(prefix):
+                    print(f'PR {number}: hardware failure')
+                    return
+        results = self.check_results(sha)
+        if any(value is None for value in results.values()):
+            print(f'PR {number}: checks pending')
+            return
+        failed = [name for name, value in results.items() if value != 'success']
+        if not failed:
+            result = api(f'{self.base}/pulls/{number}/merge', 'PUT', {'merge_method': 'squash', 'sha': sha})
+            if not result or not result.get('merged'):
+                raise RuntimeError(f'PR {number}: merge was not confirmed')
+            try:
+                api(f'{self.base}/git/refs/heads/{quote(branch, safe="/")}', 'DELETE')
+            except RuntimeError as exc:
+                print(f'PR {number}: branch deletion failed: {exc}')
+            return
+        if any(re.search(r'<!--\s*pr-reconcile-dispatch\s+sha:' + re.escape(sha) + r'\b', c.get('body') or '') for c in issue_comments):
+            return
+        next_round = round_ + 1
+        if next_round > self.limits['max_rounds']:
+            self.bounce(number, issue, 'Required checks failed and the agent round limit was reached.')
+            return
+        feedback = 'Failing required checks: ' + ', '.join(failed)
+        if any(name == 'pr-review' or name.endswith(' / pr-review') for name in failed):
+            reviews = pages(f'{self.base}/pulls/{number}/reviews?per_page=100')
+            blocking = [r for r in reviews
+                        if (r.get('state') == 'CHANGES_REQUESTED'
+                            or re.search(r'\*\*PR review:\s*[1-9]\d* blocking\*\*', r.get('body') or ''))
+                        and self.trusted((r.get('user') or {}).get('login', ''))]
+            if blocking:
+                latest = max(blocking, key=lambda r: (r.get('submitted_at') or '', r.get('id') or 0))
+                feedback += '\nReview: ' + (latest.get('body') or '')[:2000]
+        self.post_comment(issue, f'<!-- pr-reconcile-dispatch sha:{sha} round:{next_round} -->')
+        self.dispatch(issue, branch, 't1' if next_round == 2 else 't0', next_round, 'fix', feedback)
+
+
+def main():
+    repo = os.environ['REPO']
+    if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repo):
+        raise ValueError('invalid REPO')
+    base = 'repos/' + repo
+    try:
+        contents = api(base + '/contents/.github/shipyard/config.toml?ref=main')
+        cfg = tomllib.loads(base64.b64decode(contents['content']).decode('utf-8'))
+    except RuntimeError as exc:
+        if '404' not in str(exc):
+            raise
+        cfg = {}
+    info = api(base)
+    runner = Reconciler(repo, cfg, not info.get('private', False))
+    if runner.public and os.environ.get('EVENT_NAME') == 'workflow_dispatch' and not runner.trusted(os.environ.get('ACTOR', '')):
+        print('Untrusted actor; refusing reconciliation')
+        return
+    pr = os.environ.get('PR', '')
+    if pr and not re.fullmatch(r'[1-9][0-9]*', pr):
+        raise ValueError('invalid PR')
+    prs = [api(f'{base}/pulls/{pr}')] if pr else pages(f'{base}/pulls?state=open&per_page=100')
+    for candidate in prs:
+        runner.reconcile(candidate)
+
+
+if __name__ == '__main__':
+    main()

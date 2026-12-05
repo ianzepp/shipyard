@@ -310,7 +310,30 @@ def resolve_usage_log() -> Path | None:
     return None
 
 
-def trusted_bots(repo_root: str | Path | None = None) -> set[str]:
+def _reconcile_repo(repo_root, cfg):
+    data = load_repo_config(repo_root) if cfg is None else cfg
+    repo = data.get("repo", {})
+    if not isinstance(repo, dict):
+        raise ValueError("repo must be a table")
+    return repo
+
+
+def required_checks(repo_root: str | Path | None = None, *, cfg: dict | None = None) -> list[str]:
+    checks = _reconcile_repo(repo_root, cfg).get("required_checks", ["pr-review"])
+    if not isinstance(checks, list) or not checks or any(not isinstance(x, str) or not x.strip() for x in checks):
+        raise ValueError("required_checks must be a non-empty list of non-empty strings")
+    return list(checks)
+
+
+def reconcile_limits(repo_root: str | Path | None = None, *, cfg: dict | None = None) -> dict:
+    repo = _reconcile_repo(repo_root, cfg)
+    limits = {key: repo.get(key, 3) for key in ("max_rounds", "max_merge_rounds")}
+    if any(type(value) is not int or value <= 0 for value in limits.values()):
+        raise ValueError("reconcile limits must be positive integers")
+    return limits
+
+
+def trusted_bots(repo_root: str | Path | None = None, *, cfg: dict | None = None) -> set[str]:
     """Return trusted automation bot logins from defaults + env + repo config."""
     bots = set(DEFAULT_TRUSTED_BOTS)
     env_raw = os.environ.get("SHIPYARD_TRUSTED_BOTS") or ""
@@ -318,29 +341,29 @@ def trusted_bots(repo_root: str | Path | None = None) -> set[str]:
         s = item.strip()
         if s:
             bots.add(s)
-    cfg = load_repo_config(repo_root).get("repo") or {}
-    for item in cfg.get("trusted_bots") or []:
+    repo = _reconcile_repo(repo_root, cfg)
+    for item in repo.get("trusted_bots") or []:
         if isinstance(item, str) and item.strip():
             bots.add(item.strip())
     return bots
 
 
-def branch_prefix(repo_root: str | Path | None = None) -> str:
+def branch_prefix(repo_root: str | Path | None = None, *, cfg: dict | None = None) -> str:
     """Return the configured namespace for new managed branches."""
-    cfg = load_repo_config(repo_root).get("repo") or {}
-    return str(cfg.get("branch_prefix") or os.environ.get("SHIPYARD_BRANCH_PREFIX") or "shipyard").strip() or "shipyard"
+    repo = _reconcile_repo(repo_root, cfg)
+    return str(repo.get("branch_prefix") or os.environ.get("SHIPYARD_BRANCH_PREFIX") or "shipyard").strip() or "shipyard"
 
 
-def managed_branch_prefixes(repo_root: str | Path | None = None) -> tuple[str, ...]:
+def managed_branch_prefixes(repo_root: str | Path | None = None, *, cfg: dict | None = None) -> tuple[str, ...]:
     """Include the legacy namespace when recognizing existing branches."""
-    return tuple(dict.fromkeys((branch_prefix(repo_root), "agent")))
+    return tuple(dict.fromkeys((branch_prefix(repo_root, cfg=cfg), "agent")))
 
 
-def gate_labels(repo_root: str | Path | None = None) -> tuple[str, str]:
+def gate_labels(repo_root: str | Path | None = None, *, cfg: dict | None = None) -> tuple[str, str]:
     """Optional `(gate_label, gate_ruled_label)` pair (e.g. `language` / `language:ruled`)."""
-    cfg = load_repo_config(repo_root).get("repo") or {}
-    gate = str(cfg.get("gate_label") or os.environ.get("SHIPYARD_GATE_LABEL") or "").strip()
-    ruled = str(cfg.get("gate_ruled_label") or os.environ.get("SHIPYARD_GATE_RULED_LABEL") or "").strip()
+    repo = _reconcile_repo(repo_root, cfg)
+    gate = str(repo.get("gate_label") or os.environ.get("SHIPYARD_GATE_LABEL") or "").strip()
+    ruled = str(repo.get("gate_ruled_label") or os.environ.get("SHIPYARD_GATE_RULED_LABEL") or "").strip()
     if gate and not ruled:
         ruled = f"{gate}:ruled"
     return gate, ruled
