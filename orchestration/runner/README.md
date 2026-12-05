@@ -167,3 +167,12 @@ python3 orchestration/check
 
 The orchestration check compiles the Python tools, runs `bash -n` on every shell script, validates
 workflows, and runs the orchestration unit tests.
+
+## Clock deployment
+
+The stateless clock is separate from agent runners: one small VPS can schedule
+it every five minutes for many repositories. See the [portable clock guide](../README.md#portable-clock-and-watchdog)
+for cron, systemd timer and Docker examples, credentials, repository selection,
+and DryDock configuration. Event-driven `status-pick.yml` and
+`pr-reconcile.yml` callers plus the clock's safety sweeps replace custom hub
+reconciler and polling loops; agent jobs still need their configured runners.

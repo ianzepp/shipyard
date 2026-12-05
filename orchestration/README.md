@@ -344,3 +344,81 @@ gh api -X PATCH repos/<owner>/<repo> -F delete_branch_on_merge=true
 closes (filling the freed slot). It claims up to `[repo].max_concurrent_prs` by
 adding `agent:<default_tier>` and `status:claimed`, so no separate hub polling
 loop is required for a standalone repository.
+
+## Portable clock and watchdog
+
+Run `orchestration/clock` every five minutes from one machine for all repositories.
+It needs Python 3.11+ (stdlib only), this checkout, and `gh` authenticated via
+`GH_TOKEN` for GitHub. The token needs contents read, actions read/write, issues
+read/write and pull requests read for the target repositories. For a compatible
+forge such as DryDock, set `SHIPYARD_API_URL` and `SHIPYARD_API_TOKEN` instead;
+all requests go through `orchestration/shipyard api`. Protect the token and the
+host running the clock. No workflow YAML needs to be changed by the clock.
+
+Choose repositories with repeatable `--repo owner/name`, comma-separated
+`SHIPYARD_REPOS`, or `--repos-file /path/repos.toml`. Sources are combined and
+deduplicated. For example:
+
+```toml
+[repos."example/one"]
+enabled = true
+clock = true       # cadence dispatch
+reconciler = true  # safety sweeps
+
+[repos."example/two"]
+clock = false
+```
+
+Alternatively use `repos = ["example/one", "example/two"]`. Defaults for the
+three table flags are true. Run
+`orchestration/clock --repos-file /path/repos.toml --dry-run` to preview writes. `--no-cadence` and `--no-sweep` disable each
+responsibility; `--force` ignores cadence age but never active runs. Cadences
+come from each repository's `main:.github/shipyard/config.toml` `[workflows]`
+table. The watchdog recovers stale claims, labels orphaned managed PRs stuck,
+and nudges eligible managed PRs when the corresponding caller exists.
+A failed API read prevents unsafe recovery rather than guessing state.
+
+For example, with credentials in a protected environment file and absolute paths,
+a single VPS cron entry is:
+
+```cron
+*/5 * * * * set -a; . /etc/shipyard/clock.env; set +a; /opt/shipyard/orchestration/clock --repos-file /etc/shipyard/repos.toml >> /var/log/shipyard-clock.log 2>&1
+```
+
+Use `NAME=value` lines in `clock.env` and restrict it to the clock user. Run
+only one scheduler instance to avoid concurrent dispatch races. As an
+alternative, install these systemd units, then `systemctl enable --now
+shipyard-clock.timer`:
+
+```ini
+# /etc/systemd/system/shipyard-clock.service
+[Service]
+Type=oneshot
+User=shipyard
+EnvironmentFile=/etc/shipyard/clock.env
+ExecStart=/opt/shipyard/orchestration/clock --repos-file /etc/shipyard/repos.toml
+
+# /etc/systemd/system/shipyard-clock.timer
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=5min
+Unit=shipyard-clock.service
+[Install]
+WantedBy=timers.target
+```
+
+For a container, schedule this one-shot command every five minutes on the host;
+this example uses DryDock, so `gh` is not needed in the image:
+
+```sh
+docker run --rm --env-file /etc/shipyard/clock.env \
+  -v /opt/shipyard:/src:ro -v /etc/shipyard/repos.toml:/repos.toml:ro \
+  python:3.12-slim python /src/orchestration/clock --repos-file /repos.toml
+```
+
+For GitHub, use an image with Python 3.11+ and authenticated `gh`. The
+repository's event-driven `status-pick.yml` and `pr-reconcile.yml` callers do
+normal allocation and reconciliation; this clock supplies cadences and catches
+dropped events. Together they replace custom hub reconciler and polling loops.
+The callers must be installed in each target repository for their respective
+nudges to run.

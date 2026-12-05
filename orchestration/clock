@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""Stateless cadence dispatcher and conservative dropped-webhook watchdog."""
+import argparse
+import base64
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tomllib
+from urllib.parse import quote
+
+from scripts.lib import config
+
+HERE = Path(__file__).resolve().parent
+ACTIVE = {'queued', 'in_progress', 'waiting', 'pending', 'requested'}
+NOW = dt.datetime.now(dt.timezone.utc)
+
+
+class APIError(Exception):
+    pass
+
+
+def api(endpoint, method='GET', body=None, missing=False):
+    cmd = [str(HERE / 'shipyard'), 'api', '-X', method]
+    if body is not None:
+        cmd += ['--input', '-']
+    cmd.append(endpoint)
+    proc = subprocess.run(cmd, input=json.dumps(body) if body is not None else None,
+                          text=True, capture_output=True)
+    if proc.returncode:
+        if missing and re.search(r'\b(?:HTTP\s+)?404\b', proc.stderr):
+            return None
+        raise APIError(f'{method} {endpoint}: {proc.stderr.strip()}')
+    return json.loads(proc.stdout) if proc.stdout.strip() else None
+
+
+def age(value):
+    return (NOW - dt.datetime.fromisoformat(value.replace('Z', '+00:00'))).total_seconds()
+
+
+def labels(obj):
+    return {x['name'] for x in obj.get('labels', [])}
+
+
+def pages(endpoint, key=None, missing=False):
+    result = []
+    page = 1
+    while True:
+        data = api(f'{endpoint}&page={page}', missing=missing)
+        if data is None:
+            return result
+        rows = data[key] if key else data
+        result.extend(rows)
+        if len(rows) < 100:
+            return result
+        page += 1
+
+
+def workflow_runs(repo, wf):
+    return pages(f'repos/{repo}/actions/workflows/{wf}/runs?per_page=100',
+                 key='workflow_runs', missing=True)
+
+
+def exists(repo, wf):
+    return api(f'repos/{repo}/actions/workflows/{wf}', missing=True) is not None
+
+
+def dispatch(repo, wf, inputs, dry):
+    print(f'{repo}: dispatch {wf} {inputs}')
+    if not dry:
+        api(f'repos/{repo}/actions/workflows/{wf}/dispatches', 'POST',
+            {'ref': 'main', 'inputs': inputs})
+
+
+def cadence(repo, dry, force):
+    content = api(f'repos/{repo}/contents/.github/shipyard/config.toml?ref=main', missing=True)
+    if content is None:
+        return
+    cfg = tomllib.loads(base64.b64decode(content['content']).decode('utf-8'))
+    workflows = cfg.get('workflows', {})
+    if not isinstance(workflows, dict):
+        raise ValueError('workflows must be a table')
+    for wf, settings in workflows.items():
+        try:
+            schedules = config.scheduled_workflows(cfg={'workflows': {wf: settings}})
+            if not schedules:
+                continue
+            schedule = schedules[0]
+            data = api(f'repos/{repo}/actions/workflows/{wf}/runs?per_page=30')
+            runs = data['workflow_runs']
+            if any(r['status'] in ACTIVE for r in runs):
+                continue
+            relevant = [r for r in runs if r.get('head_branch') == schedule['ref'] and r.get('conclusion') != 'skipped']
+            if not force and relevant and min(age(r['created_at']) for r in relevant) < schedule['interval_s'] - 30:
+                continue
+            print(f'{repo}: dispatch {wf}')
+            if not dry:
+                api(f'repos/{repo}/actions/workflows/{wf}/dispatches', 'POST',
+                    {'ref': schedule['ref'], 'inputs': schedule['inputs']})
+        except (APIError, ValueError, KeyError) as exc:
+            print(f'{repo}: {wf}: {exc}', file=sys.stderr)
+
+
+def managed(pr, repo):
+    head = pr.get('head') or {}
+    if (head.get('repo') or {}).get('full_name', '').lower() != repo.lower():
+        return None
+    match = re.fullmatch(r'(?:shipyard|agent)/issue-([0-9]+)', head.get('ref', ''))
+    return int(match.group(1)) if match else None
+
+
+def sweep(repo, dry):
+    prs = pages(f'repos/{repo}/pulls?state=open&per_page=100')
+    issues = pages(f'repos/{repo}/issues?state=open&labels=status%3Aclaimed%2Cstatus%3Apick&per_page=100')
+    managed_prs = [(p, managed(p, repo)) for p in prs]
+    claimed_busy = any(any(r['status'] in ACTIVE for r in workflow_runs(repo, wf))
+                       for wf in ('agent.yml', 'status-claimed.yml'))
+    reconcile_busy = claimed_busy or any(r['status'] in ACTIVE for r in workflow_runs(repo, 'pr-reconcile.yml'))
+    # Read issue state before mutations; failed reads must never imply an orphan.
+    for pr, number in managed_prs:
+        if number is None or pr.get('draft') or labels(pr) & {'status:stuck', 'needs:human'} or age(pr['created_at']) <= 600:
+            continue
+        try:
+            issue = api(f'repos/{repo}/issues/{number}')
+            if issue['state'] != 'open' or 'status:pick' not in labels(issue):
+                print(f'{repo}: label PR #{pr["number"]} status:stuck')
+                if not dry:
+                    api(f'repos/{repo}/issues/{pr["number"]}/labels', 'POST', {'labels': ['status:stuck']})
+            elif not reconcile_busy and exists(repo, 'pr-reconcile.yml'):
+                dispatch(repo, 'pr-reconcile.yml', {'pr': str(pr['number'])}, dry)
+        except (APIError, ValueError, KeyError) as exc:
+            print(f'{repo}: PR #{pr.get("number")}: {exc}', file=sys.stderr)
+    if claimed_busy:
+        return
+    open_numbers = {number for _, number in managed_prs if number is not None}
+    for issue in issues:
+        if 'pull_request' in issue or not {'status:claimed', 'status:pick'} <= labels(issue) or issue['number'] in open_numbers or age(issue['updated_at']) <= 900:
+            continue
+        try:
+            pick_exists = exists(repo, 'status-pick.yml')
+            print(f'{repo}: recover issue #{issue["number"]}')
+            if not dry:
+                api(f'repos/{repo}/issues/{issue["number"]}/labels/{quote("status:claimed", safe="")}', 'DELETE')
+            if pick_exists:
+                dispatch(repo, 'status-pick.yml', {'issue': str(issue['number'])}, dry)
+        except (APIError, ValueError, KeyError) as exc:
+            print(f'{repo}: issue #{issue.get("number")}: {exc}', file=sys.stderr)
+
+
+def repositories(args):
+    repos = [(r, True, True) for r in args.repo]
+    repos += [(r.strip(), True, True) for r in os.environ.get('SHIPYARD_REPOS', '').split(',') if r.strip()]
+    if args.repos_file:
+        with open(args.repos_file, 'rb') as f:
+            entries = tomllib.load(f).get('repos', [])
+        if isinstance(entries, list):
+            repos += [(r, True, True) for r in entries]
+        elif isinstance(entries, dict):
+            for r, opts in entries.items():
+                if not isinstance(opts, dict) or any(type(opts.get(k, True)) is not bool for k in ('enabled', 'clock', 'reconciler')):
+                    raise ValueError(f'invalid repository options: {r}')
+                if opts.get('enabled', True):
+                    repos.append((r, opts.get('clock', True), opts.get('reconciler', True)))
+        else:
+            raise ValueError('repos must be a list or table')
+    merged = {}
+    for repo, clock, reconciler in repos:
+        if not isinstance(repo, str) or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repo) or any(x in ('.', '..') for x in repo.split('/')):
+            raise ValueError(f'invalid repository: {repo!r}')
+        old = merged.get(repo, (False, False))
+        merged[repo] = (old[0] or clock, old[1] or reconciler)
+    if not merged:
+        raise ValueError('no repositories configured')
+    return merged
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--repo', action='append', default=[])
+    p.add_argument('--repos-file')
+    p.add_argument('--dry-run', action='store_true')
+    p.add_argument('--force', action='store_true')
+    p.add_argument('--no-cadence', action='store_true')
+    p.add_argument('--no-sweep', action='store_true')
+    args = p.parse_args()
+    try:
+        repos = repositories(args)
+    except (ValueError, OSError, tomllib.TOMLDecodeError) as exc:
+        p.error(str(exc))
+    failed = False
+    for repo, (clock, reconciler) in repos.items():
+        for enabled, func in ((clock and not args.no_cadence, lambda: cadence(repo, args.dry_run, args.force)),
+                              (reconciler and not args.no_sweep, lambda: sweep(repo, args.dry_run))):
+            if enabled:
+                try:
+                    func()
+                except (APIError, ValueError, KeyError, TypeError) as exc:
+                    print(f'{repo}: {exc}', file=sys.stderr)
+                    failed = True
+    return int(failed)
+
+
+if __name__ == '__main__':
+    sys.exit(main())
