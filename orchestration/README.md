@@ -55,6 +55,8 @@ Every event-chaining workflow resolves credentials automatically in priority ord
 
 Pass `runs_on` as a JSON array string (default `'["self-hosted", "shipyard"]'`). A single repo-level runner labeled `shipyard` handles all roles for a low-volume repo (2 runners per repo allow concurrent implementation + review/triage), or an org can pass role-specific pools (e.g. `'["self-hosted", "org-agent"]'`).
 
+See [`runner/README.md`](runner/README.md) for the runner environment contract (required tools, environment variables, and the reference disposable JIT image).
+
 Optional runner `.env` variables:
 * `LANE_DIR` — persistent workspace directory for reused repo clones (defaults to `$RUNNER_TEMP/shipyard-lane`).
 * `MODELS_TOML` — path to `models.toml` (auto-discovered at `$LANE_DIR/../../cache/models.toml` or `~/.config/shipyard/models.toml`).
