@@ -161,20 +161,20 @@ class DoneParentPingPongTests(unittest.TestCase):
     def test_get_closed_sub_issue_max_ts_fails_closed_and_includes_cross_repo(self):
         gcache = ceo.GraphCache({}, is_public=False)
         # API error (None) -> fail-closed None
-        with mock.patch.object(ceo, "REPO", "faberlang/radix"), mock.patch.object(ceo, "gh_json", return_value=None):
+        with mock.patch.object(ceo, "REPO", "example/app"), mock.patch.object(ceo, "gh_json", return_value=None):
             self.assertIsNone(gcache.get_closed_sub_issue_max_ts(10))
 
         # Missing closed_at -> fail-closed None
-        with mock.patch.object(ceo, "REPO", "faberlang/radix"), \
+        with mock.patch.object(ceo, "REPO", "example/app"), \
              mock.patch.object(ceo, "gh_json", return_value=[{"state": "closed", "closed_at": None}]):
             self.assertIsNone(gcache.get_closed_sub_issue_max_ts(11))
 
         # Cross-repo sub-issue closing later IS counted
         subs = [
-            {"state": "closed", "closed_at": "2026-12-05T08:00:00Z", "repository_url": "https://api.github.com/repos/faberlang/radix"},
-            {"state": "closed", "closed_at": "2026-12-05T11:00:00Z", "repository_url": "https://api.github.com/repos/faberlang/gradus"},
+            {"state": "closed", "closed_at": "2026-12-05T08:00:00Z", "repository_url": "https://api.github.com/repos/example/app"},
+            {"state": "closed", "closed_at": "2026-12-05T11:00:00Z", "repository_url": "https://api.github.com/repos/example/lib"},
         ]
-        with mock.patch.object(ceo, "REPO", "faberlang/radix"), mock.patch.object(ceo, "gh_json", return_value=subs):
+        with mock.patch.object(ceo, "REPO", "example/app"), mock.patch.object(ceo, "gh_json", return_value=subs):
             ts = gcache.get_closed_sub_issue_max_ts(12)
         self.assertEqual(ts, ceo._parse_iso_ts("2026-12-05T11:00:00Z"))
 
@@ -229,7 +229,7 @@ class StuckPrRetryTests(unittest.TestCase):
                 return pr_comments if "page=1" in args[1] else []
             return None
 
-        with mock.patch.object(ceo, "REPO", "faberlang/gradus"), \
+        with mock.patch.object(ceo, "REPO", "example/lib"), \
              mock.patch.object(ceo, "gh_json", side_effect=fake_gh_json), \
              mock.patch.object(ceo, "_fetch_pr_rest", side_effect=[pr_unknown, pr_resolved]) as view, \
              mock.patch.object(ceo, "has_write_access", return_value=False):
@@ -382,7 +382,7 @@ class StalledTriageAndReopenTests(unittest.TestCase):
             events.append(("add", n, list(lbs)))
             return list(lbs)
 
-        with mock.patch.object(ceo, "REPO", "faberlang/radix"), \
+        with mock.patch.object(ceo, "REPO", "example/app"), \
              mock.patch.object(ceo, "gh_json", return_value=closed_iss), \
              mock.patch.object(ceo, "gh", side_effect=fake_gh), \
              mock.patch.object(ceo, "delete_label", side_effect=fake_del), \
@@ -521,6 +521,53 @@ class ScheduledCeoTests(unittest.TestCase):
             model.assert_called_once()
             self.assertIn('ceo-report status:noop', repr(gh.call_args_list))
             self.assertIn('state=closed', repr(gh.call_args_list))
+
+    def test_ceo_prompt_with_and_without_repo_addendum(self):
+        import json
+        import subprocess
+        import tempfile
+        issue = _issue(10, ['ceo-report'], body='<!-- ceo-timer -->')
+        def api(*args, **kwargs):
+            if '--slurp' in args:
+                return [[]]
+            if args == ('api', 'repos/o/r'):
+                return {'private': True}
+            if args[:2] == ('api', 'repos/o/r/issues'):
+                return {'number': 10}
+            return issue
+        state = _base_state({})
+        state.update(graph_cache=None, done_parents=[], actionable_ready=[], special_epics=[],
+                     blocked_pick=[], by_num={}, busy_issues=set())
+        for addendum in ('', 'CEO repository guidance'):
+            with self.subTest(addendum=addendum), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                if addendum:
+                    cfg = root / '.github/shipyard/config.toml'
+                    cfg.parent.mkdir(parents=True)
+                    cfg.write_text('[prompts]\nceo = "CEO repository guidance"\n')
+                captured = []
+                def run(args, **kwargs):
+                    captured.append(Path(args[-3]).read_text())
+                    Path(args[-1]).write_text(json.dumps({'decision': 'noop'}))
+                    return subprocess.CompletedProcess(args, 0, stdout='', stderr='')
+                with mock.patch.object(ceo, 'REPO', 'o/r'), mock.patch.object(ceo, 'ISSUE', 0), \
+                     mock.patch.object(ceo, 'EVENT_NAME', 'workflow_dispatch'), \
+                     mock.patch.object(ceo, 'gh_json', side_effect=api), mock.patch.object(ceo, 'gh'), \
+                     mock.patch.object(ceo, 'evaluate_fail_fast', return_value=None), \
+                     mock.patch.object(ceo, 'collect_repo_state', return_value=state), \
+                     mock.patch.object(ceo, 'filter_unaudited_done_parents', return_value=([], [], set())), \
+                     mock.patch.object(ceo, 'attach_special_notes'), mock.patch.object(ceo, 'find_human_blocked_picks', return_value=[]), \
+                     mock.patch.object(ceo, 'sync_special_progress_comments'), \
+                     mock.patch.object(ceo.prompts.config, 'find_repo_root', return_value=root), \
+                     mock.patch.object(ceo.subprocess, 'check_output', return_value='abc'), \
+                     mock.patch.object(ceo.subprocess, 'run', side_effect=run), \
+                     mock.patch.dict('os.environ', {'TELEMETRY_JSON': ''}):
+                    self.assertEqual(ceo.main(), 0)
+                prompt = captured[0]
+                self.assertIn('triage role', prompt)
+                self.assertIn('pick pipeline', prompt)
+                self.assertNotIn('ianzepp', prompt)
+                self.assertEqual(prompt.count('CEO repository guidance'), int(bool(addendum)))
 
 
 if __name__ == "__main__":

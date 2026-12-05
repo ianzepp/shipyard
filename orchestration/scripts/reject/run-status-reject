@@ -388,7 +388,7 @@ You have read-only tools (`read`, `grep`, `find`, `ls`) in `{REPO}` at `main` (`
 
 # Your mandate
 1. Read the agent's rejection note and inspect the live tree at `{sha}` to determine whether the rejection was **justified** or a **premature punt**.
-2. Check every item in the issue body's `Done when` section against agent-lane prohibitions (`cargo build -p faber`, `cargo test -p faber`, running `faber` CLI integration tests, whole-workspace `cargo test`/`clippy`/`cargo doc`, benchmarks/timing/speedup gates, MIR interpreter `--device interpreter`/`-c`/REPL, physical GPU/CUDA/Metal execution in-lane; CPU `clif-jit` corpus cases verifiable via `after_merge` are legal).
+2. Check every item in the issue body's `Done when` section against the actual capabilities and configured restrictions of the agent lane, including whether approved verification can occur after merge.
    - List any unexecutable `Done when` items in `illegal_done_when` (`replacement: ""` to remove, or the legal remainder only for compound bullets).
 3. Choose the binding `outcome`:
    - `close-completed`: all legal remaining requirements are already landed on `main` (cite concrete landing SHAs in `summary`).

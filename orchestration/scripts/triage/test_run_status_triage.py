@@ -20,10 +20,10 @@ def load_module(name: str, filename: str):
 
 class TriageScrubIllegalDoneWhenTests(unittest.TestCase):
     def setUp(self):
-        os.environ.setdefault("REPO", "faberlang/radix")
+        os.environ.setdefault("REPO", "example/app")
         os.environ.setdefault("ISSUE", "10115")
         os.environ.setdefault("RUN_ID", "99999")
-        os.environ.setdefault("RUN_URL", "https://github.com/faberlang/radix/actions/runs/99999")
+        os.environ.setdefault("RUN_URL", "https://github.com/example/app/actions/runs/99999")
         self.mod = load_module("run_status_triage_mod", "run-status-triage")
 
     def test_schema_is_valid_json_and_requires_illegal_done_when(self):
@@ -290,9 +290,9 @@ class TriageScrubIllegalDoneWhenTests(unittest.TestCase):
     def test_open_followup_pr_guard_defers_triage_and_strips_label(self):
         from unittest import mock
 
-        self.mod.REPO = "faberlang/radix"
+        self.mod.REPO = "example/app"
         self.mod.ISSUE = 10391
-        self.mod.ACTOR = "faber-romanus-agents[bot]"
+        self.mod.ACTOR = "shipyard-bot[bot]"
         self.mod.EVENT_NAME = "issues"
         calls = []
         issue_obj = {
@@ -300,18 +300,18 @@ class TriageScrubIllegalDoneWhenTests(unittest.TestCase):
             "body": "Follow-up surfaced by `pr-review` on #10389.\n\n<!-- pr-followup pr:10389 key:abcdef1234 -->\n",
             "labels": [{"name": "status:triage"}],
             "sub_issues_summary": {"total": 0, "completed": 0},
-            "user": {"login": "faber-romanus-agents[bot]"}, "author_association": "NONE",
+            "user": {"login": "shipyard-bot[bot]"}, "author_association": "NONE",
         }
 
         def fake_gh(*args, check=True, inp=None):
             calls.append(args)
-            if args == ("api", "repos/faberlang/radix"):
+            if args == ("api", "repos/example/app"):
                 return json.dumps({"private": True})
-            if args == ("api", "repos/faberlang/radix/issues/10391"):
+            if args == ("api", "repos/example/app/issues/10391"):
                 return json.dumps(issue_obj)
-            if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/pulls?state=open&per_page=100"):
+            if args == ("api", "--paginate", "--slurp", "repos/example/app/pulls?state=open&per_page=100"):
                 return json.dumps([[]])
-            if args == ("api", "repos/faberlang/radix/pulls/10389"):
+            if args == ("api", "repos/example/app/pulls/10389"):
                 return json.dumps({"number": 10389, "state": "open"})
             return "{}"
 
