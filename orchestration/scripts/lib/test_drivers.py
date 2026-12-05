@@ -143,6 +143,26 @@ sys.exit(int(os.environ.get('STUB_RC', '0')))
         self.assertIn('hello', result.stdout)
 
 class RunDriverTest(unittest.TestCase):
+    def test_four_tier_configuration_resolves_t3(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = root / 'models.toml'
+            cfg.write_text('[providers.p]\ndriver="command"\ncommand=["true"]\n'
+                           '[[models]]\ntier="t0"\nprovider="p"\nmodel="m0"\n'
+                           '[[models]]\ntier="t1"\nprovider="p"\nmodel="m1"\n'
+                           '[[models]]\ntier="t2"\nprovider="p"\nmodel="m2"\n'
+                           '[[models]]\ntier="t3"\nprovider="p"\nmodel="m3"\n')
+            env = dict(os.environ, MODELS_TOML=str(cfg), REPO_DIR=str(root))
+            env.pop('GITHUB_EVENT_NAME', None)
+            env.pop('SHIPYARD_TRUSTED_REF', None)
+            script = Path(__file__).resolve().parents[1] / 'agent/run-driver'
+            snapshot = root / 'snapshot'
+            result = subprocess.run([sys.executable, str(script), '--resolve', 't3', str(snapshot)],
+                                    env=env, check=True, capture_output=True, text=True)
+            self.assertEqual(json.loads(snapshot.read_text())['candidate']['model'], 'm3')
+            self.assertIn("PI_MODEL=p/m3", result.stdout)
+
     def test_implementer_writes_events_and_uses_frozen_configuration(self):
         import subprocess
         with tempfile.TemporaryDirectory() as td:

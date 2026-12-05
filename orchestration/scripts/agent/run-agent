@@ -349,7 +349,7 @@ drop_strays() {
   say "dropped changes outside the issue's scope: $(sort -u "$RUNNER_TEMP/dropped-$ISSUE.txt" | tr '\n' ' ')"
 }
 
-# Resolve model, reasoning, and budget from models.toml by tier (t0/t1/t2) or legacy lane name.
+# Resolve model, reasoning, and budget from models.toml by configured tier or legacy lane name.
 PI_MODEL=""; PI_THINKING=""; FORMAT=pi-json
 BRIEF=$RUNNER_TEMP/brief-$ISSUE.md
 RESOLVED=$(python3 "$HERE/run-driver" --resolve "$AGENT" "$RUNNER_TEMP/driver-$ISSUE.json") || { status "failed" "**Failed:** no model resolved for agent:$AGENT"; exit 1; }

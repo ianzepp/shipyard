@@ -59,7 +59,8 @@ class ConfigTest(unittest.TestCase):
         for bad in (0, -1, True, 1.5, "4", None):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 config.max_concurrent_prs(cfg={"repo": {"max_concurrent_prs": bad}})
-        for bad in ("t3", "", None, 1):
+        self.assertEqual(config.default_pick_tier(cfg={"repo": {"default_tier": "t3"}}), "t3")
+        for bad in ("t4", "", None, 1):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 config.default_pick_tier(cfg={"repo": {"default_tier": bad}})
 

@@ -1,6 +1,6 @@
 import unittest
 
-from models import ProviderConfig, build_provider_env, parse_llm_env, resolve_candidates
+from models import ProviderConfig, build_provider_env, configured_tiers, legacy_model, legacy_tier, parse_llm_env, resolve_candidates
 
 
 class ModelsTest(unittest.TestCase):
@@ -43,6 +43,9 @@ class ModelsTest(unittest.TestCase):
         self.assertEqual(candidates[0].budget_s, 240)
         self.assertEqual([c.budget_s for c in resolve_candidates(cfg, role='review')], [180, 180])
         self.assertEqual(resolve_candidates(cfg, role='plan')[0].route, 'custom')
+        self.assertEqual(configured_tiers(cfg), ['t1'])
+        self.assertEqual(legacy_model('luna-go'), ('opencode-go', 'gpt-6-luna'))
+        self.assertEqual(legacy_tier('luna-go'), 't2')
         self.assertEqual(resolve_candidates({}, legacy_name='luna-go')[0].route, 'opencode-go-luna')
         with self.assertRaisesRegex(ValueError, 'invalid driver'):
             resolve_candidates({'providers': {'p': {'driver': 'wrong'}}}, tier='t1')

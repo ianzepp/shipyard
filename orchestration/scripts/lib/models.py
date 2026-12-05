@@ -86,6 +86,24 @@ _LEGACY = {
 }
 
 
+def configured_tiers(cfg: dict) -> list[str]:
+    """Return every tier named by a model row, ordered highest to lowest."""
+    return sorted({row["tier"] for row in cfg.get("models", [])
+                   if isinstance(row, dict) and isinstance(row.get("tier"), str) and row["tier"]})
+
+
+def legacy_model(name: str) -> tuple[str, str]:
+    if name not in _LEGACY:
+        raise ValueError(f"unknown legacy lane {name!r}")
+    return _LEGACY[name][0], _LEGACY[name][2]
+
+
+def legacy_tier(name: str) -> str:
+    if name not in _LEGACY:
+        raise ValueError(f"unknown legacy lane {name!r}")
+    return _LEGACY[name][5]
+
+
 def resolve_candidates(cfg: dict, *, role: str | None = None, tier: str | None = None,
                        legacy_name: str | None = None) -> list[ModelCandidate]:
     providers = _providers(cfg)
@@ -127,8 +145,8 @@ def resolve_candidates(cfg: dict, *, role: str | None = None, tier: str | None =
     if legacy_name:
         if legacy_name not in _LEGACY:
             raise ValueError(f"unknown legacy lane {legacy_name!r}")
-        name, route, model, reasoning, budget, legacy_tier = _LEGACY[legacy_name]
-        matches = [r for r in rows("models", "tier", legacy_tier)
+        name, route, model, reasoning, budget, lane_tier = _LEGACY[legacy_name]
+        matches = [r for r in rows("models", "tier", lane_tier)
                    if r.get("provider") == name and r.get("model") == model]
         row = {"provider": name, "route": route, "model": model,
                "reasoning": reasoning, "budget_min": budget}

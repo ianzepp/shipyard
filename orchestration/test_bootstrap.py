@@ -245,7 +245,7 @@ class ModelsStarterTests(unittest.TestCase):
                     cfg = tomllib.load(f)
                 providers = models._providers(cfg)
                 self.assertEqual({p.driver for p in providers.values()}, {"pi", "claude", "command"})
-                for tier in ("t0", "t1", "t2"):
+                for tier in ("t0", "t1", "t2", "t3"):
                     self.assertEqual(models.resolve_candidates(cfg, tier=tier)[0].provider, "gateway")
                 for role in ("triage", "plan"):
                     models.resolve_candidates(cfg, role=role)
@@ -296,6 +296,12 @@ class ModelsStarterTests(unittest.TestCase):
 
 
 class LabelsTests(unittest.TestCase):
+    def test_agent_tiers_include_t3(self):
+        with (HERE / "labels.toml").open("rb") as source:
+            labels = tomllib.load(source)["labels"]
+        self.assertEqual({label["name"] for label in labels if label["name"].startswith("agent:t")},
+                         {"agent:t0", "agent:t1", "agent:t2", "agent:t3"})
+
     def test_auditor_label(self):
         with (HERE / "labels.toml").open("rb") as source:
             labels = tomllib.load(source)["labels"]

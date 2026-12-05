@@ -58,7 +58,7 @@ STRIP_EXACT = {
     "blocked-on",
     "audited",
 }
-KEEP_AGENT_TIERS = {"agent:t0", "agent:t1", "agent:t2"}
+KEEP_AGENT_TIERS = {"agent:t0", "agent:t1", "agent:t2", "agent:t3"}
 HOLD_LABELS = {HUMAN_LABEL, "status:parked"}
 ACTIVE_WORKFLOW_LABELS = {
     "status:pick",
@@ -184,7 +184,7 @@ def select_replacement_labels(orig_labels: list[str]) -> list[str]:
 
     When `needs:human` (or legacy `needs-human`) or `status:parked` is present, strip active
     workflow/dispatch labels so holding gates cannot be bypassed or cause a status-pick thrash loop.
-    Concrete `agent:*` model pins are stripped while tier labels (`agent:t0`/`t1`/`t2`) are kept.
+    Concrete `agent:*` model pins are stripped while tier labels (`agent:t0`/`t1`/`t2`/`t3`) are kept.
     """
     normalized = [HUMAN_LABEL if raw == "needs-human" else raw for raw in orig_labels]
     held = bool(HOLD_LABELS.intersection(normalized))

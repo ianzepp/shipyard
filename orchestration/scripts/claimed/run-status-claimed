@@ -25,6 +25,7 @@ from urllib.parse import quote
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import config as shipyard_config
 import gh_tokens
+import models
 
 GATE_LABEL, GATE_RULED_LABEL = shipyard_config.gate_labels()
 GATE_LABEL = GATE_LABEL or "language"
@@ -65,15 +66,7 @@ MODEL_TO_AGENT = {
     ("opencode-go", "deepseek-v4.1-flash"): "default",
 }
 CONCRETE_AGENTS = ("default", "glm-5.3-flash", "glm-5.3", "terra", "luna", "luna-go", "deepseek-flash")
-CONCRETE_TIER = {
-    "default": "t2",
-    "glm-5.3-flash": "t2",
-    "deepseek-flash": "t2",
-    "luna": "t2",
-    "luna-go": "t2",
-    "glm-5.3": "t1",
-    "terra": "t1",
-}
+DEFAULT_TIERS = ("t0", "t1", "t2", "t3")
 _PERM_CACHE: dict[str, bool] = {}
 
 
@@ -191,7 +184,14 @@ def active_runs_in_repo() -> tuple[set[int], dict[str, int], dict[tuple[str, str
     for m in sorted(cfg.get("models", []), key=lambda x: x.get("order", 99)):
         if m.get("enabled", True) and provs.get(m["provider"], {}).get("enabled", True) and m.get("tier") and m["tier"] not in tier_primary:
             tier_primary[m["tier"]] = (m["provider"], m["model"])
-    agent_to_pm = {v: k for k, v in MODEL_TO_AGENT.items()}
+    agent_to_pm = {}
+    for ag in CONCRETE_AGENTS:
+        try:
+            agent_to_pm[ag] = models.legacy_model(ag)
+        except ValueError:
+            pass
+    model_tiers = {(m["provider"], m["model"]): m["tier"] for m in cfg.get("models", [])
+                   if m.get("provider") and m.get("model") and m.get("tier")}
 
     agent_yml_issues: set[int] = set()
     prov_busy: dict[str, int] = {}
@@ -224,7 +224,7 @@ def active_runs_in_repo() -> tuple[set[int], dict[str, int], dict[tuple[str, str
             elif ag in agent_to_pm:
                 p, mod = agent_to_pm[ag]
                 prov_busy[p] = prov_busy.get(p, 0) + 1
-                t_guess = "t2" if mod in ("glm-5.3-flash", "deepseek-v4.1-flash") else ("t1" if mod in ("gpt-6.1-terra", "glm-5.3") else None)
+                t_guess = model_tiers.get((p, mod))
                 if t_guess:
                     tm_busy[(t_guess, p, mod)] = tm_busy.get((t_guess, p, mod), 0) + 1
     return agent_yml_issues, prov_busy, tm_busy
@@ -237,8 +237,8 @@ def explicit_concrete_agent(labels: set[str]) -> str | None:
     return None
 
 
-def issue_tier(labels: set[str]) -> str:
-    for t in ("t0", "t1", "t2"):
+def issue_tier(labels: set[str], tiers: list[str] | tuple[str, ...] = DEFAULT_TIERS) -> str:
+    for t in tiers:
         if f"agent:{t}" in labels:
             return t
     if labels & {"priority:p0", "priority:p1", "remediate:p0", "remediate:p1"}:
@@ -248,6 +248,20 @@ def issue_tier(labels: set[str]) -> str:
     if labels & {"rsi", "split", GATE_RULED_LABEL}:
         return "t1"
     return "t2"
+
+
+def concrete_tier(cfg: dict, agent: str) -> str | None:
+    try:
+        provider, model = models.legacy_model(agent)
+    except ValueError:
+        return None
+    for row in sorted(cfg.get("models", []), key=lambda r: r.get("order", 99)):
+        if row.get("provider") == provider and row.get("model") == model and row.get("tier"):
+            return row["tier"]
+    try:
+        return models.legacy_tier(agent)
+    except ValueError:
+        return None
 
 
 def select_agent_arg(cfg: dict, tier: str, prov_busy: dict[str, int], tm_busy: dict[tuple[str, str, str], int]) -> str:
@@ -334,8 +348,10 @@ def main() -> int:
         return 0
 
     concrete = explicit_concrete_agent(existing)
-    explicit_tier = next((t for t in ("t0", "t1", "t2") if f"agent:{t}" in existing), None)
-    tier = CONCRETE_TIER[concrete] if concrete else (explicit_tier or issue_tier(existing))
+    tiers = models.configured_tiers(cfg) or list(DEFAULT_TIERS)
+    explicit_tier = next((t for t in tiers if f"agent:{t}" in existing), None)
+    tier = concrete_tier(cfg, concrete) if concrete else None
+    tier = tier or explicit_tier or issue_tier(existing, tiers)
     if not flows.get(tier, True):
         print(f"{tier} flow is paused in models.toml; releasing status:claimed")
         delete_label(LABEL)
