@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -29,7 +30,7 @@ class FindingTests(unittest.TestCase):
         self.assertEqual(len(selected), 1)
         calls = []
         with patch.object(cso, 'gh', side_effect=lambda *args: calls.append(args)):
-            self.assertEqual(0, cso.file_findings(selected, True, True))
+            self.assertEqual([], cso.file_findings(selected, True, True))
         self.assertEqual(len(calls), 1)
         self.assertIn('labels[]=priority:p1', calls[0])
         self.assertIn('labels[]=status:triage', calls[0])
@@ -52,11 +53,11 @@ class FindingTests(unittest.TestCase):
     def test_public_advisory_and_redaction(self):
         calls = []
         with patch.object(cso, 'gh', side_effect=lambda *args: calls.append(args)):
-            self.assertEqual(0, cso.file_findings([(self.key, self.f)], False, False))
+            self.assertEqual([], cso.file_findings([(self.key, self.f)], False, False))
         self.assertIn('security-advisories', calls[0][3])
         self.assertFalse(any('/issues' in x for x in calls[0]))
         with patch.object(cso, 'gh', side_effect=RuntimeError('permission denied')) as gh:
-            self.assertEqual(1, cso.file_findings([(self.key, self.f)], False, False))
+            self.assertEqual([(self.key, self.f)], cso.file_findings([(self.key, self.f)], False, False))
         self.assertEqual(1, gh.call_count)
 
     def test_public_low_severity_is_also_private(self):
@@ -105,8 +106,10 @@ class FindingTests(unittest.TestCase):
 
 
 class RunnerTests(unittest.TestCase):
-    def run_case(self, private, advisory_fails=False):
+    def run_case(self, private, advisory_fails=False, advisories=(), listing_fails=False, human_pending=False):
         issue = {'state': 'open', 'labels': [{'name': 'needs:cso'}, {'name': 'cso-report'}]}
+        if human_pending:
+            issue['labels'].append({'name': 'needs:human'})
         requests = []
         prompt = []
         def api(path):
@@ -120,6 +123,12 @@ class RunnerTests(unittest.TestCase):
             if advisory_fails and 'security-advisories' in ' '.join(args):
                 raise RuntimeError('403')
             return '{}'
+        def pages(path):
+            if 'security-advisories' in path:
+                if listing_fails:
+                    raise RuntimeError('403')
+                return advisories
+            return []
         def run(args, **kwargs):
             self.assertNotIn('GH_TOKEN', kwargs['env'])
             prompt.append(Path(args[-3]).read_text())
@@ -129,7 +138,8 @@ class RunnerTests(unittest.TestCase):
         cfg = {'accepted_risks': ['risk to ignore'], 'min_severity': 'medium'}
         with patch.object(cso, 'REPO', 'owner/repo'), patch.object(cso, 'ISSUE', '1'), \
              patch.object(cso, 'TOOLS', tools), patch.object(cso, 'api', side_effect=api), \
-             patch.object(cso, 'pages', return_value=[]), patch.object(cso, 'gh', side_effect=gh), \
+             patch.object(cso, 'pages', side_effect=pages), patch.object(cso, 'gh', side_effect=gh), \
+             patch.object(cso, 'save_pending', return_value='finding-test.json') as save_pending, \
              patch.object(cso, 'main_config', return_value={'cso': cfg}), patch.object(cso, 'git', return_value='a' * 40), \
              patch.object(cso.prompts, 'compose_role_overlay', return_value='overlay') as overlay, \
              patch.object(cso.subprocess, 'run', side_effect=run), \
@@ -138,7 +148,35 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual('main', overlay.call_args.kwargs['from_ref'])
         self.assertIn('risk to ignore', prompt[0])
         self.assertIn('overlay', prompt[0])
+        self.saved = save_pending.call_args.args[0] if save_pending.called else []
         return requests
+
+    def test_pending_file_is_private_and_retains_details(self):
+        with tempfile.TemporaryDirectory() as home, patch.object(cso.Path, 'home', return_value=Path(home)):
+            name = cso.save_pending([('key', finding())])
+            path = Path(home) / '.shipyard' / 'cso-pending' / name
+            self.assertEqual(0o600, path.stat().st_mode & 0o777)
+            self.assertEqual(0o700, path.parent.stat().st_mode & 0o777)
+            self.assertEqual(finding(), json.loads(path.read_text())['findings'][0][1])
+            path.parent.chmod(0o755)
+            with self.assertRaises(RuntimeError):
+                cso.save_pending([('key', finding())])
+
+    def test_advisory_dedup_and_closed_advisories(self):
+        marker = '<!-- cso-finding key:' + cso.finding_key(finding()) + ' -->'
+        for state in ('draft', 'triage'):
+            calls = self.run_case(False, advisories=[{'state': state, 'description': marker}])
+            self.assertFalse(any('security-advisories' in ' '.join(c) for c in calls))
+        calls = self.run_case(False, advisories=[{'state': 'closed', 'description': marker}])
+        self.assertTrue(any('security-advisories' in ' '.join(c) for c in calls))
+
+    def test_unavailable_advisory_listing_fails_closed(self):
+        calls = self.run_case(False, listing_fails=True)
+        text = repr(calls)
+        self.assertNotIn('security-advisories', text)
+        self.assertNotIn('state=closed', text)
+        self.assertIn('needs:human', text)
+        self.assertEqual(finding(), self.saved[0][1])
 
     def test_public_rejects_untrusted_trigger(self):
         def api(path):
@@ -163,7 +201,13 @@ class RunnerTests(unittest.TestCase):
         self.assertNotIn('src/app.py', text)
         self.assertIn('needs:human', text)
         self.assertIn('cso-report sha:', text)
-        self.assertIn('state=closed', text)
+        self.assertNotIn('state=closed', text)
+        self.assertIn('finding-test.json', text)
+        self.assertEqual(finding(), self.saved[0][1])
+
+    def test_existing_human_request_is_not_closed_on_rerun(self):
+        calls = self.run_case(False, human_pending=True)
+        self.assertNotIn('state=closed', repr(calls))
 
     def test_public_success_only_advisory_contains_details(self):
         calls = self.run_case(False)

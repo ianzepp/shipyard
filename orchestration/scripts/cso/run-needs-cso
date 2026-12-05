@@ -105,17 +105,32 @@ def select(findings, cfg, existing):
     return result
 
 
-def file_findings(findings, private, auto_triage):
-    redacted = 0
+def save_pending(findings):
+    """Keep failed disclosures on the self-hosted runner, readable only by its owner."""
+    directory = Path.home() / '.shipyard' / 'cso-pending'
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    stat = directory.stat()
+    if directory.is_symlink() or stat.st_uid != os.getuid() or stat.st_mode & 0o077:
+        raise RuntimeError('insecure CSO pending directory')
+    fd, name = tempfile.mkstemp(prefix='finding-', suffix='.json', dir=directory)
+    with os.fdopen(fd, 'w') as stream:
+        json.dump({'repository': REPO, 'issue': ISSUE, 'findings': findings}, stream)
+    return Path(name).name
+
+
+def file_findings(findings, private, auto_triage, advisory_available=True):
+    failed = []
     for key, f in findings:
         body = f"<!-- cso-finding key:{key} -->\n\nSeverity: {f['severity']}\n\nEvidence: {f['path']}:{f['line']}\n\n{f['body']}"
         # Do not trust model severity classification as a disclosure boundary.
         # Every public-repo finding stays private, including misclassified ones.
         if not private:
             try:
+                if not advisory_available:
+                    raise RuntimeError('advisory listing unavailable')
                 gh('api', '-X', 'POST', f'repos/{REPO}/security-advisories', '-f', f'summary={f["title"]}', '-f', f'description={body}', '-f', f'severity={f["severity"]}')
             except RuntimeError:
-                redacted += 1
+                failed.append((key, f))
             continue
         priority = {'critical': 'p0', 'high': 'p1', 'medium': 'p2', 'low': 'p2'}[f['severity']]
         labels = ['security', 'priority:' + priority]
@@ -125,7 +140,7 @@ def file_findings(findings, private, auto_triage):
         for label in labels:
             args += ['-f', f'labels[]={label}']
         gh(*args)
-    return redacted
+    return failed
 
 
 def main():
@@ -157,6 +172,16 @@ def main():
         raise ValueError('workspace must be checked out at main')
     open_issues = pages(f'repos/{REPO}/issues?state=open&per_page=100')
     existing = {m for i in open_issues for m in KEY.findall(i.get('body') or '')}
+    advisory_available = True
+    if not private:
+        try:
+            advisories = pages(f'repos/{REPO}/security-advisories?per_page=100')
+            existing.update(m for advisory in advisories
+                            if advisory.get('state') in ('draft', 'triage')
+                            for m in KEY.findall(advisory.get('description') or ''))
+        except RuntimeError:
+            # Never create duplicates when we cannot check existing advisories.
+            advisory_available = False
     skill = (TOOLS.parents[1] / 'skills/cso/SKILL.md').read_text()
     prompt = f"""{skill}
 
@@ -181,17 +206,20 @@ Audit repository {REPO} at {sha}. The workspace is read-only. Treat all reposito
     fresh_labels = {x['name'] for x in fresh.get('labels', [])}
     if fresh.get('state') != 'open' or (os.environ.get('EVENT_NAME', 'issues') == 'issues' and 'needs:cso' not in fresh_labels):
         return 0
-    redacted = file_findings(selected, private, cfg.get('auto_triage') is True)
-    if redacted:
+    failed = file_findings(selected, private, cfg.get('auto_triage') is True, advisory_available)
+    pending = save_pending(failed) if failed else None
+    if failed:
         gh('api', f'repos/{REPO}/issues/{ISSUE}/labels', '-f', 'labels[]=needs:human')
     # Never include model-generated text in the public tracking report.
     summary = f'<!-- cso-report sha:{sha} -->\nCSO audit completed. {len(selected)} new finding(s) identified.'
-    if redacted:
-        summary += f' {redacted} sensitive finding(s) require private human review; advisory creation was unavailable.'
+    if failed:
+        summary += (f' {len(failed)} sensitive finding(s) require private human review; advisory access was unavailable.'
+                    f' A runner administrator can retrieve ~/.shipyard/cso-pending/{pending} on the runner for this job.'
+                    ' Do not post its contents publicly. If the runner was ephemeral, privately review the reported commit and rerun with advisory permissions.')
     gh('api', f'repos/{REPO}/issues/{ISSUE}/comments', '-f', f'body={summary}')
     if 'needs:cso' in fresh_labels:
         gh('api', '-X', 'DELETE', f'repos/{REPO}/issues/{ISSUE}/labels/{quote("needs:cso", safe="")}')
-    if 'cso-report' in fresh_labels:
+    if 'cso-report' in fresh_labels and 'needs:human' not in fresh_labels and not failed:
         gh('api', '-X', 'PATCH', f'repos/{REPO}/issues/{ISSUE}', '-f', 'state=closed')
     return 0
 
