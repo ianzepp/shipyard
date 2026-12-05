@@ -3,6 +3,7 @@
 import os
 import json
 import dataclasses
+import re
 import signal
 import shlex
 import subprocess
@@ -13,21 +14,95 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
 import drivers
 import models
 
+# Exit codes of a gtimeout kill (124 = timeout, 137 = -k SIGKILL, 143 = SIGTERM).
+KILL_EXIT_CODES = {124, 137, 143}
+USAGE_LIMIT_RE = re.compile(
+    r'usage_limit_reached|usage limit has been reached|"code"\s*:\s*"?1308"?|Usage limit reached for',
+    re.I,
+)
+
 
 def resolve(lane):
     ref = os.environ.get('SHIPYARD_TRUSTED_REF') or ('origin/main' if os.environ.get('GITHUB_EVENT_NAME') == 'pull_request' else None)
     cfg = drivers.load_config(trusted_ref=ref)
     kw = {'tier': lane} if lane in ('t0', 't1', 't2') else {'legacy_name': lane}
-    return models.resolve_candidates(cfg, **kw)[0], ref
+    return models.resolve_candidates(cfg, **kw), ref
+
+
+def candidate_from(row):
+    row = dict(row)
+    row['provider_cfg'] = models.ProviderConfig(**row['provider_cfg'])
+    return models.ModelCandidate(**row)
+
+
+def usage_limit_hit(candidate, text):
+    return bool(USAGE_LIMIT_RE.search(text)
+                or any(re.search(pattern, text, re.I) for pattern in candidate.provider_cfg.usage_limit))
+
+
+def stream_sink(out, errors):
+    """Forward pi events, tracking the last model call's error for fallback decisions."""
+    def sink(line):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            event = None
+        if isinstance(event, dict) and event.get('type') == 'message_end':
+            message = event.get('message') or {}
+            if message.get('stopReason') == 'error':
+                errors[:] = [str(message.get('errorMessage') or 'unknown provider error')]
+            elif message.get('role') == 'assistant':
+                errors.clear()
+        out.write(line)
+        out.flush()
+    return sink
+
+
+def run_candidates(candidates, prompt, trusted, events):
+    """Run candidates in order, falling back on a usage limit or driver failure.
+
+    Returns (index of the candidate that ran last, exit code, fallback_used).
+    """
+    fallback_used = False
+    for index, candidate in enumerate(candidates):
+        model = candidate.route + '/' + candidate.model
+        has_fallback = index + 1 < len(candidates)
+        print(f"run-driver: candidate [{index + 1}/{len(candidates)}] -> {model}", file=sys.stderr)
+        errors = []
+        try:
+            result = drivers.run(candidate, prompt, mode='implement', role=os.environ.get('PI_TIER', ''),
+                                 trusted=trusted, event_sink=stream_sink(events.stdin, errors))
+        except (OSError, ValueError) as exc:
+            result = subprocess.CompletedProcess([], 1, '', f"run-driver: driver launch/configuration failed: {exc}\n")
+        if result.stderr:
+            print(result.stderr, file=sys.stderr, end='')
+        failed = result.returncode != 0 or bool(errors)
+        if not failed:
+            print(f"run-driver: ran {model} (fallback used: {'yes' if fallback_used else 'no'})", file=sys.stderr)
+            return index, 0, fallback_used
+        if result.returncode in KILL_EXIT_CODES:
+            print(f"run-driver: {model} was killed at its budget; not falling back", file=sys.stderr)
+            return index, result.returncode, fallback_used
+        cause = 'usage limit' if usage_limit_hit(candidate, (result.stderr or '') + '\n' + '\n'.join(errors)) else 'provider/driver error'
+        if not has_fallback:
+            print(f"run-driver: {model} failed ({cause}); no candidate left", file=sys.stderr)
+            return index, result.returncode, fallback_used
+        print(f"run-driver: {model} failed ({cause}); falling back to next candidate", file=sys.stderr)
+        fallback_used = True
+    raise AssertionError('no candidates')
 
 
 def main():
     if sys.argv[1] == '--resolve':
-        c, ref = resolve(sys.argv[2])
+        candidates, ref = resolve(sys.argv[2])
         fd = os.open(sys.argv[3], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, 'w') as f:
-            json.dump({'candidate': dataclasses.asdict(c), 'trusted': bool(ref) or os.environ.get('GITHUB_EVENT_NAME') != 'pull_request'}, f)
+            json.dump({'candidates': [dataclasses.asdict(c) for c in candidates],
+                       'trusted': bool(ref) or os.environ.get('GITHUB_EVENT_NAME') != 'pull_request'}, f)
+        chain = ', '.join(c.route + '/' + c.model for c in candidates)
+        print(f'run-driver: resolved {sys.argv[2]} -> {chain}', file=sys.stderr)
+        c = candidates[0]
         print('PI_MODEL=' + shlex.quote(c.route + '/' + c.model))
         print('PI_THINKING=' + shlex.quote(c.reasoning))
         print('TOML_BUDGET_S=' + str(c.budget_s))
@@ -35,20 +110,18 @@ def main():
     snapshot, prompt, actions, final, usage = sys.argv[1:]
     with open(snapshot) as f:
         data = json.load(f)
-    row = data['candidate']
-    row['provider_cfg'] = models.ProviderConfig(**row['provider_cfg'])
-    c = models.ModelCandidate(**row)
+    candidates = [candidate_from(row) for row in data['candidates']]
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     events = subprocess.Popen([sys.executable, str(Path(__file__).with_name('pi-events')), actions, final, usage],
                               stdin=subprocess.PIPE, text=True,
                               preexec_fn=lambda: signal.signal(signal.SIGTERM, signal.SIG_IGN))
     try:
-        result = drivers.run(c, prompt, mode='implement', role=os.environ.get('PI_TIER', ''),
-                             trusted=data['trusted'],
-                             event_sink=lambda line: (events.stdin.write(line), events.stdin.flush()))
-        if result.stderr:
-            print(result.stderr, file=sys.stderr, end='')
-        return result.returncode
+        index, rc, fallback_used = run_candidates(candidates, prompt, data['trusted'], events)
+        events.stdin.write(json.dumps({'type': 'run_candidates',
+                                       'model': candidates[index].route + '/' + candidates[index].model,
+                                       'fallback_used': fallback_used}) + '\n')
+        events.stdin.flush()
+        return rc
     finally:
         events.stdin.close()
         events.wait()

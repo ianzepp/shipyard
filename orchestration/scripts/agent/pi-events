@@ -101,6 +101,8 @@ def main():
     usage = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "reasoning": 0, "total": 0, "cost_usd": 0.0, "turns": 0}
     provider = ""
     model = ""
+    candidate = ""  # which candidate in the chain actually ran
+    fallback_used = False
     with open(actions_file, "a", buffering=1) as actions:
         for line in sys.stdin:
             try:
@@ -139,6 +141,9 @@ def main():
                 with open(final_file, "w") as out:
                     out.write(text)
                 print("--- the agent's reply ---\n" + text, flush=True)
+            elif kind == "run_candidates":
+                candidate = event.get("model") or candidate
+                fallback_used = bool(event.get("fallback_used"))
     if pending_error:
         with open(final_file + ".error", "w") as out:
             out.write(pending_error + "\n")
@@ -149,6 +154,8 @@ def main():
         f"({provider}/{model}, {dur}s)",
         flush=True,
     )
+    if candidate:
+        print(f"candidate: {candidate} (fallback used: {'yes' if fallback_used else 'no'})", flush=True)
     rec = {
         "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "host": socket.gethostname().split(".")[0],
@@ -157,6 +164,8 @@ def main():
         "tier": os.environ.get("PI_TIER") or "",
         "provider": provider,
         "model": model,
+        "candidate": candidate or (f"{provider}/{model}" if provider or model else ""),
+        "fallback_used": fallback_used,
         "thinking": os.environ.get("PI_THINKING") or "",
         "issue": os.environ.get("ISSUE") or "",
         "pr": os.environ.get("PR") or "",
