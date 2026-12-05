@@ -205,8 +205,6 @@ on:
 
 permissions:
   contents: read
-  issues: write
-  pull-requests: read
   pull-requests: write
   issues: write
 
@@ -382,8 +380,6 @@ on:
 
 permissions:
   contents: read
-  issues: write
-  pull-requests: read
   issues: write
   pull-requests: write
 
