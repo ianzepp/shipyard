@@ -21,7 +21,7 @@ loader.exec_module(bootstrap)
 CORE = {
     "agent.yml", "needs-compact.yml", "needs-cto.yml", "needs-judge.yml",
     "pr-review.yml", "status-claimed.yml", "status-plan.yml", "status-ready.yml",
-    "status-reject.yml", "status-triage.yml",
+    "status-reject.yml", "status-triage.yml", "status-stuck.yml",
 }
 
 
@@ -47,6 +47,10 @@ class RenderCallersTests(unittest.TestCase):
                         self.assertIsNotNone(permissions)
                         self.assertRegex(permissions.group(1), r"(?m)^  issues: write$")
                         self.assertRegex(permissions.group(1), r"(?m)^  pull-requests: (?:read|write)$")
+
+    def test_stuck_caller_matches_checked_in_workflow(self):
+        files = bootstrap.render_callers('["self-hosted", "shipyard"]', "main", include_ceo=False, include_audit=False)
+        self.assertEqual(files["status-stuck.yml"], (HERE.parent / ".github/workflows/status-stuck.yml").read_text())
 
     def test_invalid_runners(self):
         for value in ("not json", "[", '"runner"', '{}', 'null', '["runner", 1]', '[true]', '[null]'):
