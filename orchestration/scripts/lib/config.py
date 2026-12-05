@@ -96,9 +96,9 @@ def parse_interval_seconds(spec: str) -> int:
     return int(match.group(1)) * {"m": 60, "h": 3600, "d": 86400, "w": 604800}[match.group(2)]
 
 
-def scheduled_workflows(repo_root: str | Path | None = None) -> list[dict]:
+def scheduled_workflows(repo_root: str | Path | None = None, *, cfg: dict | None = None) -> list[dict]:
     """Return enabled, validated workflow schedules from repository config."""
-    workflows = load_repo_config(repo_root).get("workflows", {})
+    workflows = (load_repo_config(repo_root) if cfg is None else cfg).get("workflows", {})
     if not isinstance(workflows, dict):
         raise ValueError("workflows must be a table")
     result = []
