@@ -88,7 +88,7 @@ gh api -X PATCH repos/<owner>/<repo> -F delete_branch_on_merge=true
 
 The standard set includes `needs-auditor.yml` and the `needs:auditor` label. Apply the label to a trusted issue describing a PR, code area, search pattern, or issue-research scope (or dispatch the caller with the issue number). The runner supplies bounded read-only snapshots and uses a credential-scrubbed model; it posts a report and closes the issue on success. On model/output failure it removes the label, posts a failure note, and leaves the issue open. Public-repo actors and authors must be trusted. Configure an enabled `auditor` model role or rely on the `pr-audit` → `cto` → `pr-review` fallback; `AUDITOR_ROLE` overrides selection.
 
-Pass `--include-ceo`, `--include-cso`, and/or `--include-audit` to scaffold the optional callers. For CSO, configure an enabled `cso` role in the runner models.toml, then label a tracking issue `needs:cso` (optionally `cso-report`) or dispatch the caller. Configure `[cso]` `min_severity`, `accepted_risks`, and `auto_triage` in `.github/shipyard/config.toml`. Public audits require a `[cso].escrow_certificate` PEM certificate and a securely held private key; encrypted findings are posted to the tracking issue before advisory creation. Public findings go to private advisories; advisory permission failures produce only a redacted `needs:human` notice for manual private review. See the CSO section of `orchestration/README.md` for configuration and token limitations.
+Pass `--include-ceo`, `--include-cso`, `--include-audit`, and/or `--include-status-pick` to scaffold the optional callers. The status-pick caller is event-driven: it runs when `status:pick` is added, any issue closes, or a PR closes, and claims unblocked `status:pick` issues up to `[repo].max_concurrent_prs` with `agent:<default_tier>` plus `status:claimed`. For CSO, configure an enabled `cso` role in the runner models.toml, then label a tracking issue `needs:cso` (optionally `cso-report`) or dispatch the caller. Configure `[cso]` `min_severity`, `accepted_risks`, and `auto_triage` in `.github/shipyard/config.toml`. Public audits require a `[cso].escrow_certificate` PEM certificate and a securely held private key; encrypted findings are posted to the tracking issue before advisory creation. Public findings go to private advisories; advisory permission failures produce only a redacted `needs:human` notice for manual private review. See the CSO section of `orchestration/README.md` for configuration and token limitations.
 
 ### Model routing, drivers, and secret delivery
 
@@ -186,6 +186,8 @@ gate_ruled_label = ""      # defaults to "<gate_label>:ruled"
 required_checks = ["pr-review"] # check contexts that must pass before reconcile merges a managed PR
 max_rounds = 3                  # fix rounds dispatched for failing required checks before bouncing
 max_merge_rounds = 3            # merge-conflict recovery dispatches before bouncing
+max_concurrent_prs = 4     # active managed PRs + claimed issues without a PR
+default_tier = "t2"        # agent:<tier> applied to newly claimed issues
 
 [prompts]
 agent = ".github/shipyard/prompts/agent.md"

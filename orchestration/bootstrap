@@ -102,6 +102,7 @@ def render_callers(
     include_audit: bool,
     include_cso: bool = False,
     include_pr_reconcile: bool = False,
+    include_status_pick: bool = False,
     explicit_secrets: bool = False,
 ) -> dict[str, str]:
     # Validate JSON array early.
@@ -467,6 +468,51 @@ jobs:
       shipyard_ref: {ref}
 """,
     }
+    if include_status_pick:
+        files["status-pick.yml"] = f"""name: Status Pick
+run-name: "Status Pick #${{{{ github.event_name == 'issues' && github.event.issue.number || inputs.issue }}}}"
+
+on:
+  issues:
+    types: [labeled, closed]
+  pull_request:
+    types: [closed]
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: Optional triggering issue number
+        required: false
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+
+jobs:
+  pick:
+    if: >-
+      github.event_name == 'workflow_dispatch' || (
+        github.event_name == 'issues'
+        && (
+          github.event.action == 'closed'
+          || (
+            github.event.label.name == 'status:pick'
+            && github.event.issue.pull_request == null
+            && github.event.issue.state == 'open'
+          )
+        )
+      ) || (
+        github.event_name == 'pull_request'
+        && github.event.action == 'closed'
+        && github.event.pull_request.head.repo.full_name == github.repository
+      )
+    uses: {SHIPYARD_REPO}/.github/workflows/shipyard-status-pick.yml@{ref}
+    secrets: inherit
+    with:
+      issue: ${{{{ github.event_name == 'issues' && format('{{0}}', github.event.issue.number) || inputs.issue }}}}
+      runs_on: '{ro}'
+      shipyard_ref: {ref}
+"""
     if include_ceo:
         files["needs-ceo.yml"] = f"""name: Needs CEO
 run-name: "Needs CEO #${{{{ github.event_name == 'issues' && github.event.issue.number || inputs.issue }}}}"
@@ -666,6 +712,7 @@ def main() -> int:
     ap.add_argument("--include-cso", action="store_true", help="Also scaffold needs-cso.yml")
     ap.add_argument("--include-audit", action="store_true", help="Also scaffold pr-audit.yml")
     ap.add_argument("--include-pr-reconcile", action="store_true", help="Also scaffold pr-reconcile.yml for event-driven PR reconciliation")
+    ap.add_argument("--include-status-pick", action="store_true", help="Also scaffold status-pick.yml")
     ap.add_argument("--explicit-secrets", action="store_true", help="Pass APP_ID/APP_PRIVATE_KEY explicitly instead of `secrets: inherit` (auto-enabled for cross-org repos)")
     ap.add_argument("--dry-run", action="store_true", help="Print actions without mutating GitHub or disk")
     args = ap.parse_args()
@@ -693,6 +740,7 @@ def main() -> int:
             include_audit=args.include_audit,
             include_cso=args.include_cso,
             include_pr_reconcile=args.include_pr_reconcile,
+            include_status_pick=args.include_status_pick,
             explicit_secrets=explicit,
         )
         write_workflows(args.workflows, files, dry=args.dry_run)

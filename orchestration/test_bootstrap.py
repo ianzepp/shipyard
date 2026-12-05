@@ -78,6 +78,27 @@ class RenderCallersTests(unittest.TestCase):
         self.assertIn("    secrets: inherit\n", source)
         self.assertEqual(bootstrap.add_secret_guidance("needs-auditor.yml", source), source)
 
+    def test_include_status_pick(self):
+        files = bootstrap.render_callers('["runner"]', 'v1', include_ceo=False, include_audit=False)
+        self.assertNotIn('status-pick.yml', files)
+        files = bootstrap.render_callers(
+            '["runner"]', 'v1', include_ceo=False, include_audit=False, include_status_pick=True,
+        )
+        caller = files['status-pick.yml']
+        self.assertIn('shipyard-status-pick.yml@v1', caller)
+        self.assertIn('issues:\n    types: [labeled, closed]', caller)
+        self.assertIn('pull_request:\n    types: [closed]', caller)
+        self.assertIn('workflow_dispatch:', caller)
+        self.assertRegex(caller, r'issue:\n        description: Optional triggering issue number\n        required: false')
+        self.assertIn("github.event.action == 'closed'", caller)
+        self.assertIn('shipyard_ref: v1', caller)
+
+    def test_include_status_pick_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run([sys.executable, str(HERE / 'bootstrap'), 'example/demo',
+                            '--workflows', tmp, '--include-status-pick'], check=True, capture_output=True, text=True)
+            self.assertTrue((Path(tmp) / 'status-pick.yml').is_file())
+
     def test_include_cso(self):
         files = bootstrap.render_callers('["runner"]', 'v1', include_ceo=False, include_audit=False, include_cso=True)
         caller = files['needs-cso.yml']
