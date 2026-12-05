@@ -23,6 +23,10 @@ import config as shipyard_config
 import done_when
 import gh_tokens
 
+GATE_LABEL, GATE_RULED_LABEL = shipyard_config.gate_labels()
+GATE_LABEL = GATE_LABEL or "language"
+GATE_RULED_LABEL = GATE_RULED_LABEL or f"{GATE_LABEL}:ruled"
+
 REPO = os.environ["REPO"]
 ISSUE = int(os.environ["ISSUE"])
 ACTOR = os.environ.get("ACTOR", "")
@@ -72,9 +76,9 @@ def is_trusted(item: dict) -> bool:
 
 
 def never_worked(labels: set[str]) -> bool:
-    skip = set(SKIP_LABELS)
-    if "language:ruled" in labels:
-        skip.discard("language")
+    skip = set(SKIP_LABELS) | {GATE_LABEL}
+    if GATE_RULED_LABEL in labels:
+        skip.discard(GATE_LABEL)
     return bool(skip & labels) or any(lb == "peer" or lb.startswith("peer:") for lb in labels)
 
 
@@ -166,8 +170,8 @@ def cto_ruling_outcome(trusted_comments: list[dict]) -> str | None:
 
 
 def triage_guard(fresh: dict, existing: set[str], verdict: str, cto_out: str | None) -> str:
-    if verdict == "language" and "language:ruled" in existing:
-        return "it is already ruled (`language:ruled`), and triage judged it needs a further language decision"
+    if verdict == "language" and GATE_RULED_LABEL in existing:
+        return f"it is already ruled (`{GATE_RULED_LABEL}`), and triage judged it needs a further language decision"
     if verdict.startswith("close"):
         if cto_out != "close":
             blocking = gh_json("api", f"repos/{REPO}/issues/{ISSUE}/dependencies/blocking", check=False)
@@ -227,8 +231,8 @@ def apply_verdict(
         if failed_after_judge_or_cto or (judge_or_cto_ts and bounce_ts > judge_or_cto_ts):
             guard = "a failed PR returned to triage after a prior Judge/CTO pass"
 
-    if not guard and verdict == "ready" and "language" in existing and "language:ruled" not in existing:
-        guard = "it carries an unruled `language` label"
+    if not guard and verdict == "ready" and GATE_LABEL in existing and GATE_RULED_LABEL not in existing:
+        guard = f"it carries an unruled `{GATE_LABEL}` label"
 
     if guard or verdict == "park":
         if guard:
@@ -290,7 +294,7 @@ def apply_verdict(
         return "cto"
 
     if verdict == "language":
-        add_labels(["language"], existing)
+        add_labels([GATE_LABEL], existing)
         remove_labels((LABEL, "status:reject", "status:auto", "status:ready", "status:plan", "status:plan-review", "status:pick", "status:claimed"), existing)
         return "language"
 
@@ -346,7 +350,7 @@ def main() -> int:
         print(f"skipping {REPO}#{ISSUE}: untrusted issue author on public repo")
         clear_label()
         return 0
-    if existing & (shipyard_config.skip_labels() - {"epic", "other-repo", "language"}):
+    if existing & (shipyard_config.skip_labels() - {"epic", "other-repo", GATE_LABEL}):
         print(f"skipping {REPO}#{ISSUE}: orchestration/tracking issue")
         clear_label()
         return 0
@@ -358,14 +362,14 @@ def main() -> int:
     subs = iss.get("sub_issues_summary") or {}
     open_subs = (subs.get("total") or 0) - (subs.get("completed") or 0)
     skip = (
-        "it is labelled `language` (the operator's)" if "language" in existing and "language:ruled" not in existing else
+        f"it is labelled `{GATE_LABEL}` (the operator's)" if GATE_LABEL in existing and GATE_RULED_LABEL not in existing else
         "it is labelled `other-repo`" if "other-repo" in existing else
         f"it is a parent issue with {open_subs} open sub-issue{'s' if open_subs != 1 else ''}"
         if ("epic" in existing or "status:split" in existing) and open_subs > 0 else ""
     )
     if skip:
         gh("api", f"repos/{REPO}/issues/{ISSUE}/comments", "-f", f"body=Triage skipped: {skip}. `{LABEL}` removed.")
-        remove_labels((LABEL, "status:auto") if "language" in existing and "language:ruled" not in existing else (LABEL,), existing)
+        remove_labels((LABEL, "status:auto") if GATE_LABEL in existing and GATE_RULED_LABEL not in existing else (LABEL,), existing)
         print(f"status-triage: skipped {REPO}#{ISSUE}: {skip}")
         return 0
 
@@ -458,7 +462,7 @@ answer terse (air traffic control, not a book): fields and one-line bullets, no 
 
 The bucket then follows by rule: done -> closed as completed; premise gone -> closed as not
 planned; failed PR after prior Judge/CTO -> parked (`needs:human`); failed PR review dispute ->
-`judge` (`needs:judge`); failed PR technical blocker -> `cto` (`needs:cto`); language -> `language`;
+`judge` (`needs:judge`); failed PR technical blocker -> `cto` (`needs:cto`); design gate -> `{GATE_LABEL}`;
 an operator question or an unclear ask -> parked (`needs:human`); an unclear how -> `plan`; else
 `ready` (after its prerequisites). So answer what is true, not what bucket you prefer. For ready or
 plan, write scope_note as what already landed (SHAs) and what remains (never instruct the agent or
@@ -502,7 +506,7 @@ cite paths and SHAs.
         if EVENT_NAME == "issues" and LABEL not in fresh_labels:
             print(f"skipping post-triage mutation on {REPO}#{ISSUE}: {LABEL} was removed while running")
             return 0
-        ruled = "1" if "language:ruled" in fresh_labels else "0"
+        ruled = "1" if GATE_RULED_LABEL in fresh_labels else "0"
 
         verdict_file = out / "verdict"
         record_meta_file = out / "record-meta.json"

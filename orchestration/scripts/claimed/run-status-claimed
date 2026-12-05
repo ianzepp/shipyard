@@ -26,6 +26,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import config as shipyard_config
 import gh_tokens
 
+GATE_LABEL, GATE_RULED_LABEL = shipyard_config.gate_labels()
+GATE_LABEL = GATE_LABEL or "language"
+GATE_RULED_LABEL = GATE_RULED_LABEL or f"{GATE_LABEL}:ruled"
+
 REPO = os.environ["REPO"]
 ISSUE = int(os.environ["ISSUE"])
 ACTOR = os.environ.get("ACTOR", "")
@@ -103,9 +107,9 @@ def is_trusted(item: dict) -> bool:
 
 
 def never_worked(labels: set[str]) -> bool:
-    skip = set(SKIP_LABELS)
-    if "language:ruled" in labels:
-        skip.discard("language")
+    skip = set(SKIP_LABELS) | {GATE_LABEL}
+    if GATE_RULED_LABEL in labels:
+        skip.discard(GATE_LABEL)
     return bool(skip & labels) or any(lb == "peer" or lb.startswith("peer:") for lb in labels)
 
 
@@ -241,7 +245,7 @@ def issue_tier(labels: set[str]) -> str:
         return "t1"
     if labels & EMITTER_LABELS or "priority:p3" in labels:
         return "t2"
-    if labels & {"rsi", "split", "language:ruled"}:
+    if labels & {"rsi", "split", GATE_RULED_LABEL}:
         return "t1"
     return "t2"
 

@@ -13,6 +13,13 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import config as shipyard_config
+
+GATE_LABEL, GATE_RULED_LABEL = shipyard_config.gate_labels()
+GATE_LABEL = GATE_LABEL or "language"
+GATE_RULED_LABEL = GATE_RULED_LABEL or f"{GATE_LABEL}:ruled"
+
 MAX_BUNDLED = 4
 HERE = Path(__file__).resolve().parent
 
@@ -54,8 +61,8 @@ def is_eligible(item, lead_num, repo):
     labels = {l.get("name") for l in (item.get("labels") or []) if isinstance(l, dict)}
     if "status:bundled" not in labels:
         return False
-    # Never pull an unruled language issue into a bundle.
-    if "language" in labels and "language:ruled" not in labels:
+    # Never pull an unruled design-gate issue into a bundle.
+    if GATE_LABEL in labels and GATE_RULED_LABEL not in labels:
         return False
     return True
 

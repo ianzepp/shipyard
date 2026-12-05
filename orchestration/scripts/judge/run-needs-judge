@@ -23,6 +23,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import config as shipyard_config
 import gh_tokens
 
+GATE_LABEL, GATE_RULED_LABEL = shipyard_config.gate_labels()
+GATE_LABEL = GATE_LABEL or "language"
+GATE_RULED_LABEL = GATE_RULED_LABEL or f"{GATE_LABEL}:ruled"
+
 REPO = os.environ["REPO"]
 ISSUE = int(os.environ["ISSUE"])
 ACTOR = os.environ.get("ACTOR", "")
@@ -68,9 +72,9 @@ def is_trusted(item: dict) -> bool:
 
 
 def never_worked(labels: set[str]) -> bool:
-    skip = set(SKIP_LABELS)
-    if "language:ruled" in labels:
-        skip.discard("language")
+    skip = set(SKIP_LABELS) | {GATE_LABEL}
+    if GATE_RULED_LABEL in labels:
+        skip.discard(GATE_LABEL)
     return bool(skip & labels) or any(lb == "peer" or lb.startswith("peer:") for lb in labels)
 
 
@@ -157,8 +161,8 @@ def parse_judge_outcome(ruling: str) -> str:
 def apply_labels(outcome: str) -> str:
     fresh = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
     existing = {lb["name"] for lb in (fresh.get("labels") or [])}
-    if outcome == "ready" and "language" in existing and "language:ruled" not in existing:
-        print(f"WARNING: {REPO}#{ISSUE} has unruled 'language' label; routing judge ready -> needs-human")
+    if outcome == "ready" and GATE_LABEL in existing and GATE_RULED_LABEL not in existing:
+        print(f"WARNING: {REPO}#{ISSUE} has unruled '{GATE_LABEL}' label; routing judge ready -> needs-human")
         outcome = "needs-human"
 
     if outcome == "ready":
@@ -206,7 +210,7 @@ def main() -> int:
         print(f"skipping {REPO}#{ISSUE}: untrusted issue author on public repo")
         clear_label()
         return 0
-    if existing & (shipyard_config.skip_labels() - {"epic", "other-repo", "language"}):
+    if existing & (shipyard_config.skip_labels() - {"epic", "other-repo", GATE_LABEL}):
         print(f"skipping {REPO}#{ISSUE}: orchestration/tracking issue")
         clear_label()
         return 0

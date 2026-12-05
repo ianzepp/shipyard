@@ -23,6 +23,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import config as shipyard_config
 import gh_tokens
 
+GATE_LABEL, GATE_RULED_LABEL = shipyard_config.gate_labels()
+GATE_LABEL = GATE_LABEL or "language"
+GATE_RULED_LABEL = GATE_RULED_LABEL or f"{GATE_LABEL}:ruled"
+
 REPO = os.environ["REPO"]
 ISSUE = int(os.environ["ISSUE"])
 ACTOR = os.environ.get("ACTOR", "")
@@ -68,9 +72,9 @@ def is_trusted(item: dict) -> bool:
 
 
 def never_worked(labels: set[str]) -> bool:
-    skip = set(SKIP_LABELS)
-    if "language:ruled" in labels:
-        skip.discard("language")
+    skip = set(SKIP_LABELS) | {GATE_LABEL}
+    if GATE_RULED_LABEL in labels:
+        skip.discard(GATE_LABEL)
     return bool(skip & labels) or any(lb == "peer" or lb.startswith("peer:") for lb in labels)
 
 
@@ -149,10 +153,10 @@ def post_infra_failure(reason: str) -> int:
 def apply_labels() -> str:
     fresh = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
     existing = {lb["name"] for lb in (fresh.get("labels") or [])}
-    if "language" in existing and "language:ruled" not in existing:
+    if GATE_LABEL in existing and GATE_RULED_LABEL not in existing:
         add_labels(["status:parked", "needs:human"], existing)
         remove_labels((LABEL, "status:reject", "status:plan-review", "status:auto", "status:ready", "status:pick", "status:claimed"), existing)
-        return "parked (unruled language)"
+        return f"parked (unruled {GATE_LABEL})"
 
     drop = (LABEL, "status:plan-review", "status:parked", "status:reject", "needs:human", "needs-human", "status:triage", "status:pick", "status:claimed")
     if "status:auto" in existing:
@@ -193,7 +197,7 @@ def main() -> int:
         print(f"skipping {REPO}#{ISSUE}: untrusted issue author on public repo")
         clear_label()
         return 0
-    if existing & (shipyard_config.skip_labels() - {"epic", "other-repo", "language"}):
+    if existing & (shipyard_config.skip_labels() - {"epic", "other-repo", GATE_LABEL}):
         print(f"skipping {REPO}#{ISSUE}: orchestration/tracking issue")
         clear_label()
         return 0
@@ -202,11 +206,11 @@ def main() -> int:
         print(f"skipping {REPO}#{ISSUE}: peer-labelled issue")
         return 0
 
-    if "language" in existing and "language:ruled" not in existing:
+    if GATE_LABEL in existing and GATE_RULED_LABEL not in existing:
         gh("api", f"repos/{REPO}/issues/{ISSUE}/comments", "-f",
-           f"body=Plan skipped: it is labelled `language` (the operator's). `{LABEL}` removed.")
+           f"body=Plan skipped: it is labelled `{GATE_LABEL}` (the operator's). `{LABEL}` removed.")
         remove_labels((LABEL, "status:auto"), existing)
-        print(f"status-plan: skipped {REPO}#{ISSUE} (unruled language)")
+        print(f"status-plan: skipped {REPO}#{ISSUE} (unruled {GATE_LABEL})")
         return 0
 
     if "other-repo" in existing:
@@ -239,7 +243,7 @@ def main() -> int:
         if r_ruling.returncode == 0:
             ruling_body = r_ruling.stdout.strip() or "(No comment begins with Ruling: the issue body is what was ruled.)"
             plan_rule = (
-                "This issue carries `language:ruled`: the operator has ruled on its language change (below). "
+                f"This issue carries `{GATE_RULED_LABEL}`: the operator has ruled on its design change (below). "
                 "Treat the ruling as settled; only note questions the ruling explicitly leaves open.\n\n"
                 "The operator's ruling on this language change (it governs the issue body where they differ):\n\n"
                 f"{ruling_body}\n"
