@@ -1,6 +1,6 @@
 #!/bin/bash
 # run-agent: one agent job for one GitHub issue, run by .github/workflows/agent.yml on a
-# self-hosted `faber-agent` runner (a Mac Studio). Issue in, pull request out:
+# self-hosted agent runner. Issue in, pull request out:
 #
 #   1. branch agent/issue-<n> from main (or continue it, if an earlier run left one);
 #   2. write the brief: the issue's title and body plus the standing rules;

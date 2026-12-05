@@ -91,6 +91,19 @@ def _base_state(by_num: dict[int, dict], **overrides) -> dict:
     return state
 
 
+class PromptTests(unittest.TestCase):
+    def test_ceo_prompt_includes_optional_repo_addendum(self):
+        for addendum in ("", "Local CEO policy."):
+            with self.subTest(addendum=addendum), mock.patch.object(ceo.shipyard_config, "prompt_addendum", return_value=addendum) as get_addendum:
+                prompt = ceo.build_board_prompt({}, _base_state({}), [], "abc123")
+                get_addendum.assert_called_once_with("ceo")
+                self.assertIn("You are the **CEO**", prompt)
+                if addendum:
+                    self.assertIn(addendum, prompt)
+                else:
+                    self.assertNotIn("# Repository-specific rules", prompt)
+
+
 class DoneParentPingPongTests(unittest.TestCase):
     def test_already_audited_ready_parent_excluded_from_done_parents(self):
         audited = _issue(3471, ["status:ready"], sub_total=2, sub_done=2)
@@ -161,20 +174,20 @@ class DoneParentPingPongTests(unittest.TestCase):
     def test_get_closed_sub_issue_max_ts_fails_closed_and_includes_cross_repo(self):
         gcache = ceo.GraphCache({}, is_public=False)
         # API error (None) -> fail-closed None
-        with mock.patch.object(ceo, "REPO", "faberlang/radix"), mock.patch.object(ceo, "gh_json", return_value=None):
+        with mock.patch.object(ceo, "REPO", "example/app"), mock.patch.object(ceo, "gh_json", return_value=None):
             self.assertIsNone(gcache.get_closed_sub_issue_max_ts(10))
 
         # Missing closed_at -> fail-closed None
-        with mock.patch.object(ceo, "REPO", "faberlang/radix"), \
+        with mock.patch.object(ceo, "REPO", "example/app"), \
              mock.patch.object(ceo, "gh_json", return_value=[{"state": "closed", "closed_at": None}]):
             self.assertIsNone(gcache.get_closed_sub_issue_max_ts(11))
 
         # Cross-repo sub-issue closing later IS counted
         subs = [
-            {"state": "closed", "closed_at": "2026-12-05T08:00:00Z", "repository_url": "https://api.github.com/repos/faberlang/radix"},
-            {"state": "closed", "closed_at": "2026-12-05T11:00:00Z", "repository_url": "https://api.github.com/repos/faberlang/gradus"},
+            {"state": "closed", "closed_at": "2026-12-05T08:00:00Z", "repository_url": "https://api.github.com/repos/example/app"},
+            {"state": "closed", "closed_at": "2026-12-05T11:00:00Z", "repository_url": "https://api.github.com/repos/example/lib"},
         ]
-        with mock.patch.object(ceo, "REPO", "faberlang/radix"), mock.patch.object(ceo, "gh_json", return_value=subs):
+        with mock.patch.object(ceo, "REPO", "example/app"), mock.patch.object(ceo, "gh_json", return_value=subs):
             ts = gcache.get_closed_sub_issue_max_ts(12)
         self.assertEqual(ts, ceo._parse_iso_ts("2026-12-05T11:00:00Z"))
 
@@ -233,7 +246,7 @@ class StuckPrRetryTests(unittest.TestCase):
                 return pr_comments if "page=1" in args[1] else []
             return None
 
-        with mock.patch.object(ceo, "REPO", "faberlang/gradus"), \
+        with mock.patch.object(ceo, "REPO", "example/lib"), \
              mock.patch.object(ceo, "gh_json", side_effect=fake_gh_json), \
              mock.patch.object(ceo, "has_write_access", return_value=False):
             res = ceo.inspect_stuck_pr(10690, 10573, is_public=True, retry_delay=0.0)
@@ -356,7 +369,7 @@ class StalledTriageAndReopenTests(unittest.TestCase):
             events.append(("add", n, list(lbs)))
             return list(lbs)
 
-        with mock.patch.object(ceo, "REPO", "faberlang/radix"), \
+        with mock.patch.object(ceo, "REPO", "example/app"), \
              mock.patch.object(ceo, "gh_json", return_value=closed_iss), \
              mock.patch.object(ceo, "gh", side_effect=fake_gh), \
              mock.patch.object(ceo, "delete_label", side_effect=fake_del), \

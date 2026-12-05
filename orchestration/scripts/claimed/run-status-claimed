@@ -7,7 +7,8 @@ Verifies flow switches, public-repo trust, eligibility guards, no open PR, and n
 agent.yml run, selects the concrete model/tier from hub's synced models.toml, and executes
 round 1 of `run-agent` using a repo-scoped App token or PAT.
 
-Env: REPO, ISSUE, GH_TOKEN, RUN_ID, RUN_URL, ORG_TOOLS, AGENT_SCRIPT, optional ACTOR, EVENT_NAME, MODELS_TOML.
+Env: REPO, ISSUE, GH_TOKEN, RUN_ID, RUN_URL, ORG_TOOLS, AGENT_SCRIPT, optional ACTOR, EVENT_NAME, MODELS_TOML,
+CHAINING_TOKEN_AVAILABLE (1 when GH_TOKEN is an App token or AGENT_TOKEN).
 """
 import base64
 import json
@@ -359,7 +360,7 @@ def main() -> int:
         "BRANCH_IN": f"agent/issue-{ISSUE}",
         "MODE": "implement",
         "REPO": REPO,
-        "DISPATCH_CI": "0",
+        "DISPATCH_CI": "0" if os.environ.get("CHAINING_TOKEN_AVAILABLE") == "1" else "1",
         "RUN_URL": RUN_URL,
         "GIT_TERMINAL_PROMPT": "0",
         "GIT_CONFIG_COUNT": "1",
