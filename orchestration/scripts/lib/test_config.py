@@ -50,6 +50,19 @@ class ConfigTest(unittest.TestCase):
                 self.assertEqual(config.prompt_addendum("triage", root), "Inline triage rule.")
                 self.assertEqual(config.prompt_addendum("review", root), "Custom review rules.")
 
+    def test_branch_prefix_defaults_env_config_and_legacy_deduplication(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(config.branch_prefix(td), "shipyard")
+            self.assertEqual(config.managed_branch_prefixes(td), ("shipyard", "agent"))
+            os.environ["SHIPYARD_BRANCH_PREFIX"] = "custom/team"
+            self.assertEqual(config.managed_branch_prefixes(td), ("custom/team", "agent"))
+            root = Path(td) / ".shipyard"
+            root.mkdir()
+            (root / "config.toml").write_text('[repo]\nbranch_prefix = "agent"\n')
+            config.clear_cache()
+            self.assertEqual(config.branch_prefix(td), "agent")
+            self.assertEqual(config.managed_branch_prefixes(td), ("agent",))
+
     def test_resolve_models_toml_from_lane_dir(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

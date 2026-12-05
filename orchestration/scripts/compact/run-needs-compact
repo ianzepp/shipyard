@@ -316,7 +316,8 @@ def fetch_dependencies(kind: str, is_public: bool, *, required: bool = False) ->
 def fetch_linked_prs(raw_comments: list[dict], is_public: bool) -> str:
     owner = REPO.split("/")[0]
     by_num: dict[int, dict] = {}
-    branch_prs = gh_json("api", f"repos/{REPO}/pulls?state=all&head={owner}:agent/issue-{ISSUE}&per_page=20", check=False) or []
+    branch_prs = [p for prefix in shipyard_config.managed_branch_prefixes()
+           for p in (gh_json("api", f"repos/{REPO}/pulls?state=all&head={owner}:{quote(prefix, safe='/')}/issue-{ISSUE}&per_page=20", check=False) or [])]
     for p in branch_prs:
         if isinstance(p, dict) and p.get("number"):
             by_num[int(p["number"])] = p

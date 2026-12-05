@@ -6,7 +6,7 @@ Triggered immediately when `needs:ceo` is applied to an issue (or via workflow_d
    (on timer-created issues without `<!-- ceo-force -->`), posts a concise "nothing done" report,
    clears `needs:ceo`, closes the issue as completed, and exits cleanly at $0 LLM cost.
 2. Otherwise gathers a live repo-wide board snapshot (open issues by stage, blocked `status:pick`
-   root-blocker DAG + comment snippets, open/stuck agent PRs, active workflow runs, stale claims,
+   root-blocker DAG + comment snippets, open/stuck managed PRs, active workflow runs, stale claims,
    done parents, actionable `status:ready`, and untriaged/parked pools) plus any hub telemetry
    embedded in the issue body (`<!-- ceo-telemetry-json ... -->`).
 3. Invokes `pi-json --role ceo` (Sol `high` -> GLM 5.3 `max`, read-only with `GH_TOKEN` scrubbed)
@@ -231,7 +231,7 @@ def _rule_pr_backlog_full(state: dict) -> str | None:
         and not _intake_needs_feed(state)
     ):
         return (
-            f"Active `agent/*` PR backlog is already at capacity "
+            f"Active managed PR backlog is already at capacity "
             f"(`{m['open_agent_prs']}` / `{PR_BACKLOG_MAX}`) with `0` stuck PRs, `0` unpicked P0s, "
             f"`0` stalled triage, `0` actionable `special` epic items, and no idle triage intake needed."
         )
@@ -250,7 +250,7 @@ def _rule_pick_pool_healthy(state: dict) -> str | None:
     ):
         return (
             f"Unblocked `status:pick` pool is already healthy (`{m['unblocked_pick']}` >= `{PICK_WATERMARK}`), "
-            f"with `0` stuck agent PRs, `0` unpicked `priority:p0` issues, `0` stalled triage, "
+            f"with `0` stuck managed PRs, `0` unpicked `priority:p0` issues, `0` stalled triage, "
             f"`0` actionable `special` epic items, "
             f"and no idle triage intake needed (`unlabeled_leaf={m.get('unlabeled_leaf', 0)}`, "
             f"`active_triage={m.get('active_triage_labels', 0)}`)."
@@ -1155,12 +1155,12 @@ def collect_repo_state(ceo_issue: dict, is_public: bool, flows: dict) -> dict:
         m_any = re.search(r"\bissue-(\d+)\b", head)
         if m_any:
             any_pr_issues.add(int(m_any.group(1)))
-        m = re.match(r"^(?:agent|peer)/issue-(\d+)\b", head)
+        m = re.match(r"^(?:" + "|".join(re.escape(p) for p in (*shipyard_config.managed_branch_prefixes(), "peer")) + r")/issue-(\d+)\b", head)
         linked = int(m.group(1)) if m else None
         if linked:
             pr_busy_issues.add(linked)
             pr_by_issue.setdefault(linked, int(p["number"]))
-        if head.startswith("agent/") and not p.get("draft"):
+        if head.startswith(tuple(prefix + "/" for prefix in shipyard_config.managed_branch_prefixes())) and not p.get("draft"):
             if "status:stuck" in plbls:
                 stuck_pr_candidates.append((p["number"], linked))
             else:
@@ -1499,10 +1499,10 @@ def build_board_prompt(
     body_excerpt = (ceo_issue.get("body") or "")[:6000]
 
     return f"""You are the **CEO** for `{REPO}` (checked out read-only at `main` `{sha_main}`).
-Your job is **proactive repo-wide process orchestration** — you NEVER write code or implement fixes yourself; instead, you **fix the process**: unblocking dependency chains, relabeling, unassigning non-human owners, posting concise coordination comments, promoting ready work, demoting human-blocked non-P0/P1 picks, re-triggering stalled workflows, closing verified duplicates/obsolete issues, reopening falsely closed dependencies when CTO/compaction evidence proves they never landed, wiring missing `blocked_by` edges, and resolving stuck `agent/*` PRs.
+Your job is **proactive repo-wide process orchestration** — you NEVER write code or implement fixes yourself; instead, you **fix the process**: unblocking dependency chains, relabeling, unassigning non-human owners, posting concise coordination comments, promoting ready work, demoting human-blocked non-P0/P1 picks, re-triggering stalled workflows, closing verified duplicates/obsolete issues, reopening falsely closed dependencies when CTO/compaction evidence proves they never landed, wiring missing `blocked_by` edges, and resolving stuck managed PRs.
 
 # Bias Toward Process Action (Never Just Complain)
-- **Fix process problems directly using your structured ops instead of writing complaints about them.** Do NOT note a solvable process problem in `diagnosis` or `next_focus` (a stuck `agent/*` PR, a stalled `status:triage` issue, an already-audited parent, a falsely closed prerequisite cited by a CTO/compaction note, a duplicate follow-up, a stale claim, an unassigned/misrouted blocker, or a non-P0/P1 pick permanently blocked behind `needs:human`) and leave it untouched.
+- **Fix process problems directly using your structured ops instead of writing complaints about them.** Do NOT note a solvable process problem in `diagnosis` or `next_focus` (a stuck managed PR, a stalled `status:triage` issue, an already-audited parent, a falsely closed prerequisite cited by a CTO/compaction note, a duplicate follow-up, a stale claim, an unassigned/misrouted blocker, or a non-P0/P1 pick permanently blocked behind `needs:human`) and leave it untouched.
 - If a hard guardrail prevents acting (e.g., `needs:human` or unruled `language`), name the exact 1–5 root blocker issue numbers in `diagnosis` so the operator immediately sees which decisions unlock the largest fan-out.
 - **Stop parent-audit ping-pong:** Issues in Section 5 tagged `(audited-parent-ready)` already had `status-triage` verify after their children closed that remaining work still exists on `main`. **NEVER send `(audited-parent-ready)` issues back to `status:triage`** — promote them to `status:pick` (or route to `status:plan` if they need a fresh split). Only send *unaudited* parents in Section 4 (`Open parents with 100% closed sub-issues`) to `status:triage` (or close them via `close_ops` if notes prove 100% of acceptance criteria landed).
 
@@ -1513,16 +1513,16 @@ Your job is **proactive repo-wide process orchestration** — you NEVER write co
    - `needs:judge` -> `faber-lang-review-01..02` (2 lanes, shared with CTO): T0 Sol binding adjudication on closed failed PRs (review/idiom/static-gates/HW-verify disagreements) -> `status:ready` or `status:parked` + `needs:human`.
    - `needs:cto` -> `faber-lang-review-01..02` (2 lanes, shared with Judge): binding technical decision on agent no-ops, technical deadlocks, `MAX_PARTS`, or architecture conflicts -> `ready`/`plan`/`close`/`needs-human`/`blocked`.
    - `status:ready` + (`status:auto` or `priority:p0`/`priority:p1`) -> `status-ready.yml` (deterministic, zero LLM): immediately promotes eligible unassigned issues to `status:pick`.
-   - `status:pick` -> `hub-status-pick.timer` (every 2m, cap `PR_BACKLOG_MAX = {PR_BACKLOG_MAX}` open agent PRs): skips assigned, blocked (`blocked_by > 0`), `status:claimed`, `peer:*`, and unruled `language`. Priority order: `priority:p0` -> `priority:p1` -> `unblocks` (highest fan-out) -> `language:ruled` -> `priority:p2` -> recent -> `priority:p3`/emitter. Adds `agent:<chosen>` + `status:claimed` -> `status-claimed.yml` (`faber-agent-01..20`, 20 lanes).
-   - Open PRs -> `reconciler` merges green PRs, retries failures (up to 3 rounds), or closes + bounces to `status:triage` + `status:auto`. Any `agent/issue-N` PR open >10m whose issue `N` is closed or not in `status:pick` gets labeled `status:stuck`.
+   - `status:pick` -> `hub-status-pick.timer` (every 2m, cap `PR_BACKLOG_MAX = {PR_BACKLOG_MAX}` open managed PRs): skips assigned, blocked (`blocked_by > 0`), `status:claimed`, `peer:*`, and unruled `language`. Priority order: `priority:p0` -> `priority:p1` -> `unblocks` (highest fan-out) -> `language:ruled` -> `priority:p2` -> recent -> `priority:p3`/emitter. Adds `agent:<chosen>` + `status:claimed` -> `status-claimed.yml` (`faber-agent-01..20`, 20 lanes).
+   - Open PRs -> `reconciler` merges green PRs, retries failures (up to 3 rounds), or closes + bounces to `status:triage` + `status:auto`. Any managed issue branch PR open >10m whose issue `N` is closed or not in `status:pick` gets labeled `status:stuck`.
    - **`special` epic focus marker:** The operator places `special` on an epic to signal top-priority focus across its entire subtree (descendants + open blockers). `special` is strictly an operator marker on the epic — **NEVER** add `special` to child issues and **NEVER** remove `special` from an open epic. Instead, apply `priority:p1` to actionable children/blockers under a `special` epic when promoting or triaging them so the downstream pipeline prioritizes them.
 2. **Hard Boundaries (enforced by Python executor):**
    - **NEVER touch `needs:human` issues** (that queue belongs exclusively to the operator).
    - **NEVER add `language:ruled`**, remove `language`, or push unruled `language` issues into automated lanes.
    - **NEVER add or remove `special`** (operator-only epic marker).
-   - **NEVER touch human PRs** — `pr_ops` may ONLY act on `status:stuck` `agent/*` PRs:
+   - **NEVER touch human PRs** — `pr_ops` may ONLY act on `status:stuck` managed PRs (head prefixes: {", ".join(p + "/" for p in shipyard_config.managed_branch_prefixes())}):
      - `merge`: squash-merge all-green `MERGEABLE`/`CLEAN` orphaned PRs whose linked issue is already closed and that have no `needs:cuda`/`needs:metal` gate (unless superseded by another merged PR).
-     - `close`: close obsolete, superseded, conflicting, or repeatedly failing `status:stuck` `agent/*` PRs whose linked issue is already closed or no longer in `status:pick` (e.g., already back in `status:triage`/`status:plan`/`status:ready`/`status:parked`, or sitting stuck >2h with failing checks/conflicts); include a clear explanation comment so the branch remains recoverable if needed.
+     - `close`: close obsolete, superseded, conflicting, or repeatedly failing `status:stuck` managed PRs whose linked issue is already closed or no longer in `status:pick` (e.g., already back in `status:triage`/`status:plan`/`status:ready`/`status:parked`, or sitting stuck >2h with failing checks/conflicts); include a clear explanation comment so the branch remains recoverable if needed.
    - **Re-triggering stalled `status:triage`:** To re-fire the `issues: [labeled]` webhook on a stalled `status:triage` issue (no active triage run, >{STALLED_TRIAGE_MIN}m idle), emit a `label_op` with `remove: ["status:triage"], add: ["status:triage"]` (does not consume net triage queue headroom).
    - **Demoting human-blocked non-P0/P1 picks:** For non-`priority:p0`/non-`priority:p1` `status:pick` issues whose root blockers are all `needs:human` or unruled `language`, demote back to `status:ready` (`remove: ["status:pick", "status:auto"], add: ["status:ready"]`) with a brief comment naming the blocker; NEVER demote `priority:p0`/`priority:p1` blocked picks (because `status-ready.yml` would immediately re-promote them).
    - **Unassigning:** any open issue assigned to `ianzepp` WITHOUT `needs:human` may be unassigned so lanes can work it.
@@ -1540,7 +1540,7 @@ Your job is **proactive repo-wide process orchestration** — you NEVER write co
 - Total open issues: **{m['total_open_issues']}** | Stage counts: `{json.dumps(m['stage_counts'], sort_keys=True)}`
 - `status:pick`: **{m['unblocked_pick']} unblocked** (watermark {PICK_WATERMARK}) / **{m['blocked_pick']} blocked**
 - Special epics: **{m.get('special_epics', 0)}** open (**{m.get('special_actionable', 0)}** actionable tree items)
-- Open `agent/*` PRs: **{m['open_agent_prs']}** / {PR_BACKLOG_MAX} | `status:stuck` agent PRs: **{m['stuck_agent_prs']}**
+- Open managed PRs: **{m['open_agent_prs']}** / {PR_BACKLOG_MAX} | `status:stuck` managed PRs: **{m['stuck_agent_prs']}**
 - Active workflow runs: `{json.dumps(m['active_runs_by_workflow'], sort_keys=True)}`
 - Actionable `status:ready`: **{m['actionable_ready']}** (blocked `status:ready`: **{m.get('blocked_ready', 0)}**) | Unpicked `priority:p0`: **{m['unpicked_p0']}**
 - Hygiene pools: stale `status:claimed`={m['stale_claimed']}, stalled `status:triage`={m.get('stalled_triage', 0)}, unaudited 100%-done parents={m['done_parents']}, assigned-without-`needs:human`={m['assigned_no_human']}, human-blocked non-P0/P1 picks={len(human_blocked_lines)}
@@ -1550,7 +1550,7 @@ Your job is **proactive repo-wide process orchestration** — you NEVER write co
 ## 0. Special Epics (Operator Focus — {m.get('special_epics', 0)} open, {m.get('special_actionable', 0)} actionable)
 {chr(10).join(special_lines) or '(none)'}
 
-## 1. Stuck `agent/*` PRs ({len(stuck_lines)})
+## 1. Stuck managed PRs ({len(stuck_lines)})
 {chr(10).join(stuck_lines) or '(none)'}
 
 ## 2. Root Blockers of Blocked `status:pick` / `status:ready` Issues ({len(root_blockers)} roots)
@@ -1582,7 +1582,7 @@ Your job is **proactive repo-wide process orchestration** — you NEVER write co
 
 # Action Strategy (Priority Order)
 0. **Shepherd `special` epics FIRST:** For every open `special` epic, check its open descendants and open blockers. Promote unblocked `status:ready` leaves (including `(audited-parent-ready)`) to `status:pick` + `priority:p1` (removing `status:ready`/`status:auto`), add `priority:p1` to unblocked `status:pick` leaves lacking `priority:p0`/`priority:p1`, route stuck/parked/unlabeled unblocked leaves or root blockers to `status:triage`/`status:plan`/`needs:cto`/`needs:judge` (with `status:auto` + `priority:p1` so cleared work enters `status:pick` right away), use `reopen_ops` if notes/CTO rulings/compaction hints prove a prerequisite was falsely closed without landing on `main`, and verify/close 100%-done sub-parents/epics. Never add `special` to children.
-1. **Resolve every stuck `agent/*` PR (`pr_ops`):** Do not leave stuck PRs rotting across cycles. Squash-merge all-green `MERGEABLE`/`CLEAN` orphaned PRs whose linked issue closed (unless superseded); close conflicting, failing, obsolete, or superseded stuck PRs whose linked issue is closed or no longer in `status:pick` (and fix any broken labels on the linked issue if still open).
+1. **Resolve every stuck managed PR (`pr_ops`):** Do not leave stuck PRs rotting across cycles. Squash-merge all-green `MERGEABLE`/`CLEAN` orphaned PRs whose linked issue closed (unless superseded); close conflicting, failing, obsolete, or superseded stuck PRs whose linked issue is closed or no longer in `status:pick` (and fix any broken labels on the linked issue if still open).
 2. **Unblock stranded `status:pick` and `status:ready` chains:** Route non-human root blockers (or open sub-issues of `status:split` roots) using `status:auto` + the right stage (`needs:judge` for failed PR review/idiom/static-gates/HW disputes, `needs:cto` for agent no-op/technical deadlocks/`MAX_PARTS`, `status:plan` for missing PR / unclear spec; `reopen_ops` for falsely closed dependencies; `wire_blocked_by_ops` for missing dependency edges; `close_ops` for verified duplicates/obsolete issues). Demote non-P0/P1 `status:pick` issues blocked solely on `needs:human`/unruled `language` back to `status:ready`.
 3. **Clean mechanical hygiene:** Strip stale `status:claimed`, re-trigger stalled `status:triage` issues (`remove: ["status:triage"], add: ["status:triage"]`), unassign non-`needs:human` issues, and send only *unaudited* 100%-done parents (Section 4) to `status:triage` (never re-triage `(audited-parent-ready)` issues from Section 5).
 4. **Top up `status:pick` up to watermark ({PICK_WATERMARK}):** Promote highest-leverage `actionable_ready` items — including `(audited-parent-ready)` items whose remaining work was confirmed by triage (`priority:p0`/`priority:p1`/highest `unblocks`/`language:ruled`/`priority:p2`) — by adding `status:pick` and removing `status:ready`/`status:auto` (stay within headroom `{pick_headroom}`).
@@ -1608,9 +1608,9 @@ def _is_pr_all_green(
     if pr_info.get("isCrossRepository"):
         return False, "PR is from a fork (cross-repository)"
     head = pr_info.get("headRefName") or ""
-    m_head = re.match(r"^agent/issue-(\d+)$", head)
+    m_head = re.match(r"^(?:" + "|".join(re.escape(p) for p in shipyard_config.managed_branch_prefixes()) + r")/issue-(\d+)$", head)
     if not m_head:
-        return False, f"head branch `{head}` is not `agent/issue-N`"
+        return False, f"head branch `{head}` is not managed issue branch"
     if not isinstance(linked_issue, dict) or linked_issue.get("state") != "closed":
         st = (linked_issue or {}).get("state") or "missing"
         return False, f"linked issue #{m_head.group(1)} is not closed (`{st}`)"
@@ -2184,11 +2184,11 @@ def execute_plan(plan: dict, state: dict, *, dry_run: bool = False) -> tuple[lis
             head = pr_info.get("headRefName") or ""
             head_sha = pr_info.get("headRefOid") or ""
             plbls = {lb["name"] for lb in (pr_info.get("labels") or [])}
-            if pr_info.get("state") != "OPEN" or pr_info.get("isCrossRepository") or not head.startswith("agent/") or "status:stuck" not in plbls:
-                rejected.append(f"{tag}: must be an open same-repo `status:stuck` `agent/*` PR")
+            if pr_info.get("state") != "OPEN" or pr_info.get("isCrossRepository") or not head.startswith(tuple(prefix + "/" for prefix in shipyard_config.managed_branch_prefixes())) or "status:stuck" not in plbls:
+                rejected.append(f"{tag}: must be an open same-repo `status:stuck` managed PR")
                 continue
             if act == "merge":
-                m_head = re.match(r"^agent/issue-(\d+)$", head)
+                m_head = re.match(r"^(?:" + "|".join(re.escape(p) for p in shipyard_config.managed_branch_prefixes()) + r")/issue-(\d+)$", head)
                 linked_issue = None
                 if m_head:
                     linked_issue = gh_json("api", f"repos/{REPO}/issues/{int(m_head.group(1))}", check=False)
@@ -2480,7 +2480,7 @@ def main() -> int:
             f"_CEO fail-fast · [run]({RUN_URL})_\n\n"
             f"**Nothing done (`{rule_name}`):** {reason}\n\n"
             f"- `status:pick`: `{m['unblocked_pick']}` unblocked / `{m['blocked_pick']}` blocked "
-            f"| open `agent/*` PRs: `{m['open_agent_prs']}` (`{m['stuck_agent_prs']}` stuck) "
+            f"| open managed PRs: `{m['open_agent_prs']}` (`{m['stuck_agent_prs']}` stuck) "
             f"| `status:ready`: `{m['actionable_ready']}` | `special` epics: `{m['special_epics']}` (`{m['special_actionable']}` actionable) "
             f"| `needs:human`: `{m['needs_human']}`\n"
         )
@@ -2569,7 +2569,7 @@ def main() -> int:
                 f"**Nothing done:** {plan.get('noop_reason') or 'Pipeline healthy; no intervention needed.'}\n\n"
                 f"### Diagnosis\n{plan.get('diagnosis') or '(none)'}\n\n"
                 f"- `status:pick`: `{m['unblocked_pick']}` unblocked / `{m['blocked_pick']}` blocked "
-                f"| open `agent/*` PRs: `{m['open_agent_prs']}` (`{m['stuck_agent_prs']}` stuck) "
+                f"| open managed PRs: `{m['open_agent_prs']}` (`{m['stuck_agent_prs']}` stuck) "
                 f"| `special` epics: `{m['special_epics']}` (`{m['special_actionable']}` actionable) "
                 f"| `needs:human`: `{m['needs_human']}`\n"
             )
@@ -2588,7 +2588,7 @@ def main() -> int:
             f"### Actions Executed ({len(executed)})\n{exec_block}{rej_block}\n\n"
             f"### Snapshot & Next Focus\n"
             f"- Pre-pass: `status:pick` `{m['unblocked_pick']}` unblocked / `{m['blocked_pick']}` blocked "
-            f"| open `agent/*` PRs `{m['open_agent_prs']}` (`{m['stuck_agent_prs']}` stuck) "
+            f"| open managed PRs `{m['open_agent_prs']}` (`{m['stuck_agent_prs']}` stuck) "
             f"| `status:ready` `{m['actionable_ready']}` | `special` epics `{m['special_epics']}` (`{m['special_actionable']}` actionable) "
             f"| `needs:human` `{m['needs_human']}`\n"
             f"- Next focus: {plan.get('next_focus') or '(none)'}\n"
