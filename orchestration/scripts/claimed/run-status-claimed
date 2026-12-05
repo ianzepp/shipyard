@@ -357,7 +357,7 @@ def main() -> int:
         "AGENT": agent_arg,
         "ROUND": "1",
         "FEEDBACK": "",
-        "BRANCH_IN": f"agent/issue-{ISSUE}",
+        "BRANCH_IN": f"{shipyard_config.branch_prefix()}/issue-{ISSUE}",
         "MODE": "implement",
         "REPO": REPO,
         "DISPATCH_CI": "0" if os.environ.get("CHAINING_TOKEN_AVAILABLE") == "1" else "1",

@@ -124,6 +124,17 @@ def trusted_bots(repo_root: str | Path | None = None) -> set[str]:
     return bots
 
 
+def branch_prefix(repo_root: str | Path | None = None) -> str:
+    """Return the configured namespace for new managed branches."""
+    cfg = load_repo_config(repo_root).get("repo") or {}
+    return str(cfg.get("branch_prefix") or os.environ.get("SHIPYARD_BRANCH_PREFIX") or "shipyard").strip() or "shipyard"
+
+
+def managed_branch_prefixes(repo_root: str | Path | None = None) -> tuple[str, ...]:
+    """Include the legacy namespace when recognizing existing branches."""
+    return tuple(dict.fromkeys((branch_prefix(repo_root), "agent")))
+
+
 def gate_labels(repo_root: str | Path | None = None) -> tuple[str, str]:
     """Optional `(gate_label, gate_ruled_label)` pair (e.g. `language` / `language:ruled`)."""
     cfg = load_repo_config(repo_root).get("repo") or {}

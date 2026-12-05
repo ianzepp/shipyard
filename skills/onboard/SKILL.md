@@ -115,7 +115,7 @@ If an executable `.shipyard/check-changed` script exists in the repo, `run-agent
 3. Open one small, genuinely useful issue on `<owner>/<repo>` labeled `status:auto` + `status:triage` and verify the full end-to-end chain:
    - `Status Triage` runs as `<app-slug>[bot]` and transitions to `status:ready`
    - `Status Ready` chains immediately and promotes to `status:pick`
-   - Slot allocator claims (`status:claimed`) → `Status Claimed` opens `agent/issue-<n>` PR
+   - Slot allocator claims (`status:claimed`) → `Status Claimed` opens `shipyard/issue-<n>` PR (customize the namespace with `[repo].branch_prefix` in `.shipyard/config.toml`)
    - `PR review` runs and passes → reconciler squash-merges and deletes the branch
 
 ## Troubleshooting

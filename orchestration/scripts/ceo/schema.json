@@ -121,7 +121,7 @@
     },
     "pr_ops": {
       "type": "array",
-      "description": "Handle status:stuck agent/* PRs decisively (squash-merge all-green MERGEABLE/CLEAN orphaned PRs whose issue already closed, or close superseded/obsolete/conflicting/failing stuck agent PRs whose issue is closed or no longer in status:pick).",
+      "description": "Handle status:stuck managed PRs decisively (squash-merge all-green MERGEABLE/CLEAN orphaned PRs whose issue already closed, or close superseded/obsolete/conflicting/failing stuck managed PRs whose issue is closed or no longer in status:pick).",
       "items": {
         "type": "object",
         "additionalProperties": false,
