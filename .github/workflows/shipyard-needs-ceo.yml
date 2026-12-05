@@ -4,8 +4,14 @@ on:
   workflow_call:
     inputs:
       issue:
-        required: true
+        required: false
         type: string
+        default: ''
+      telemetry_json:
+        description: Optional hub/VPS telemetry JSON injected into scheduled CEO reports
+        required: false
+        type: string
+        default: ''
       runs_on:
         description: JSON array of runner labels
         required: false
@@ -101,6 +107,7 @@ jobs:
         env:
           REPO: ${{ github.repository }}
           ISSUE: ${{ inputs.issue }}
+          TELEMETRY_JSON: ${{ inputs.telemetry_json }}
           ACTOR: ${{ github.actor }}
           EVENT_NAME: ${{ github.event_name }}
           GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.AGENT_TOKEN || github.token }}

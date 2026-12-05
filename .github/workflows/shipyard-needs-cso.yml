@@ -4,8 +4,9 @@ on:
   workflow_call:
     inputs:
       issue:
-        required: true
+        required: false
         type: string
+        default: ''
       runs_on:
         description: JSON array of runner labels
         required: false

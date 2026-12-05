@@ -1,5 +1,5 @@
 name: Needs CSO
-run-name: "Needs CSO #${{ github.event_name == 'issues' && github.event.issue.number || inputs.issue }}"
+run-name: "Needs CSO ${{ github.event_name == 'issues' && format('#{0}', github.event.issue.number) || (inputs.issue != '' && format('#{0}', inputs.issue) || '(scheduled)') }}"
 
 on:
   issues:
@@ -7,8 +7,8 @@ on:
   workflow_dispatch:
     inputs:
       issue:
-        description: Issue number
-        required: true
+        description: Issue number (leave empty for a scheduled report)
+        required: false
 
 permissions:
   contents: read
