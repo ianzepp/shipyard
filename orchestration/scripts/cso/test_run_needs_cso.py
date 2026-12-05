@@ -1,7 +1,12 @@
+import base64
+import hashlib
 import importlib.machinery
 import importlib.util
 import json
+import io
+from contextlib import redirect_stdout
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -106,12 +111,22 @@ class FindingTests(unittest.TestCase):
 
 
 class RunnerTests(unittest.TestCase):
-    def run_case(self, private, advisory_fails=False, advisories=(), listing_fails=False, human_pending=False):
+    def run_case(self, private, advisory_fails=False, advisories=(), listing_fails=False, human_pending=False, escrow_fails=False):
         issue = {'state': 'open', 'labels': [{'name': 'needs:cso'}, {'name': 'cso-report'}]}
         if human_pending:
             issue['labels'].append({'name': 'needs:human'})
         requests = []
+        events = []
         prompt = []
+        def escrow_write(*args):
+            events.append("escrow")
+            if escrow_fails:
+                raise RuntimeError("escrow unavailable")
+            return "digest"
+        original_file_findings = cso.file_findings
+        def file_findings(*args):
+            events.append("disclosure")
+            return original_file_findings(*args)
         def api(path):
             if path.endswith('/permission'):
                 return {'permission': 'write'}
@@ -130,37 +145,97 @@ class RunnerTests(unittest.TestCase):
                 return advisories
             return []
         def run(args, **kwargs):
+            if args[0] == 'openssl':
+                return subprocess.CompletedProcess(args, 0)
             self.assertNotIn('GH_TOKEN', kwargs['env'])
             prompt.append(Path(args[-3]).read_text())
             Path(args[-1]).write_text(json.dumps({'findings': [finding()]}))
             return subprocess.CompletedProcess(args, 0)
         tools = HERE.parents[1] / 'scripts'
-        cfg = {'accepted_risks': ['risk to ignore'], 'min_severity': 'medium'}
+        cfg = {'accepted_risks': ['risk to ignore'], 'min_severity': 'medium', 'escrow_certificate': 'test cert'}
         with patch.object(cso, 'REPO', 'owner/repo'), patch.object(cso, 'ISSUE', '1'), \
              patch.object(cso, 'TOOLS', tools), patch.object(cso, 'api', side_effect=api), \
              patch.object(cso, 'pages', side_effect=pages), patch.object(cso, 'gh', side_effect=gh), \
-             patch.object(cso, 'save_pending', return_value='finding-test.json') as save_pending, \
+             patch.object(cso, 'escrow_findings', side_effect=escrow_write) as escrow, \
+             patch.object(cso, 'file_findings', side_effect=file_findings), \
              patch.object(cso, 'main_config', return_value={'cso': cfg}), patch.object(cso, 'git', return_value='a' * 40), \
              patch.object(cso.prompts, 'compose_role_overlay', return_value='overlay') as overlay, \
              patch.object(cso.subprocess, 'run', side_effect=run), \
              patch.dict(os.environ, {'ACTOR': 'owner', 'EVENT_NAME': 'issues', 'GH_TOKEN': 'secret'}):
+            if escrow_fails:
+                with self.assertRaisesRegex(RuntimeError, "escrow unavailable"):
+                    cso.main()
+                self.assertEqual(["escrow"], events)
+                return requests
             self.assertEqual(0, cso.main())
+            if not private and escrow.called:
+                self.assertEqual(["escrow", "disclosure"], events)
             self.assertEqual('main', overlay.call_args.kwargs['from_ref'])
         self.assertIn('risk to ignore', prompt[0])
         self.assertIn('overlay', prompt[0])
-        self.saved = save_pending.call_args.args[0] if save_pending.called else []
+        self.saved = escrow.call_args.args[0] if escrow.called else []
         return requests
 
-    def test_pending_file_is_private_and_retains_details(self):
-        with tempfile.TemporaryDirectory() as home, patch.object(cso.Path, 'home', return_value=Path(home)):
-            name = cso.save_pending([('key', finding())])
-            path = Path(home) / '.shipyard' / 'cso-pending' / name
-            self.assertEqual(0o600, path.stat().st_mode & 0o777)
-            self.assertEqual(0o700, path.parent.stat().st_mode & 0o777)
-            self.assertEqual(finding(), json.loads(path.read_text())['findings'][0][1])
-            path.parent.chmod(0o755)
+    def test_escrow_survives_runner_teardown_and_decrypts(self):
+        f = finding()
+        f['body'] += 'x' * 50000
+        calls = []
+        with tempfile.TemporaryDirectory() as td:
+            key, cert = Path(td) / 'key.pem', Path(td) / 'cert.pem'
+            subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+                            '-keyout', str(key), '-out', str(cert), '-subj', '/CN=CSO',
+                            '-days', '1'], check=True, capture_output=True)
+            log = io.StringIO()
+            with patch.object(cso, 'gh', side_effect=lambda *args: calls.append(args)), \
+                 patch.object(cso, 'REPO', 'owner/repo'), patch.object(cso, 'ISSUE', '1'), \
+                 redirect_stdout(log):
+                digest = cso.escrow_findings([('key', f)], cert.read_text())
+            self.assertNotIn(f['title'], log.getvalue())
+            for call in calls:
+                self.assertIn(call[-1][5:], log.getvalue())
+            self.assertGreater(len(calls), 1)
+            text = repr(calls)
+            self.assertNotIn(f['title'], text)
+            self.assertNotIn(f['path'], text)
+            chunks = [call[-1].split('```\n')[1].split('\n```')[0] for call in calls]
+            ciphertext = base64.b64decode(''.join(chunks))
+            self.assertEqual(digest, hashlib.sha256(ciphertext).hexdigest())
+            for index, call in enumerate(calls, 1):
+                self.assertIn(f'part:{index}/{len(calls)}', call[-1])
+            decrypted = subprocess.run(['openssl', 'cms', '-decrypt', '-binary', '-inform', 'DER',
+                                        '-recip', str(cert), '-inkey', str(key)], input=ciphertext,
+                                       capture_output=True, check=True)
+            self.assertEqual(f, json.loads(decrypted.stdout)['findings'][0][1])
+            failed_log = io.StringIO()
+            with patch.object(cso, 'gh', side_effect=RuntimeError('issue write denied')), \
+                 redirect_stdout(failed_log), self.assertRaises(RuntimeError):
+                cso.escrow_findings([('key', f)], cert.read_text())
+            logged = base64.b64decode(''.join(re.findall(r'```\n([^`]+)\n```', failed_log.getvalue())))
+            recovered = subprocess.run(['openssl', 'cms', '-decrypt', '-binary', '-inform', 'DER',
+                                        '-recip', str(cert), '-inkey', str(key)], input=logged,
+                                       capture_output=True, check=True)
+            self.assertEqual(f, json.loads(recovered.stdout)['findings'][0][1])
+
+    def test_escrow_failure_stops_disclosure(self):
+        with patch.object(cso.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1)), \
+             patch.object(cso, 'gh') as gh:
             with self.assertRaises(RuntimeError):
-                cso.save_pending([('key', finding())])
+                cso.escrow_findings([('key', finding())], 'bad certificate')
+            gh.assert_not_called()
+
+    def test_failed_escrow_never_attempts_advisory(self):
+        calls = self.run_case(False, escrow_fails=True)
+        self.assertFalse(any('security-advisories' in ' '.join(call) for call in calls))
+        self.assertNotIn('state=closed', repr(calls))
+
+    def test_public_requires_certificate_before_model(self):
+        issue = {'state': 'open', 'labels': [{'name': 'needs:cso'}]}
+        with patch.object(cso, 'api', side_effect=[{'private': False}, {'permission': 'write'}, issue]), \
+             patch.object(cso, 'main_config', return_value={}), patch.object(cso.subprocess, 'run') as run, \
+             patch.dict(os.environ, {'ACTOR': 'owner', 'EVENT_NAME': 'issues'}):
+            with self.assertRaisesRegex(ValueError, 'escrow_certificate'):
+                cso.main()
+            run.assert_not_called()
 
     def test_advisory_dedup_and_closed_advisories(self):
         marker = '<!-- cso-finding key:' + cso.finding_key(finding()) + ' -->'
@@ -202,7 +277,7 @@ class RunnerTests(unittest.TestCase):
         self.assertIn('needs:human', text)
         self.assertIn('cso-report sha:', text)
         self.assertNotIn('state=closed', text)
-        self.assertIn('finding-test.json', text)
+        self.assertIn('sha256:digest', text)
         self.assertEqual(finding(), self.saved[0][1])
 
     def test_existing_human_request_is_not_closed_on_rerun(self):

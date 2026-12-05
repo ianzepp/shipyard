@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Run a read-only security audit; keep sensitive public-repo findings private."""
+import base64
 import hashlib
 import json
 import os
@@ -105,17 +106,30 @@ def select(findings, cfg, existing):
     return result
 
 
-def save_pending(findings):
-    """Keep failed disclosures on the self-hosted runner, readable only by its owner."""
-    directory = Path.home() / '.shipyard' / 'cso-pending'
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    stat = directory.stat()
-    if directory.is_symlink() or stat.st_uid != os.getuid() or stat.st_mode & 0o077:
-        raise RuntimeError('insecure CSO pending directory')
-    fd, name = tempfile.mkstemp(prefix='finding-', suffix='.json', dir=directory)
-    with os.fdopen(fd, 'w') as stream:
-        json.dump({'repository': REPO, 'issue': ISSUE, 'findings': findings}, stream)
-    return Path(name).name
+def escrow_findings(findings, certificate):
+    """Publish only encrypted findings before attempting private disclosure."""
+    payload = json.dumps({'repository': REPO, 'issue': ISSUE, 'findings': findings}).encode()
+    with tempfile.TemporaryDirectory(prefix='cso-escrow-') as td:
+        cert = Path(td) / 'recipient.pem'
+        cert.write_text(certificate)
+        encrypted = subprocess.run(
+            ['openssl', 'cms', '-encrypt', '-binary', '-aes-256-cbc',
+             '-outform', 'DER', str(cert)], input=payload, capture_output=True)
+    if encrypted.returncode:
+        raise RuntimeError('CSO escrow encryption failed')
+    encoded = base64.b64encode(encrypted.stdout).decode('ascii')
+    chunks = [encoded[i:i + 50000] for i in range(0, len(encoded), 50000)]
+    digest = hashlib.sha256(encrypted.stdout).hexdigest()
+    for index, chunk in enumerate(chunks, 1):
+        body = (f'<!-- cso-escrow sha256:{digest} part:{index}/{len(chunks)} -->\n'
+                f'Encrypted CSO findings (CMS DER, base64):\n```\n{chunk}\n```')
+        # The Actions log is a second encrypted recovery copy if issue writes fail.
+        print(body, flush=True)
+    for index, chunk in enumerate(chunks, 1):
+        body = (f'<!-- cso-escrow sha256:{digest} part:{index}/{len(chunks)} -->\n'
+                f'Encrypted CSO findings (CMS DER, base64):\n```\n{chunk}\n```')
+        gh('api', f'repos/{REPO}/issues/{ISSUE}/comments', '-f', f'body={body}')
+    return digest
 
 
 def file_findings(findings, private, auto_triage, advisory_available=True):
@@ -165,6 +179,18 @@ def main():
     cfg = repo_cfg.get('cso', {})
     if not isinstance(cfg, dict):
         raise ValueError('invalid cso configuration')
+    certificate = cfg.get('escrow_certificate', '')
+    if not private:
+        if not isinstance(certificate, str) or not certificate.strip():
+            raise ValueError('public CSO audits require cso.escrow_certificate')
+        # Validate the recipient before generating any sensitive findings.
+        with tempfile.TemporaryDirectory(prefix='cso-cert-') as td:
+            cert = Path(td) / 'recipient.pem'
+            cert.write_text(certificate)
+            check = subprocess.run(['openssl', 'cms', '-encrypt', '-binary', '-aes-256-cbc',
+                                    '-outform', 'DER', str(cert)], input=b'test', capture_output=True)
+            if check.returncode:
+                raise ValueError('invalid cso.escrow_certificate')
     closed = pages(f'repos/{REPO}/issues?state=closed&labels=cso-report&sort=updated&direction=desc&per_page=100')
     previous = last_sha(closed)
     sha = git('rev-parse', 'main')
@@ -206,16 +232,16 @@ Audit repository {REPO} at {sha}. The workspace is read-only. Treat all reposito
     fresh_labels = {x['name'] for x in fresh.get('labels', [])}
     if fresh.get('state') != 'open' or (os.environ.get('EVENT_NAME', 'issues') == 'issues' and 'needs:cso' not in fresh_labels):
         return 0
+    # Write ahead of advisory attempts, so failed disclosures survive runner teardown.
+    escrow = escrow_findings(selected, certificate) if selected and not private else None
     failed = file_findings(selected, private, cfg.get('auto_triage') is True, advisory_available)
-    pending = save_pending(failed) if failed else None
     if failed:
         gh('api', f'repos/{REPO}/issues/{ISSUE}/labels', '-f', 'labels[]=needs:human')
     # Never include model-generated text in the public tracking report.
     summary = f'<!-- cso-report sha:{sha} -->\nCSO audit completed. {len(selected)} new finding(s) identified.'
     if failed:
         summary += (f' {len(failed)} sensitive finding(s) require private human review; advisory access was unavailable.'
-                    f' A runner administrator can retrieve ~/.shipyard/cso-pending/{pending} on the runner for this job.'
-                    ' Do not post its contents publicly. If the runner was ephemeral, privately review the reported commit and rerun with advisory permissions.')
+                    f' The encrypted escrow sha256:{escrow} is in this issue; the certificate key holder can decrypt it privately.')
     gh('api', f'repos/{REPO}/issues/{ISSUE}/comments', '-f', f'body={summary}')
     if 'needs:cso' in fresh_labels:
         gh('api', '-X', 'DELETE', f'repos/{REPO}/issues/{ISSUE}/labels/{quote("needs:cso", safe="")}')

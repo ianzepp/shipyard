@@ -86,7 +86,7 @@ From a checkout of `ianzepp/shipyard`:
 gh api -X PATCH repos/<owner>/<repo> -F delete_branch_on_merge=true
 ```
 
-Pass `--include-ceo`, `--include-cso`, and/or `--include-audit` to scaffold the optional callers. For CSO, configure an enabled `cso` role in the runner models.toml, then label a tracking issue `needs:cso` (optionally `cso-report`) or dispatch the caller. Configure `[cso]` `min_severity`, `accepted_risks`, and `auto_triage` in `.github/shipyard/config.toml`. Public high/critical findings go to private advisories; advisory permission failures produce only a redacted `needs:human` notice for manual private review. See the CSO section of `orchestration/README.md` for configuration and token limitations.
+Pass `--include-ceo`, `--include-cso`, and/or `--include-audit` to scaffold the optional callers. For CSO, configure an enabled `cso` role in the runner models.toml, then label a tracking issue `needs:cso` (optionally `cso-report`) or dispatch the caller. Configure `[cso]` `min_severity`, `accepted_risks`, and `auto_triage` in `.github/shipyard/config.toml`. Public audits require a `[cso].escrow_certificate` PEM certificate and a securely held private key; encrypted findings are posted to the tracking issue before advisory creation. Public findings go to private advisories; advisory permission failures produce only a redacted `needs:human` notice for manual private review. See the CSO section of `orchestration/README.md` for configuration and token limitations.
 
 ### Optional `.github/shipyard/config.toml`
 Commit `.github/shipyard/config.toml` in the target repo to declare trusted bot logins, custom skip/gate labels, or repo-specific prompt addenda:
