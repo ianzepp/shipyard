@@ -830,6 +830,7 @@ class GraphCache:
                 "status:pick",
                 "status:reject",
                 "needs:cto",
+                "needs:mentat",
                 "needs:judge",
                 "status:ready",
                 "status:triage",
@@ -900,7 +901,7 @@ def classify_special_node(
         or bool(lbls & ({"status:releasing", "status:bundled", "status:plan-review"} | PROTECTED_LABELS))
     ):
         return "hands_off"
-    if n in busy_issues or bool(lbls & ({"status:triage", "status:plan", "status:reject", "needs:judge", "needs:cto"} | HW_GATE_LABELS)):
+    if n in busy_issues or bool(lbls & ({"status:triage", "status:plan", "status:reject", "needs:judge", "needs:cto", "needs:mentat"} | HW_GATE_LABELS)):
         return "in_flight"
     if "status:claimed" in lbls and "status:pick" not in lbls:
         return "stale_claimed"
@@ -1348,6 +1349,8 @@ def collect_repo_state(ceo_issue: dict, is_public: bool, flows: dict) -> dict:
             stage_counts["needs:judge"] += 1
         elif "needs:cto" in lbls:
             stage_counts["needs:cto"] += 1
+        elif "needs:mentat" in lbls:
+            stage_counts["needs:mentat"] += 1
         elif "status:parked" in lbls:
             stage_counts["status:parked"] += 1
         elif "status:split" in lbls:
@@ -1396,7 +1399,7 @@ def collect_repo_state(ceo_issue: dict, is_public: bool, flows: dict) -> dict:
                 and "needs:human" not in lbls
                 and not is_unruled_language(lbls)
                 and blocked_cnt == 0
-                and not (lbls & {"status:triage", "status:plan", "status:reject", "needs:judge", "needs:cto"})
+                and not (lbls & ({"status:triage", "status:plan", "status:reject", "needs:judge", "needs:cto", "needs:mentat"} | PROTECTED_LABELS))
             ):
                 unpicked_p0.append(it)
 

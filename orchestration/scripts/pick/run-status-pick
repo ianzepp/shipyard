@@ -38,6 +38,7 @@ HOLD_LABELS = {
     "status:bundled",
     "needs:judge",
     "needs:cto",
+    "needs:mentat",
 }
 TRUSTED_BOTS = set(config.DEFAULT_TRUSTED_BOTS)
 _PERM_CACHE: dict[str, bool] = {}
