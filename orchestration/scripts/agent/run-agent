@@ -56,6 +56,10 @@ if [ -d "$TOOLS/lib" ]; then
   rm -rf "$RUNNER_TEMP/lib"
   cp -R "$TOOLS/lib" "$RUNNER_TEMP/lib"
 fi
+rm -rf "$RUNNER_TEMP/archetypes"
+if [ -d "$TOOLS/../archetypes" ]; then
+  cp -R "$TOOLS/../archetypes" "$RUNNER_TEMP/archetypes"
+fi
 ACTIONS=$RUNNER_TEMP/actions-$ISSUE.txt
 FINAL=$RUNNER_TEMP/final-$ISSUE.txt
 : > "$ACTIONS"; : > "$FINAL"; rm -f "$FINAL.error"
@@ -493,11 +497,11 @@ ${RULED_NOTE}$( [ -n "$WIP_FROM" ] && printf '## An earlier run was cut off\n\nT
 $( [ -n "$FEEDBACK" ] && [ "$MODE" != part ] && printf '## Round %s: the last round came back with this. Fix it\n\nThis branch already carries the earlier rounds'"'"' work: keep it and fix only what is below.\n\n%s\n\n' "$ROUND" "$FEEDBACK" )
 $( [ -n "$FEEDBACK" ] && [ "$MODE" = part ] && printf '## Earlier progress on this issue\n\nEarlier pull requests, already merged into main, did part of this issue. Their account of its "done when" items is below. Do only what is still open; do not redo or rework what is met. Finish **all** remaining in-lane items in this PR so the issue can close (`Fixes`), rather than peeling off another small slice.\n\n%s\n\n' "$FEEDBACK" )
 EOF
-AGENT_ADDENDUM=$(python3 - "$RUNNER_TEMP/lib" "$WORK" <<'INNER_PY'
+AGENT_ADDENDUM=$(python3 - "$RUNNER_TEMP/lib" "$WORK" "$RUNNER_TEMP/archetypes" <<'INNER_PY'
 import sys
 sys.path.insert(0, sys.argv[1])
-import config as shipyard_config
-print(shipyard_config.prompt_addendum("agent", sys.argv[2]))
+import prompts
+print(prompts.compose_role_overlay("agent", sys.argv[2], archetypes_dir=sys.argv[3]))
 INNER_PY
 )
 cat >> "$BRIEF" <<EOF

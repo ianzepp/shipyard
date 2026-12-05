@@ -30,6 +30,7 @@ from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import config as shipyard_config
+import prompts
 import done_when
 import gh_tokens
 
@@ -400,7 +401,7 @@ Be terse, factual, and grounded in exact file paths and SHAs.
 """
         prompt_path = tdir / "prompt.md"
         out_path = tdir / "decision.json"
-        prompt_path.write_text(prompt)
+        prompt_path.write_text(prompt + "\n\n" + prompts.compose_role_overlay("reject"))
 
         llm_env = gh_tokens.scrub_env()
         proc = subprocess.run(

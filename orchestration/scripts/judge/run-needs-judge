@@ -21,6 +21,7 @@ from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import config as shipyard_config
+import prompts
 import gh_tokens
 
 REPO = os.environ["REPO"]
@@ -293,7 +294,7 @@ End on the final line with EXACTLY ONE machine-readable tag:
 """
         prompt_path = tdir / "prompt.md"
         out_path = tdir / "verdict.md"
-        prompt_path.write_text(prompt)
+        prompt_path.write_text(prompt + "\n\n" + prompts.compose_role_overlay("judge"))
 
         pi_json = ORG_TOOLS / "agent" / "pi-json"
         llm_env = gh_tokens.scrub_env()

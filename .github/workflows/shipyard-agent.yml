@@ -114,7 +114,9 @@ jobs:
           repo=$(bash "$tools/lane/prepare" "main")
           git -C "$repo" remote set-url origin "https://github.com/${{ github.repository }}.git"
           agent_script="$tools/agent/run-agent"
-          if [ -x "$repo/.shipyard/run-agent" ]; then
+          if [ -x "$repo/.github/shipyard/run-agent" ]; then
+            agent_script="$repo/.github/shipyard/run-agent"
+          elif [ -x "$repo/.shipyard/run-agent" ]; then
             agent_script="$repo/.shipyard/run-agent"
           fi
           {

@@ -61,7 +61,7 @@ Optional runner `.env` variables:
 * `SHIPYARD_GIT_NAME` / `SHIPYARD_GIT_EMAIL` — commit identity for agent commits.
 * `SHIPYARD_MIRROR_BASE` — optional local LAN git mirror prefix (e.g. `git@mirror.local:`) to speed up unshallowing large repos.
 
-## Optional Repo Configuration (`.shipyard/config.toml`)
+## Optional Repo Configuration (`.github/shipyard/config.toml`)
 
 Repositories can customize prompts, labels, and local proof checks without modifying Shipyard:
 
@@ -76,16 +76,22 @@ gate_ruled_label = ""      # defaults to "<gate_label>:ruled"
 low_priority_labels = []
 
 [prompts]
-# Inline text or repo-relative path (also auto-loads .shipyard/prompts/<stage>.md)
-agent = ".shipyard/prompts/agent.md"
-review = ".shipyard/prompts/review.md"
-triage = ".shipyard/prompts/triage.md"
-plan = ".shipyard/prompts/plan.md"
+# Inline text or repo-relative path (also auto-loads .github/shipyard/prompts/<stage>.md)
+agent = ".github/shipyard/prompts/agent.md"
+review = ".github/shipyard/prompts/review.md"
+triage = ".github/shipyard/prompts/triage.md"
+plan = ".github/shipyard/prompts/plan.md"
 ```
 
 Shipyard creates `shipyard/issue-<n>` branches by default. `[repo].branch_prefix` takes precedence over `SHIPYARD_BRANCH_PREFIX`; existing `agent/` branches remain recognized during migration.
 
-If an executable `.shipyard/check-changed` exists in the repository, `run-agent` delegates local hand-in verification to it automatically.
+If an executable `.github/shipyard/check-changed` exists in the repository, `run-agent` delegates local hand-in verification to it automatically.
+
+### Prompt overlays
+
+Layer 1 is the built-in role prompt and its safety rules. Layer 2 loads `context.md` and `<role>.md` from each `orchestration/archetypes/<name>/` listed in `[repo].archetypes`. Layer 3 loads `.github/shipyard/context.md` and `[context]` fields (`environment`, `trust_boundaries`, `sensitive_paths`, `invariants`). Layer 4 loads `.github/shipyard/prompts/<role>.md`, or the inline text or repo-relative file in `[prompts].<role>`, and the `[<role>]` section. Each overlay layer is capped at 4096 bytes. Overlays cannot override safety rules, schemas, read-only boundaries, or rulings. Review reads repository overlays and config from `origin/main`, not the pull request.
+
+Config resolution is `SHIPYARD_CONFIG`, `.github/shipyard/config.toml`, `.github/shipyard.toml`, then legacy `.shipyard/config.toml`. Local `run-agent` and `check-changed` hooks prefer `.github/shipyard/` with a legacy `.shipyard/` fallback.
 
 ## Bootstrapping a Consumer Repository
 

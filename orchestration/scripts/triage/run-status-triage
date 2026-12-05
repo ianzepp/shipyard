@@ -20,6 +20,7 @@ from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import config as shipyard_config
+import prompts
 import done_when
 import gh_tokens
 
@@ -401,7 +402,7 @@ def main() -> int:
                 print(r_mat.stderr[-1000:], file=sys.stderr)
                 return post_infra_failure("could not gather the open issues and history.")
 
-            triage_addendum = shipyard_config.prompt_addendum("triage", work)
+            triage_addendum = prompts.compose_role_overlay("triage", work)
             addendum_block = f"\n\n## Repository-specific triage rules\n\n{triage_addendum}\n" if triage_addendum else ""
             prompt = f"""You triage one open GitHub issue in repository "{REPO}" for the operator:
 every issue goes into a bucket, and you supply the facts that decide which. You have read-only tools

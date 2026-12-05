@@ -21,6 +21,7 @@ from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import config as shipyard_config
+import prompts
 import gh_tokens
 
 REPO = os.environ["REPO"]
@@ -247,7 +248,7 @@ def main() -> int:
         else:
             plan_rule = "If a design/policy decision requires the operator, list it under Open Questions instead of settling it."
 
-        plan_addendum = shipyard_config.prompt_addendum("plan")
+        plan_addendum = prompts.compose_role_overlay("plan")
         addendum_line = f"\n- Repository-specific rules:\n{plan_addendum}" if plan_addendum else ""
         prompt = f"""You clarify the specification for one GitHub issue in repository "{REPO}" at commit `{sha}` (`main`).
 Your output will be placed in a `## Plan` section at the bottom of the issue body right underneath
