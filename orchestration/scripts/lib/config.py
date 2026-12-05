@@ -7,8 +7,12 @@ free of org-, host-, or language-specific hardcoding.
 
 from __future__ import annotations
 
+import datetime
+import json
 import os
 import subprocess
+import tempfile
+import urllib.request
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -27,6 +31,7 @@ DEFAULT_SKIP_LABELS = frozenset({
 DEFAULT_STRIP_PREFIXES = ("size:", "peer:", "verify:")
 
 _CONFIG_CACHE: dict[str, dict[str, Any]] = {}
+_MODELS_TEMP: tempfile.TemporaryDirectory | None = None
 
 
 def clear_cache() -> None:
@@ -76,25 +81,173 @@ def load_repo_config(repo_root: str | Path | None = None) -> dict[str, Any]:
     return data
 
 
-def resolve_models_toml() -> Path:
-    """Resolve `models.toml` path from `MODELS_TOML`, lane root cache, or XDG/home config."""
-    env_path = (os.environ.get("MODELS_TOML") or os.environ.get("SHIPYARD_MODELS_TOML") or "").strip()
-    if env_path:
-        return Path(env_path)
-    lane_dir = (os.environ.get("LANE_DIR") or "").strip()
+def _repo_models(root: Path | None, trusted_ref: str | None) -> Path | None:
+    if root is None:
+        return None
+    if trusted_ref is None:
+        path = root / ".github/shipyard/models.toml"
+        return path if path.is_file() else None
+    result = subprocess.run(
+        ["git", "show", "--no-ext-diff", "--no-textconv", "--end-of-options",
+         f"{trusted_ref}:.github/shipyard/models.toml"],
+        cwd=root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False,
+    )
+    if result.returncode:
+        return None
+    fd, name = tempfile.mkstemp(prefix="shipyard-trusted-models-", suffix=".toml",
+                                dir=os.environ.get("RUNNER_TEMP") or None)
+    with os.fdopen(fd, "wb") as f:
+        f.write(result.stdout)
+    return Path(name)
+
+
+class _HTTPSRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not newurl.lower().startswith("https://"):
+            fp.close()
+            raise ValueError("insecure redirect")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _fallback_models() -> Path:
+    for key in ("MODELS_TOML", "SHIPYARD_MODELS_TOML"):
+        value = os.environ.get(key, "").strip()
+        if value and Path(value).is_file():
+            return Path(value)
+    url = os.environ.get("MODELS_TOML_URL", "").strip()
+    if url:
+        if not url.startswith("https://"):
+            raise ValueError("MODELS_TOML_URL must use HTTPS")
+        global _MODELS_TEMP
+        if os.environ.get("RUNNER_TEMP"):
+            cache_dir = Path(os.environ["RUNNER_TEMP"])
+        else:
+            if _MODELS_TEMP is None:
+                _MODELS_TEMP = tempfile.TemporaryDirectory(prefix="shipyard-models-")
+            cache_dir = Path(_MODELS_TEMP.name)
+        cache = cache_dir / "shipyard-models.toml"
+        if cache.is_file():
+            return cache
+        try:
+            request = urllib.request.Request(url)
+            if os.environ.get("MODELS_TOML_TOKEN"):
+                request.add_unredirected_header("Authorization", "Bearer " + os.environ["MODELS_TOML_TOKEN"])
+            with urllib.request.build_opener(_HTTPSRedirectHandler()).open(request, timeout=15) as response:
+                if not response.geturl().startswith("https://"):
+                    raise ValueError("insecure redirect")
+                data = response.read()
+            fd, tmp = tempfile.mkstemp(prefix=".shipyard-models-", dir=cache_dir)
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(data)
+                os.replace(tmp, cache)
+            finally:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+        except Exception:
+            raise RuntimeError("Unable to fetch MODELS_TOML_URL") from None
+        return cache
+    lane_dir = os.environ.get("LANE_DIR", "").strip()
     if lane_dir:
-        # Standard lane layout: <root>/trees/<lane> -> <root>/cache/models.toml
-        cand = Path(lane_dir).parent.parent / "cache" / "models.toml"
-        if cand.is_file():
-            return cand
-        cand2 = Path(lane_dir) / "cache" / "models.toml"
-        if cand2.is_file():
-            return cand2
+        for cand in (Path(lane_dir).parent.parent / "cache/models.toml",
+                     Path(lane_dir) / "cache/models.toml"):
+            if cand.is_file():
+                return cand
     xdg = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
-    cand3 = xdg / "shipyard" / "models.toml"
-    if cand3.is_file():
-        return cand3
-    return cand3
+    return xdg / "shipyard/models.toml"
+
+
+def _validate_models(cfg: dict) -> dict:
+    try:
+        from .models import _providers
+    except ImportError:
+        from models import _providers
+    _providers(cfg)
+    return cfg
+
+
+def _load_repo_models(repo: Path) -> tuple[dict, bool]:
+    with repo.open("rb") as f:
+        cfg = tomllib.load(f)
+    if "inherit_runner" in cfg and not isinstance(cfg["inherit_runner"], bool):
+        raise ValueError("inherit_runner must be a boolean")
+    if not cfg.get("inherit_runner", False):
+        return _validate_models(cfg), False
+    fallback = _fallback_models()
+    if not fallback.is_file():
+        return _validate_models(cfg), False
+    with fallback.open("rb") as f:
+        merged = tomllib.load(f)
+    for key, value in cfg.items():
+        if key == "providers":
+            if not isinstance(value, dict) or not isinstance(merged.get(key, {}), dict):
+                raise ValueError("providers must be a table")
+            providers = dict(merged.get(key, {}))
+            for name, provider in value.items():
+                if not isinstance(provider, dict) or not isinstance(providers.get(name, {}), dict):
+                    raise ValueError(f"provider {name} must be a table")
+                providers[name] = {**providers.get(name, {}), **provider}
+            merged[key] = providers
+        elif key in ("models", "roles"):
+            identity = "tier" if key == "models" else "name"
+            replaced = {row.get(identity) for row in value}
+            merged[key] = [row for row in merged.get(key, []) if row.get(identity) not in replaced] + value
+        else:
+            merged[key] = value
+    return _validate_models(merged), True
+
+
+def _toml_string(value: str) -> str:
+    # JSON leaves DEL literal when emitting Unicode; TOML requires it escaped.
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
+def _toml_value(value: Any) -> str:
+    # Inline tables let a resolved file represent arbitrary TOML tables without
+    # depending on a third-party TOML writer. Values came from tomllib.
+    if isinstance(value, str):
+        return _toml_string(value)
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (datetime.datetime, datetime.date, datetime.time)):
+        return value.isoformat()
+    if isinstance(value, (int, float)):
+        return repr(value)
+    if isinstance(value, list):
+        return "[" + ", ".join(_toml_value(item) for item in value) + "]"
+    if isinstance(value, dict):
+        return "{ " + ", ".join(_toml_string(k) + " = " + _toml_value(v) for k, v in value.items()) + " }"
+    raise ValueError("unsupported TOML value")
+
+
+def resolve_models_toml(repo_root: str | Path | None = None, *, trusted_ref: str | None = None) -> Path:
+    """Resolve a path, materializing inherited configurations for file-based callers."""
+    root = Path(repo_root) if repo_root is not None else find_repo_root()
+    repo = _repo_models(root, trusted_ref)
+    if repo is None:
+        return _fallback_models()
+    cfg, inherited = _load_repo_models(repo)
+    if not inherited:
+        return repo
+    fd, name = tempfile.mkstemp(prefix="shipyard-merged-models-", suffix=".toml",
+                                dir=os.environ.get("RUNNER_TEMP") or None)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        for key, value in cfg.items():
+            f.write(_toml_string(key) + " = " + _toml_value(value) + "\n")
+    return Path(name)
+
+
+def load_models_config(repo_root: str | Path | None = None, *, trusted_ref: str | None = None) -> dict:
+    """Load model configuration, optionally inheriting the first runner fallback."""
+    root = Path(repo_root) if repo_root is not None else find_repo_root()
+    repo = _repo_models(root, trusted_ref)
+    if repo is not None:
+        return _load_repo_models(repo)[0]
+    path = _fallback_models()
+    if not path.is_file():
+        return {}
+    with path.open("rb") as f:
+        return _validate_models(tomllib.load(f))
 
 
 def resolve_usage_log() -> Path | None:

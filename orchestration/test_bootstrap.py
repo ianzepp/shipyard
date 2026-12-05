@@ -7,6 +7,8 @@ import io
 import json
 from pathlib import Path
 import re
+import subprocess
+import sys
 import tempfile
 import tomllib
 import unittest
@@ -51,6 +53,21 @@ class RenderCallersTests(unittest.TestCase):
     def test_stuck_caller_matches_checked_in_workflow(self):
         files = bootstrap.render_callers('["self-hosted", "shipyard"]', "main", include_ceo=False, include_audit=False)
         self.assertEqual(files["status-stuck.yml"], (HERE.parent / ".github/workflows/status-stuck.yml").read_text())
+
+    def test_include_cso(self):
+        files = bootstrap.render_callers('["runner"]', 'v1', include_ceo=False, include_audit=False, include_cso=True)
+        caller = files['needs-cso.yml']
+        self.assertIn('shipyard-needs-cso.yml@v1', caller)
+        self.assertIn("github.event.label.name == 'needs:cso'", caller)
+        self.assertIn('workflow_dispatch:', caller)
+        self.assertIn('shipyard_ref: v1', caller)
+        self.assertNotIn('needs-cso.yml', bootstrap.render_callers('["runner"]', 'v1', include_ceo=False, include_audit=False))
+
+    def test_include_cso_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run([sys.executable, str(HERE / 'bootstrap'), 'example/demo',
+                            '--workflows', tmp, '--include-cso'], check=True, capture_output=True, text=True)
+            self.assertTrue((Path(tmp) / 'needs-cso.yml').is_file())
 
     def test_invalid_runners(self):
         for value in ("not json", "[", '"runner"', '{}', 'null', '["runner", 1]', '[true]', '[null]'):
