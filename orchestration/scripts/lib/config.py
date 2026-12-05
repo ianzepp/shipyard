@@ -101,6 +101,14 @@ def _repo_models(root: Path | None, trusted_ref: str | None) -> Path | None:
     return Path(name)
 
 
+class _HTTPSRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not newurl.lower().startswith("https://"):
+            fp.close()
+            raise ValueError("insecure redirect")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _fallback_models() -> Path:
     for key in ("MODELS_TOML", "SHIPYARD_MODELS_TOML"):
         value = os.environ.get(key, "").strip()
@@ -124,7 +132,7 @@ def _fallback_models() -> Path:
             request = urllib.request.Request(url)
             if os.environ.get("MODELS_TOML_TOKEN"):
                 request.add_unredirected_header("Authorization", "Bearer " + os.environ["MODELS_TOML_TOKEN"])
-            with urllib.request.urlopen(request, timeout=15) as response:
+            with urllib.request.build_opener(_HTTPSRedirectHandler()).open(request, timeout=15) as response:
                 if not response.geturl().startswith("https://"):
                     raise ValueError("insecure redirect")
                 data = response.read()

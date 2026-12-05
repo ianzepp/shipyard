@@ -108,7 +108,7 @@ class ModelsConfigTest(unittest.TestCase):
             response.__enter__.return_value = response
             response.geturl.return_value = 'https://example.test/models'
             response.read.return_value = b'remote=true\n'
-            with mock.patch('urllib.request.urlopen', return_value=response) as fetch:
+            with mock.patch('urllib.request.OpenerDirector.open', return_value=response) as fetch:
                 os.environ['MODELS_TOML_TOKEN'] = 'super-secret'
                 path = config.resolve_models_toml(root)
                 self.assertEqual(path.read_bytes(), b'remote=true\n')
@@ -119,7 +119,7 @@ class ModelsConfigTest(unittest.TestCase):
                 self.assertEqual(fetch.call_args.kwargs['timeout'], 15)
                 self.assertNotIn('super-secret', path.read_text())
             path.unlink()
-            with mock.patch('urllib.request.urlopen', side_effect=Exception('super-secret')):
+            with mock.patch('urllib.request.OpenerDirector.open', side_effect=Exception('super-secret')):
                 with self.assertRaisesRegex(RuntimeError, '^Unable to fetch MODELS_TOML_URL$'):
                     config.resolve_models_toml(root)
             os.environ.pop('MODELS_TOML_URL')
@@ -169,7 +169,7 @@ class ModelsConfigTest(unittest.TestCase):
             response.__enter__.return_value = response
             response.geturl.return_value = 'https://example.test'
             response.read.return_value = b'x=1'
-            with mock.patch('urllib.request.urlopen', return_value=response) as fetch:
+            with mock.patch('urllib.request.OpenerDirector.open', return_value=response) as fetch:
                 config.resolve_models_toml(td)
                 self.assertIsNone(fetch.call_args.args[0].get_header('Authorization'))
 
@@ -201,7 +201,7 @@ class ModelsConfigTest(unittest.TestCase):
             response.__enter__.return_value = response
             response.geturl.return_value = 'https://example.test'
             response.read.return_value = b'x=1'
-            with mock.patch('urllib.request.urlopen', return_value=response), mock.patch('config.os.replace', side_effect=OSError('secret')):
+            with mock.patch('urllib.request.OpenerDirector.open', return_value=response), mock.patch('config.os.replace', side_effect=OSError('secret')):
                 with self.assertRaisesRegex(RuntimeError, '^Unable to fetch MODELS_TOML_URL$'):
                     config.resolve_models_toml(td)
             self.assertEqual(list(Path(td).iterdir()), [])
@@ -227,13 +227,60 @@ class ModelsConfigTest(unittest.TestCase):
             xdg.write_text('xdg=true')
             self.assertEqual(config.resolve_models_toml(root), xdg)
 
+    def test_https_redirect_cannot_downgrade_even_if_it_would_return_to_https(self):
+        import io
+        import urllib.request
+        from email.message import Message
+        from urllib.response import addinfourl
+
+        visited = []
+
+        class Transport(urllib.request.BaseHandler):
+            handler_order = 100
+
+            def https_open(self, request):
+                visited.append(request.full_url)
+                headers = Message()
+                headers['Location'] = 'http://example.test/intermediate'
+                response = addinfourl(io.BytesIO(b''), headers, request.full_url, 302)
+                response.msg = 'Found'
+                return response
+
+            def http_open(self, request):
+                visited.append(request.full_url)
+                headers = Message()
+                headers['Location'] = 'https://example.test/final'
+                response = addinfourl(io.BytesIO(b''), headers, request.full_url, 302)
+                response.msg = 'Found'
+                return response
+
+        build_opener = urllib.request.build_opener
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {
+            'RUNNER_TEMP': td, 'MODELS_TOML_URL': 'https://example.test/start',
+            'MODELS_TOML_TOKEN': 'private',
+        }, clear=True), mock.patch('urllib.request.build_opener',
+                                  side_effect=lambda handler: build_opener(handler, Transport())):
+            with self.assertRaisesRegex(RuntimeError, '^Unable to fetch MODELS_TOML_URL$'):
+                config.resolve_models_toml(td)
+            self.assertEqual(visited, ['https://example.test/start'])
+            self.assertFalse((Path(td) / 'shipyard-models.toml').exists())
+
+    def test_https_redirect_is_allowed_without_forwarding_token(self):
+        import urllib.request
+        request = urllib.request.Request('https://example.test/start')
+        request.add_unredirected_header('Authorization', 'Bearer private')
+        redirected = config._HTTPSRedirectHandler().redirect_request(
+            request, None, 302, 'found', {}, 'https://other.test/models')
+        self.assertEqual(redirected.full_url, 'https://other.test/models')
+        self.assertIsNone(redirected.get_header('Authorization'))
+
     def test_redirect_does_not_forward_token_and_rejects_http(self):
         import urllib.request
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {'RUNNER_TEMP': td, 'MODELS_TOML_URL': 'https://example.test', 'MODELS_TOML_TOKEN': 'private'}, clear=True):
             response = mock.MagicMock()
             response.__enter__.return_value = response
             response.geturl.return_value = 'http://example.test'
-            with mock.patch('urllib.request.urlopen', return_value=response) as fetch:
+            with mock.patch('urllib.request.OpenerDirector.open', return_value=response) as fetch:
                 with self.assertRaisesRegex(RuntimeError, '^Unable to fetch MODELS_TOML_URL$'):
                     config.resolve_models_toml(td)
                 request = fetch.call_args.args[0]
