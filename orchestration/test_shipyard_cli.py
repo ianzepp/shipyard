@@ -197,6 +197,68 @@ class ShipyardTest(unittest.TestCase):
         with mock.patch.dict(os.environ, env, clear=True):
             self.assertEqual(json.loads(gh_tokens.run_gh(['api', 'thing']))['auth'], 'Bearer read-secret')
 
+    def test_copied_tools_resolution_and_redirect_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tools = Path(tmp) / "scripts"
+            tools.mkdir()
+            cli = Path(tmp) / "shipyard"
+            cli.write_text("#!/bin/sh\nexit 0\n")
+            cli.chmod(0o755)
+            with mock.patch.dict(os.environ, {"ORG_TOOLS": str(tools), "SHIPYARD_API_URL": self.url}, clear=True):
+                self.assertEqual(gh_tokens.shipyard_cli(), str(cli))
+                cli.unlink()
+                self.assertEqual(gh_tokens.shipyard_cli(), str(cli))
+                with self.assertRaises(FileNotFoundError):
+                    gh_tokens.run_gh(["api", "thing"])
+            with mock.patch.dict(os.environ, {"SHIPYARD_CLI": "gh", "SHIPYARD_API_URL": self.url}, clear=True):
+                self.assertTrue(os.path.isabs(gh_tokens.shipyard_cli()))
+                with self.assertRaises(FileNotFoundError):
+                    gh_tokens.run_gh(["api", "thing"])
+            with mock.patch.dict(os.environ, {"ORG_TOOLS": str(tools)}, clear=True):
+                self.assertEqual(gh_tokens.shipyard_cli(), "gh")
+
+    def test_agent_dispatches_workflows_via_rest(self):
+        source = (HERE / "scripts" / "agent" / "run-agent").read_text()
+        block = source[source.index('if [ "${DISPATCH_CI:-0}" = 1 ]; then'):source.index('OUTCOME=pr')]
+        for workflow in ("studio-ci.yml", "ci.yml"):
+            with self.subTest(workflow=workflow), tempfile.TemporaryDirectory() as tmp:
+                workflows = Path(tmp) / ".github" / "workflows"
+                workflows.mkdir(parents=True)
+                (workflows / workflow).touch()
+                self.server.calls.clear()
+                env = dict(os.environ, DISPATCH_CI="1", REPO="org/repo", BRANCH="shipyard/issue-7",
+                           SHIPYARD_CLI=str(HERE / "shipyard"), SHIPYARD_API_URL=self.url,
+                           SHIPYARD_API_TOKEN="dispatch-token")
+                p = subprocess.run(["bash", "-c", 'say() { echo "$*" >&2; };\n' + block],
+                                   cwd=tmp, env=env, capture_output=True, text=True)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertEqual(len(self.server.calls), 1)
+                method, path, headers, body = self.server.calls[0]
+                self.assertEqual((method, path), ("POST", f"/repos/org/repo/actions/workflows/{workflow}/dispatches"))
+                self.assertEqual(headers["Authorization"], "Bearer dispatch-token")
+                self.assertEqual(json.loads(body), {"ref": "shipyard/issue-7"})
+
+    def test_review_post_uses_redirect_and_forge_token(self):
+        import importlib.machinery
+        import importlib.util
+        path = HERE / "scripts" / "review" / "post-review"
+        loader = importlib.machinery.SourceFileLoader("redirect_post_review", str(path))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        post = importlib.util.module_from_spec(spec)
+        loader.exec_module(post)
+        env = {"SHIPYARD_API_URL": self.url, "SHIPYARD_API_TOKEN": "default", "GH_TOKEN": "write-secret"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            result = post.gh_api("repos/org/repo/pulls/12/reviews", {"event": "COMMENT"}, "review-token")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        method, path, headers, body = self.server.calls[-1]
+        self.assertEqual((method, path), ("POST", "/repos/org/repo/pulls/12/reviews"))
+        self.assertEqual(headers["Authorization"], "Bearer default")
+        self.assertEqual(json.loads(body), {"event": "COMMENT"})
+        with mock.patch.dict(os.environ, {"SHIPYARD_API_URL": self.url}, clear=True):
+            result = post.gh_api("repos/org/repo/pulls/12/reviews", {"event": "COMMENT"}, "review-token")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.server.calls[-1][2]["Authorization"], "Bearer review-token")
+
     def test_gh_tokens_routing_fallback_and_scrub(self):
         env = {'SHIPYARD_API_URL': self.url, 'GH_TOKEN': 'write-secret', 'GH_READ_TOKEN': 'read-secret'}
         with mock.patch.dict(os.environ, env, clear=True):
@@ -210,6 +272,64 @@ class ShipyardTest(unittest.TestCase):
         self.assertEqual(gh_tokens.scrub_env({'SHIPYARD_API_TOKEN': 'secret', 'PATH': 'ok'}), {'PATH': 'ok'})
         cfg = models.ProviderConfig(name="test")
         self.assertNotIn('SHIPYARD_API_TOKEN', models.build_provider_env(cfg, {'SHIPYARD_API_TOKEN': 'secret'}))
+
+
+class ForgeInvocationGuard(unittest.TestCase):
+    @staticmethod
+    def forbidden(text):
+        import re
+        # Covers shell invocations and the literal argument vectors used by Python
+        # wrappers/subprocess calls (also inside shell heredocs).
+        text = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+        shell = r"\bgh\s+(?:(?:-R|--repo)\s+\S+\s+)?(?:issue|pr|workflow|label)\b"
+        vector = r'''(?:\[\s*["']gh["']\s*,\s*|\b(?:gh|gh_json|run_gh)\s*\(\s*\[?\s*)["'](?:issue|pr|workflow|label)["']'''
+        direct_api = r"(?:^|[;|&($]\s*)gh\s+api\b"
+        if re.search(shell + "|" + vector + "|" + direct_api, text, re.MULTILINE):
+            return True
+        # Also catch literal vectors with global flags before the subcommand.
+        import ast
+        try:
+            tree = ast.parse(text)
+        except SyntaxError:  # Shell scripts, including their heredocs, are covered above.
+            return False
+        banned = {"issue", "pr", "workflow", "label"}
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not node.args:
+                continue
+            first = node.args[0]
+            if len(node.args) > 1 and isinstance(first, ast.Constant) and first.value == "api" and isinstance(node.args[1], ast.Constant) and node.args[1].value == "graphql":
+                return True
+            if isinstance(first, (ast.List, ast.Tuple)):
+                values = [v.value if isinstance(v, ast.Constant) else None for v in first.elts]
+                if values and values[0] == "gh" and any(v in banned | {"api"} for v in values[1:] if isinstance(v, str)):
+                    return True
+                if values[:2] == ["api", "graphql"]:
+                    return True
+                if isinstance(node.func, ast.Attribute) and node.func.attr == "run_gh" and values and values[0] in banned:
+                    return True
+        return False
+
+    def test_detector_catches_shell_and_python_calls(self):
+        for bad in ('gh pr view 1', 'gh("issue", "list")', '["gh", "label", "create"]',
+                    'run_gh(["workflow", "run"])', 'gh_json(\n "pr", "view")',
+                    'gh -R org/repo pr view 1', 'subprocess.run(["gh", "-R", repo, "pr", "view"])',
+                    'gh api repos/o/r', 'gh("api", "graphql")'):
+            with self.subTest(bad=bad):
+                self.assertTrue(self.forbidden(bad))
+        self.assertFalse(self.forbidden('# gh pr view 1\ngh("api", "repos/x")'))
+
+    def test_production_scripts_use_rest_not_gh_subcommands(self):
+        bad = []
+        for path in (HERE / "scripts").rglob("*"):
+            if not path.is_file() or "__pycache__" in path.parts or path.name.startswith("test_") or path.name.endswith("_test.py"):
+                continue
+            try:
+                text = path.read_text()
+            except UnicodeDecodeError:
+                continue
+            if self.forbidden(text):
+                bad.append(str(path.relative_to(HERE)))
+        self.assertEqual(bad, [])
 
 
 if __name__ == '__main__':

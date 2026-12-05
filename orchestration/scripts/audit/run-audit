@@ -23,10 +23,47 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(
 import config as shipyard_config
 import prompts
 import gh_tokens
+from forge_links import issue_numbers
 
 
 def gh(*args, inp=None, check=True):
     return gh_tokens.run_gh(args, timeout=120, inp=inp, check=check)
+
+
+def pages(path):
+    data = json.loads(gh("api", "--paginate", "--slurp", path) or "[]")
+    return [item for page in data for item in page]
+
+
+def list_pages(path):
+    """Yield REST pages on demand so bounded indexes do not fetch the entire repo."""
+    page = 1
+    while True:
+        separator = "&" if "?" in path else "?"
+        batch = json.loads(gh("api", f"{path}{separator}per_page=100&page={page}"))
+        if not isinstance(batch, list):
+            raise ValueError(f"expected a list from {path}")
+        yield batch
+        if len(batch) < 100:
+            break
+        page += 1
+
+
+def recent_merged_prs(cutoff):
+    result = []
+    for batch in list_pages(f"repos/{REPO}/pulls?state=closed&sort=updated&direction=desc"):
+        for pr in batch:
+            updated = pr.get("updated_at")
+            if updated and datetime.fromisoformat(updated.replace("Z", "+00:00")).timestamp() < cutoff:
+                return result  # ordered by update; merge time cannot be later than update
+            if pr.get("merged_at"):
+                result.append(pr_shape(pr))
+    return result
+
+
+def pr_shape(pr):
+    return {**pr, "author": pr.get("user"), "mergedAt": pr.get("merged_at"),
+            "mergeCommit": {"oid": pr.get("merge_commit_sha")}}
 
 
 def sanitize_body(text):
@@ -58,8 +95,12 @@ def extract_issue_nums(pr):
 
 
 def fetch_open_issues_index(dest):
-    issues = json.loads(gh("issue", "list", "-R", REPO, "--state", "open", "--limit", "300",
-                           "--json", "number,title,labels") or "[]")
+    issues = []
+    for batch in list_pages(f"repos/{REPO}/issues?state=open"):
+        issues.extend(i for i in batch if not i.get("pull_request"))
+        if len(issues) >= 300:
+            break
+    issues = issues[:300]
     lines = [f"# Open issues on {REPO} (grep before filing to avoid duplicates)\n"]
     for i in issues:
         lbls = ", ".join(l["name"] for l in (i.get("labels") or []))
@@ -81,14 +122,12 @@ def merge_commit_in_head(oid, repo_root=ROOT):
 
 
 def gather_pr_context(num, out_dir):
-    pr = json.loads(gh(
-        "pr", "view", str(num), "-R", REPO, "--json",
-        "number,title,body,author,mergedAt,mergeCommit,commits,reviews,comments,closingIssuesReferences,labels",
-    ))
+    pr = pr_shape(json.loads(gh("api", f"repos/{REPO}/pulls/{num}")))
+    pr["reviews"] = [{**r, "author": r.get("user")} for r in pages(f"repos/{REPO}/pulls/{num}/reviews?per_page=100")]
     inline_comments = json.loads(gh("api", "--paginate", "--slurp", f"repos/{REPO}/pulls/{num}/comments", check=False) or "[]")
     inline_flat = [c for pg in inline_comments for c in (pg if isinstance(pg, list) else [pg])]
 
-    diff_raw = gh("pr", "diff", str(num), "-R", REPO, check=False)
+    diff_raw = gh("api", "-H", "Accept: application/vnd.github.diff", f"repos/{REPO}/pulls/{num}", check=False)
     if not diff_raw.strip() and (pr.get("mergeCommit") or {}).get("oid"):
         oid = pr["mergeCommit"]["oid"]
         diff_raw = subprocess.run(["git", "show", "--format=", oid], capture_output=True, text=True).stdout
@@ -97,12 +136,14 @@ def gather_pr_context(num, out_dir):
     with open(diff_path, "w") as f:
         f.write(diff_clean)
 
-    issue_nums = extract_issue_nums(pr)
+    timeline = pages(f"repos/{REPO}/issues/{num}/timeline?per_page=100")
+    issue_nums = list(dict.fromkeys(issue_numbers(pr, timeline, REPO) + extract_issue_nums(pr)))[:6]
     issues_md = []
     for inum in issue_nums:
         try:
-            iss = json.loads(gh("issue", "view", str(inum), "-R", REPO, "--json",
-                                "number,title,state,labels,body,comments"))
+            iss = json.loads(gh("api", f"repos/{REPO}/issues/{inum}"))
+            iss["comments"] = [{**c, "author": c.get("user"), "createdAt": c.get("created_at")}
+                               for c in pages(f"repos/{REPO}/issues/{inum}/comments?per_page=100")]
         except Exception:
             continue
         lbls = ", ".join(l["name"] for l in (iss.get("labels") or []))
@@ -205,9 +246,8 @@ def validate_verdict(data):
 def main():
     out_dir = tempfile.mkdtemp(prefix="pr-audit-", dir=os.environ.get("RUNNER_TEMP", "/tmp"))
     sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-    prs = json.loads(gh("pr", "list", "-R", REPO, "--state", "merged", "--limit", "300",
-                        "--json", "number,title,mergedAt,mergeCommit,labels") or "[]")
     cutoff = time.time() - WINDOW_H * 3600
+    prs = recent_merged_prs(cutoff)
     eligible = []
     for p in prs:
         m = p.get("mergedAt")
@@ -228,8 +268,8 @@ def main():
 
     batch = eligible[:MAX_PRS]
     remaining = max(0, len(eligible) - len(batch))
-    gh("label", "create", "audited", "-R", REPO, "--color", "0e8a16",
-       "--description", "Post-merge PR audit completed", check=False)
+    gh("api", "-X", "POST", f"repos/{REPO}/labels", "-f", "name=audited", "-f", "color=0e8a16",
+       "-f", "description=Post-merge PR audit completed", check=False)
 
     open_issues_path = os.path.join(out_dir, "open-issues.md")
     fetch_open_issues_index(open_issues_path)
@@ -261,7 +301,8 @@ def main():
                 remaining += 1
                 continue
 
-            raw = json.load(open(verdict_path)).get("structured_output")
+            with open(verdict_path) as verdict_file:
+                raw = json.load(verdict_file).get("structured_output")
             parsed, err = validate_verdict(raw)
             if err:
                 print(f"PR #{num}: malformed auditor verdict: {err}", file=sys.stderr)
@@ -273,31 +314,27 @@ def main():
             if verdict == "findings":
                 for ftitle, fbody in findings:
                     body = fbody + f"\n\n---\nFiled by post-merge PR auditor (PR #{num}; [run]({RUN_URL}))."
-                    created = gh("issue", "create", "-R", REPO, "--title", ftitle,
-                                 "--label", "status:triage", "--body", body).strip()
-                    m = re.search(r"/issues/(\d+)", created)
-                    filed.append(f"#{m.group(1)}" if m else created)
-                r_c = subprocess.run(
-                    ["gh", "pr", "comment", str(num), "-R", REPO, "--body",
-                     f"Post-merge audit found substantive issue(s) in live `main`: {', '.join(filed)}. ([audit run]({RUN_URL}))"],
-                    capture_output=True, text=True, timeout=120,
-                )
-                if r_c.returncode != 0:
-                    print(f"PR #{num}: warning: failed to post comment: {r_c.stderr.strip()[:200]}", file=sys.stderr)
+                    created = json.loads(gh("api", "-X", "POST", f"repos/{REPO}/issues", "-f", f"title={ftitle}",
+                                            "-f", "labels[]=status:triage", "-f", f"body={body}"))
+                    filed.append(f"#{created['number']}")
+                try:
+                    gh("api", "-X", "POST", f"repos/{REPO}/issues/{num}/comments", "-f",
+                       f"body=Post-merge audit found substantive issue(s) in live `main`: {', '.join(filed)}. ([audit run]({RUN_URL}))")
+                except RuntimeError as exc:
+                    print(f"PR #{num}: warning: failed to post comment: {exc}", file=sys.stderr)
 
-            gh("pr", "edit", str(num), "-R", REPO, "--add-label", "audited")
+            gh("api", "-X", "POST", f"repos/{REPO}/issues/{num}/labels", "-f", "labels[]=audited")
             vlabel = f"filed {', '.join(filed)}" if filed else "clean"
             rows.append((num, issue_nums, vlabel, summary))
         except Exception as exc:
             print(f"PR #{num}: unexpected error: {exc}", file=sys.stderr)
             if filed:
                 # Best-effort label to avoid duplicate filings on the next audit run.
-                r_lbl = subprocess.run(
-                    ["gh", "pr", "edit", str(num), "-R", REPO, "--add-label", "audited"],
-                    capture_output=True, text=True, timeout=120,
-                )
-                status = f"partial ({', '.join(filed)}; labeled)" if r_lbl.returncode == 0 else f"partial ({', '.join(filed)}; label failed)"
-                if r_lbl.returncode != 0:
+                try:
+                    gh("api", "-X", "POST", f"repos/{REPO}/issues/{num}/labels", "-f", "labels[]=audited")
+                    status = f"partial ({', '.join(filed)}; labeled)"
+                except RuntimeError:
+                    status = f"partial ({', '.join(filed)}; label failed)"
                     remaining += 1
             else:
                 status = "error (not labeled)"

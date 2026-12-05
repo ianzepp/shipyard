@@ -91,7 +91,7 @@ def add_labels(names: list[str], existing: set[str]) -> None:
 
 def delete_label(lb: str) -> None:
     proc = subprocess.run(
-        ["gh", "api", "-X", "DELETE", f"repos/{REPO}/issues/{ISSUE}/labels/{quote(lb, safe='')}"],
+        [gh_tokens.shipyard_cli(), "api", "-X", "DELETE", f"repos/{REPO}/issues/{ISSUE}/labels/{quote(lb, safe='')}"],
         capture_output=True, text=True, timeout=90,
     )
     if proc.returncode != 0:
@@ -228,7 +228,7 @@ def main() -> int:
     pr_reviews = ""
     pr_comments = ""
     if pr_num:
-        pr_diff = gh("pr", "diff", str(pr_num), "-R", REPO, check=False)
+        pr_diff = gh("api", "-H", "Accept: application/vnd.github.diff", f"repos/{REPO}/pulls/{pr_num}", check=False)
         rev_pages = gh_json("api", "--paginate", "--slurp", f"repos/{REPO}/pulls/{pr_num}/reviews", check=False) or []
         revs = [r for pg in rev_pages for r in (pg if isinstance(pg, list) else [pg])]
         if is_public:

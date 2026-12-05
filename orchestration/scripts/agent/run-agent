@@ -43,6 +43,12 @@ WIP_FROM=""; WIP_SAVED=""; WIP_TREE=""; RESUMED_TREE=""; AGENT_RAN=0; START=""
 WORK=$(git rev-parse --show-toplevel) || exit 2
 cd "$WORK" || exit 2
 TOOLS=${ORG_TOOLS:-$WORK/.github}
+SHIPYARD_CLI=${SHIPYARD_CLI:-$TOOLS/../shipyard}
+if [ ! -x "$SHIPYARD_CLI" ]; then
+  [ -z "${SHIPYARD_API_URL:-}" ] || { echo "shipyard api is unavailable; refusing to bypass redirect" >&2; exit 2; }
+  SHIPYARD_CLI=gh
+fi
+export SHIPYARD_CLI
 BRANCH_PREFIX=$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import config; print(config.branch_prefix(sys.argv[2]))' "$TOOLS/lib" "$WORK") || exit 2
 BRANCH=${BRANCH_IN:-$BRANCH_PREFIX/issue-$ISSUE}
 WIP_PREFIX="$BRANCH_PREFIX/wip/$ISSUE"
@@ -69,7 +75,7 @@ MODE=${MODE:-implement}
 ROUND=${ROUND:-1}; FEEDBACK=${FEEDBACK:-}
 # One status comment per issue across every round: find it by its marker, else create it.
 MARK='<!-- agent-status -->'
-COMMENT_ID=$(gh api --paginate "repos/$REPO/issues/$ISSUE/comments" \
+COMMENT_ID=$("$SHIPYARD_CLI" api --paginate "repos/$REPO/issues/$ISSUE/comments" \
   -q ".[] | select(.body | contains(\"$MARK\")) | .id" 2>/dev/null | tail -n 1)
 
 say() { echo "run-agent: $*"; }
@@ -104,9 +110,9 @@ status() {
   # In-progress updates edit the live status comment in place (best effort).
   if [ -z "$OUTCOME" ]; then
     if [ -z "$COMMENT_ID" ]; then
-      COMMENT_ID=$(gh api "repos/$REPO/issues/$ISSUE/comments" -f body="$body" -q .id 2>"$err") || COMMENT_ID=""
+      COMMENT_ID=$("$SHIPYARD_CLI" api "repos/$REPO/issues/$ISSUE/comments" -f body="$body" -q .id 2>"$err") || COMMENT_ID=""
     else
-      gh api -X PATCH "repos/$REPO/issues/comments/$COMMENT_ID" -f body="$body" >/dev/null 2>"$err" || :
+      "$SHIPYARD_CLI" api -X PATCH "repos/$REPO/issues/comments/$COMMENT_ID" -f body="$body" >/dev/null 2>"$err" || :
     fi
     return 0
   fi
@@ -120,10 +126,10 @@ status() {
   # delete the temporary live status comment so finished rounds do not leave duplicate comments.
   for i in 1 2 3 4; do
     local posted
-    if posted=$(gh api "repos/$REPO/issues/$ISSUE/comments" -f body="$body" -q '.id' 2>"$err"); then
+    if posted=$("$SHIPYARD_CLI" api "repos/$REPO/issues/$ISSUE/comments" -f body="$body" -q '.id' 2>"$err"); then
       say "outcome $OUTCOME recorded as comment $posted on #$ISSUE"
       if [ -n "$COMMENT_ID" ]; then
-        gh api -X DELETE "repos/$REPO/issues/comments/$COMMENT_ID" >/dev/null 2>"$err" || :
+        "$SHIPYARD_CLI" api -X DELETE "repos/$REPO/issues/comments/$COMMENT_ID" >/dev/null 2>"$err" || :
         COMMENT_ID=""
       fi
       return 0
@@ -414,8 +420,8 @@ START=$(git rev-parse HEAD)
 say "$BRANCH ($FROM) from main ${MAIN:0:10}, agent:$AGENT"
 
 # 2. The brief.
-TITLE=$(gh api "repos/$REPO/issues/$ISSUE" -q .title) || fail "read issue"
-BODY=$(gh api "repos/$REPO/issues/$ISSUE" -q '.body // ""') || fail "read issue"
+TITLE=$("$SHIPYARD_CLI" api "repos/$REPO/issues/$ISSUE" -q .title) || fail "read issue"
+BODY=$("$SHIPYARD_CLI" api "repos/$REPO/issues/$ISSUE" -q '.body // ""') || fail "read issue"
 # An issue that went through status:plan carries a plan its review cleared (.github/plan): the
 # agent follows it, and the review judges the pull request against it.
 # The whole issue, body and every comment, as every job that works an issue reads it (issue-thread,
@@ -449,8 +455,8 @@ PLAN=$(python3 "$HERE/approved-plan" "$REPO" "$ISSUE" 2>"$RUNNER_TEMP/plan.err")
   || { say "could not look up an approved plan: $(tail -c 300 "$RUNNER_TEMP/plan.err")"; PLAN=""; }
 BUNDLED_NUMS=""; BUNDLED_BRIEF=""
 if [ -f "$HERE/bundled-issues" ]; then
-  EXISTING_PR_BODY=$(gh api "repos/$REPO/pulls?state=open&head=${REPO%%/*}:$BRANCH" -q '.[0].body // ""' 2>"$RUNNER_TEMP/pr-body.err") \
-    || { sleep 10; EXISTING_PR_BODY=$(gh api "repos/$REPO/pulls?state=open&head=${REPO%%/*}:$BRANCH" -q '.[0].body // ""' 2>"$RUNNER_TEMP/pr-body.err"); } \
+  EXISTING_PR_BODY=$("$SHIPYARD_CLI" api "repos/$REPO/pulls?state=open&head=${REPO%%/*}:$BRANCH" -q '.[0].body // ""' 2>"$RUNNER_TEMP/pr-body.err") \
+    || { sleep 10; EXISTING_PR_BODY=$("$SHIPYARD_CLI" api "repos/$REPO/pulls?state=open&head=${REPO%%/*}:$BRANCH" -q '.[0].body // ""' 2>"$RUNNER_TEMP/pr-body.err"); } \
     || fail "could not read existing PR body for bundled issues: $(tail -c 300 "$RUNNER_TEMP/pr-body.err")" provider-error
   EXISTING_BUNDLED=$(printf '%s\n' "$EXISTING_PR_BODY" | sed -nE 's/^<!-- bundled-issues: ([0-9 ]+) -->$/\1/p' | tail -n 1)
   if [ "$MODE" = merge ]; then
@@ -738,7 +744,7 @@ status "proving the change (check-changed)"
 KEEP_PR=0
 if [ "$MODE" = merge ]; then
   KEEP_PR=1
-  PR_TITLE=$(gh api "repos/$REPO/pulls?state=open&head=${REPO%%/*}:$BRANCH" -q '.[0].title // ""' 2>/dev/null || true)
+  PR_TITLE=$("$SHIPYARD_CLI" api "repos/$REPO/pulls?state=open&head=${REPO%%/*}:$BRANCH" -q '.[0].title // ""' 2>/dev/null || true)
   [ -s .commit-message ] || printf 'Merge: %s\n' "${PR_TITLE:-main into this branch}" > .commit-message
 fi
 [ -s .commit-message ] || end_round "the agent wrote no .commit-message" no-message
@@ -760,7 +766,7 @@ $(tail -n 40 "$PROOF")
 if [ $KEEP_PR = 1 ]; then
   # A merge round keeps the pull request's own account ("all" when it already says Fixes); a
   # .done-when the agent wrote anyway is ignored (it is removed with .commit-message below).
-  PR_BODY_NOW=$(gh api "repos/$REPO/pulls?state=open&head=${REPO%%/*}:$BRANCH" -q '.[0].body // ""' 2>/dev/null || true)
+  PR_BODY_NOW=$("$SHIPYARD_CLI" api "repos/$REPO/pulls?state=open&head=${REPO%%/*}:$BRANCH" -q '.[0].body // ""' 2>/dev/null || true)
   if printf '%s\n' "$PR_BODY_NOW" | grep -qE "^Fixes #$ISSUE\b"; then CHECK=all; else CHECK=partial; fi
   CHECK=$(printf '%s\n%s' "$CHECK" "$(printf '%s\n' "$PR_BODY_NOW" | awk '/^## Done when/{on=1; next} /^(Fixes|Refs) #/{on=0} on')")
 else
@@ -846,7 +852,7 @@ START=$(git rev-parse HEAD)   # the work is on its branch now: nothing left for 
 JOIN=""                       # and any join is in it
 drop_wip
 SUBJECT=$(printf '%s\n' "$MSG" | head -n 1)
-PR=$(gh api "repos/$REPO/pulls?state=open&head=${REPO%%/*}:$BRANCH" -q '.[0].html_url // ""') || fail "look up the pull request"
+PR=$("$SHIPYARD_CLI" api "repos/$REPO/pulls?state=open&head=${REPO%%/*}:$BRANCH" -q '.[0].html_url // ""') || fail "look up the pull request"
 ELAPSED_MIN=$(( ($(date +%s) - T0) / 60 ))
 RESUMED_TAG=""
 case "$FROM" in resumed*) RESUMED_TAG=" · resumed" ;; esac
@@ -857,7 +863,7 @@ PR_BODY=$(printf '%s\n\n%s\n\n## Done when\n\n%s\n\n%s\n\nOpened by the Shipyard
 [ -n "$DROPPED" ] && PR_BODY=$(printf '%s\n\nThe job dropped these changes, outside the issue'\''s scope (paths the issue does not name):\n\n%s\n' "$PR_BODY" "$DROPPED")
 if [ -z "$PR" ]; then
   # A failed create must fail the run: piped through `tail`, it once reported "done" with no PR.
-  PR=$(gh api "repos/$REPO/pulls" -f base=main -f head="$BRANCH" -f title="$SUBJECT" -f body="$PR_BODY" -q .html_url) \
+  PR=$("$SHIPYARD_CLI" api "repos/$REPO/pulls" -f base=main -f head="$BRANCH" -f title="$SUBJECT" -f body="$PR_BODY" -q .html_url) \
     && [ -n "$PR" ] || fail "open the pull request"
 elif [ $KEEP_PR = 1 ]; then
   say "merge round: the pull request keeps its title and description"
@@ -867,7 +873,7 @@ else
   patched=0
   for wait in 0 5 15; do
     sleep $wait
-    if gh api -X PATCH "repos/$REPO/pulls/${PR##*/}" -f title="$SUBJECT" -f body="$PR_BODY" >/dev/null; then
+    if "$SHIPYARD_CLI" api -X PATCH "repos/$REPO/pulls/${PR##*/}" -f title="$SUBJECT" -f body="$PR_BODY" >/dev/null; then
       patched=1
       break
     fi
@@ -877,9 +883,9 @@ else
 fi
 if [ "${DISPATCH_CI:-0}" = 1 ]; then
   if [ -f .github/workflows/studio-ci.yml ]; then
-    gh workflow run studio-ci.yml -R "$REPO" --ref "$BRANCH" || say "could not start Studio CI"
+    "$SHIPYARD_CLI" api -X POST "repos/$REPO/actions/workflows/studio-ci.yml/dispatches" -f ref="$BRANCH" || say "could not start Studio CI"
   elif [ -f .github/workflows/ci.yml ]; then
-    gh workflow run ci.yml -R "$REPO" --ref "$BRANCH" || say "could not start CI"
+    "$SHIPYARD_CLI" api -X POST "repos/$REPO/actions/workflows/ci.yml/dispatches" -f ref="$BRANCH" || say "could not start CI"
   fi
 fi
 OUTCOME=pr

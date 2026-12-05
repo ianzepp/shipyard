@@ -5,6 +5,9 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import os
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import re
 import subprocess
@@ -205,6 +208,72 @@ class LabelsTests(unittest.TestCase):
                 for field in ("name", "color", "description"):
                     self.assertIsInstance(label[field], str)
                     self.assertTrue(label[field].strip(), field)
+
+
+class LabelSyncTests(unittest.TestCase):
+    def test_create_patch_and_dry_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            catalog = Path(tmp) / "labels.toml"
+            catalog.write_text('[[labels]]\nname="status:one"\ncolor="abcdef"\ndescription="text"\n')
+            with mock.patch.object(bootstrap, "LABELS_TOML", catalog):
+                for lookup, method, endpoint in ((0, "PATCH", "labels/status%3Aone"),
+                                                  (1, "POST", "labels")):
+                    with self.subTest(method=method), mock.patch.object(bootstrap.subprocess, "run", side_effect=[
+                        subprocess.CompletedProcess([], lookup, "", "HTTP 404" if lookup else ""),
+                        subprocess.CompletedProcess([], 0, "", "")]) as run:
+                        bootstrap.sync_labels("org/repo", dry=False)
+                        get, write = (c.args[0] for c in run.call_args_list)
+                        self.assertEqual(get[0], str(HERE / "shipyard"))
+                        self.assertTrue(get[-1].endswith("labels/status%3Aone"))
+                        self.assertEqual(write[2:5], ["-X", method, f"repos/org/repo/{endpoint}"])
+                        self.assertIn("description=text", write)
+                with mock.patch.object(bootstrap.subprocess, "run") as run:
+                    bootstrap.sync_labels("org/repo", dry=True)
+                    run.assert_not_called()
+                with mock.patch.object(bootstrap.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "HTTP 403")) as run:
+                    with self.assertRaisesRegex(RuntimeError, "lookup failed"):
+                        bootstrap.sync_labels("org/repo", dry=False)
+                    self.assertEqual(run.call_count, 1)
+
+    def test_real_rest_sync_is_idempotent(self):
+        class Handler(BaseHTTPRequestHandler):
+            exists = False
+            calls = []
+            def log_message(self, *args):
+                pass
+            def handle_call(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(length)
+                self.calls.append((self.command, self.path, self.headers.get("Authorization"), json.loads(body) if body else None))
+                status = 404 if self.command == "GET" and not self.exists else 200
+                if self.command == "POST":
+                    type(self).exists = True
+                self.send_response(status)
+                self.end_headers()
+                self.wfile.write(b"{}")
+            do_GET = do_POST = do_PATCH = handle_call
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                catalog = Path(tmp) / "labels.toml"
+                catalog.write_text('[[labels]]\nname="status:one"\ncolor="abcdef"\ndescription="text"\n')
+                env = {"SHIPYARD_API_URL": f"http://127.0.0.1:{server.server_port}", "SHIPYARD_API_TOKEN": "test-token"}
+                with mock.patch.object(bootstrap, "LABELS_TOML", catalog), mock.patch.dict(os.environ, env):
+                    bootstrap.sync_labels("org/repo", dry=False)
+                    bootstrap.sync_labels("org/repo", dry=False)
+            self.assertEqual([c[0] for c in Handler.calls], ["GET", "POST", "GET", "PATCH"])
+            self.assertEqual(Handler.calls[0][1], "/repos/org/repo/labels/status%3Aone")
+            self.assertEqual(Handler.calls[1][1], "/repos/org/repo/labels")
+            self.assertEqual(Handler.calls[3][1], "/repos/org/repo/labels/status%3Aone")
+            self.assertTrue(all(c[2] == "Bearer test-token" for c in Handler.calls))
+            self.assertEqual(Handler.calls[1][3], {"name": "status:one", "color": "abcdef", "description": "text"})
+            self.assertEqual(Handler.calls[3][3], {"new_name": "status:one", "color": "abcdef", "description": "text"})
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
 
 
 if __name__ == "__main__":

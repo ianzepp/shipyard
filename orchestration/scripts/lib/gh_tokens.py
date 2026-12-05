@@ -30,6 +30,17 @@ SCRUB_ENV_KEYS = (
 _read_token_disabled = False
 
 
+def shipyard_cli() -> str:
+    """Resolve the forge client beside the installed tools, including copied runners."""
+    configured = os.environ.get("SHIPYARD_CLI")
+    tools = os.environ.get("ORG_TOOLS")
+    path = Path(configured) if configured else (Path(tools).parent / "shipyard" if tools else Path(__file__).resolve().parents[2] / "shipyard")
+    if path.is_file() and os.access(path, os.X_OK):
+        return str(path.resolve())
+    # Never silently send redirected requests to GitHub when the seam is missing.
+    return str(path.resolve()) if os.environ.get("SHIPYARD_API_URL") else "gh"
+
+
 def scrub_env(base: dict[str, str] | None = None) -> dict[str, str]:
     src = os.environ if base is None else base
     return {k: v for k, v in src.items() if k not in SCRUB_ENV_KEYS}
@@ -136,7 +147,7 @@ def run_gh(
         if api_redirect:
             env.pop("SHIPYARD_API_TOKEN", None)
 
-    command = [str(Path(__file__).resolve().parents[2] / "shipyard"), *args] if args and args[0] == "api" else ["gh", *args]
+    command = [shipyard_cli(), *args] if args and args[0] == "api" else ["gh", *args]
     proc = subprocess.run(
         command,
         capture_output=True,

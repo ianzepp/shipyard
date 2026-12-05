@@ -8,6 +8,12 @@ cd "$WORK" || exit 2
 PR_HEAD_SHA=$(git rev-parse -q --verify HEAD^2 || git rev-parse HEAD) || exit 2
 export PR_HEAD_SHA
 TOOLS=${ORG_TOOLS:-$WORK/.github}
+SHIPYARD_CLI=${SHIPYARD_CLI:-$TOOLS/../shipyard}
+if [ ! -x "$SHIPYARD_CLI" ]; then
+  [ -z "${SHIPYARD_API_URL:-}" ] || { echo "shipyard api is unavailable; refusing to bypass redirect" >&2; exit 2; }
+  SHIPYARD_CLI=gh
+fi
+export SHIPYARD_CLI
 HERE=${REVIEW_TOOLS:-$TOOLS/review}   # main's copy in CI (see the workflow)
 OUT=$RUNNER_TEMP/review-$PR
 mkdir -p "$OUT" "$WORK/.review"
@@ -22,7 +28,7 @@ trap 'rm -rf "$WORK/.review"' EXIT
 # On a faber-review lane (.github/lane/prepare) origin is the LAN mirror, which holds no
 # refs/pull/* commits — but prepare fetched refs/pull/<N>/merge from GitHub, so both merge
 # parents are already local: fetch from origin only when HEAD^1 is somehow missing.
-if ! gh pr diff "$PR" -R "$REPO" > "$WORK/.review/pr.diff" 2>"$OUT/diff.err"; then
+if ! "$SHIPYARD_CLI" api -H "Accept: application/vnd.github.diff" "repos/$REPO/pulls/$PR" > "$WORK/.review/pr.diff" 2>"$OUT/diff.err"; then
   { git rev-parse -q --verify HEAD^1 >/dev/null || git fetch -q --depth 2 origin "$(git rev-parse HEAD)"; } \
     && git diff HEAD^1 HEAD > "$WORK/.review/pr.diff" \
     || { echo "cannot read the diff: $(cat "$OUT/diff.err")"; exit 2; }
@@ -59,10 +65,20 @@ if [ "$(wc -l < "$WORK/.review/pr.diff")" -gt 6000 ] \
   CONDENSED=1
   echo "diff condensed: $(wc -l < "$WORK/.review/pr-full.diff") raw lines -> $(wc -l < "$WORK/.review/pr.diff")"
 fi
-gh pr view "$PR" -R "$REPO" --json title,body,closingIssuesReferences > "$OUT/pr.json"
+"$SHIPYARD_CLI" api "repos/$REPO/pulls/$PR" > "$OUT/pr.json" || exit 2
 TITLE=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['title'])" "$OUT/pr.json")
 BODY=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['body'] or '')" "$OUT/pr.json")
-ISSUES=$(python3 -c "import json,sys; print(' '.join(str(i['number']) for i in json.load(open(sys.argv[1]))['closingIssuesReferences']))" "$OUT/pr.json")
+# Timeline links include issues connected in the UI, not just references in the PR body.
+"$SHIPYARD_CLI" api --paginate --slurp "repos/$REPO/issues/$PR/timeline?per_page=100" > "$OUT/timeline.json" || { echo "cannot read PR timeline" >&2; exit 2; }
+ISSUES=$(python3 - "$OUT/pr.json" "$OUT/timeline.json" "$REPO" "$TOOLS/lib" <<'PYISSUES'
+import json, sys
+sys.path.insert(0, sys.argv[4])
+from forge_links import issue_numbers
+pr = json.load(open(sys.argv[1]))
+pages = json.load(open(sys.argv[2]))
+print(" ".join(map(str, issue_numbers(pr, [event for page in pages for event in page], sys.argv[3]))))
+PYISSUES
+) || exit 2
 # A progress pull request says "Refs #n" (it does not close the issue): judge it against that issue too.
 for n in $(printf '%s\n' "$BODY" | grep -oE '[Rr]efs #[0-9]+' | grep -oE '[0-9]+' | sort -u); do
   case " $ISSUES " in *" $n "*) ;; *) ISSUES="$ISSUES $n" ;; esac
@@ -77,9 +93,9 @@ $T
   else
     [ -f "$TOOLS/agent/issue-thread" ] && echo "could not read #$n whole ($(tail -c 300 "$OUT/thread.err")): its body only"
     ISSUE_TEXT="$ISSUE_TEXT
-# Issue #$n: $(gh issue view "$n" -R "$REPO" --json title -q .title)
+# Issue #$n: $("$SHIPYARD_CLI" api "repos/$REPO/issues/$n" -q .title)
 
-$(gh issue view "$n" -R "$REPO" --json body -q .body)
+$("$SHIPYARD_CLI" api "repos/$REPO/issues/$n" -q .body)
 "
   fi
 done
@@ -136,6 +152,7 @@ pr, repo, lib_dir = sys.argv[1], sys.argv[2], sys.argv[3]
 linked_issues = [x for x in (sys.argv[4] if len(sys.argv) > 4 else "").split() if x.isdigit()]
 sys.path.insert(0, lib_dir)
 import config as shipyard_config
+import gh_tokens
 trusted_bots = shipyard_config.trusted_bots()
 # Use the checked-out PR head SHA (HEAD^2 on GitHub's merge commit, else HEAD) so the
 # verdict comparison always matches the exact tree being reviewed.
@@ -145,7 +162,7 @@ if r_head.returncode != 0 or not r_head.stdout.strip():
 if r_head.returncode != 0 or not r_head.stdout.strip():
     sys.exit("could not determine checked-out PR head SHA")
 pr_sha = r_head.stdout.strip()
-r_cm = subprocess.run(["gh", "api", "--paginate", f"repos/{repo}/issues/{pr}/comments", "-q", ".[]"], capture_output=True, text=True)
+r_cm = subprocess.run([gh_tokens.shipyard_cli(), "api", "--paginate", f"repos/{repo}/issues/{pr}/comments", "-q", ".[]"], capture_output=True, text=True)
 if r_cm.returncode != 0:
     sys.exit(f"issues/{pr}/comments: {(r_cm.stderr or r_cm.stdout).strip()[-200:]}")
 trusted = ("OWNER", "MEMBER", "COLLABORATOR")
@@ -159,7 +176,7 @@ def is_trusted(c):
     if login in trusted_bots:
         return True
     if login not in perm_cache:
-        r_p = subprocess.run(["gh", "api", f"repos/{repo}/collaborators/{login}/permission"], capture_output=True, text=True)
+        r_p = subprocess.run([gh_tokens.shipyard_cli(), "api", f"repos/{repo}/collaborators/{login}/permission"], capture_output=True, text=True)
         if r_p.returncode != 0:
             sys.exit(f"collaborators/{login}/permission: {(r_p.stderr or r_p.stdout).strip()[-200:]}")
         perm_cache[login] = json.loads(r_p.stdout).get("permission", "") in ("admin", "maintain", "write")
@@ -199,7 +216,7 @@ if pr_verdicts:
 issue_verdicts = []
 if not pr_binding:
     for iss_n in linked_issues:
-        r_ic = subprocess.run(["gh", "api", "--paginate", f"repos/{repo}/issues/{iss_n}/comments", "-q", ".[]"], capture_output=True, text=True)
+        r_ic = subprocess.run([gh_tokens.shipyard_cli(), "api", "--paginate", f"repos/{repo}/issues/{iss_n}/comments", "-q", ".[]"], capture_output=True, text=True)
         if r_ic.returncode != 0:
             sys.exit(f"issues/{iss_n}/comments: {(r_ic.stderr or r_ic.stdout).strip()[-200:]}")
         for line in r_ic.stdout.splitlines():

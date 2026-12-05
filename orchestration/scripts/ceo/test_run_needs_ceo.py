@@ -214,7 +214,6 @@ class StuckPrRetryTests(unittest.TestCase):
         }
         pr_resolved = dict(pr_unknown, mergeable="MERGEABLE", mergeStateStatus="CLEAN")
 
-        call_count = {"pr_view": 0}
         # 1 trusted comment followed by 6 untrusted comments (must not crowd out trusted note!)
         pr_comments = [
             {"created_at": "2026-12-05T08:40:00Z", "body": "Stuck after linked issue closed.", "author_association": "MEMBER"},
@@ -224,9 +223,6 @@ class StuckPrRetryTests(unittest.TestCase):
         ]
 
         def fake_gh_json(*args, **kwargs):
-            if args[0] == "pr" and args[1] == "view":
-                call_count["pr_view"] += 1
-                return pr_unknown if call_count["pr_view"] == 1 else pr_resolved
             if args[0] == "api" and "/issues/10573" in args[1]:
                 return {"number": 10573, "state": "closed", "labels": [{"name": "status:claimed"}]}
             if args[0] == "api" and "/issues/10690/comments" in args[1]:
@@ -235,14 +231,44 @@ class StuckPrRetryTests(unittest.TestCase):
 
         with mock.patch.object(ceo, "REPO", "faberlang/gradus"), \
              mock.patch.object(ceo, "gh_json", side_effect=fake_gh_json), \
+             mock.patch.object(ceo, "_fetch_pr_rest", side_effect=[pr_unknown, pr_resolved]) as view, \
              mock.patch.object(ceo, "has_write_access", return_value=False):
             res = ceo.inspect_stuck_pr(10690, 10573, is_public=True, retry_delay=0.0)
 
-        self.assertEqual(call_count["pr_view"], 2)
+        self.assertEqual(view.call_count, 2)
         self.assertEqual(res["mergeable"], "MERGEABLE")
         self.assertEqual(res["merge_state"], "CLEAN")
         self.assertEqual(len(res["notes"]), 1)
         self.assertIn("Stuck after linked issue closed", res["notes"][0])
+
+
+class RestPrTests(unittest.TestCase):
+    def test_rest_mapping_and_incomplete_checks_fail_closed(self):
+        pull = {"number": 7, "state": "open", "draft": False, "mergeable": True,
+                "mergeable_state": "clean", "labels": [{"name": "status:stuck"}],
+                "head": {"ref": "agent/issue-8", "sha": "abc", "repo": {"full_name": "org/repo"}}}
+        status = {"total_count": 1, "statuses": [{"context": "ci", "state": "success"}]}
+        runs = {"total_count": 1, "check_runs": [{"name": "build", "status": "completed", "conclusion": "success"}]}
+        with mock.patch.object(ceo, "REPO", "org/repo"), mock.patch.object(ceo, "gh_json", side_effect=[pull, status, runs]) as api:
+            info = ceo._fetch_pr_rest(7)
+        self.assertEqual([c.args[:2] for c in api.call_args_list], [
+            ("api", "repos/org/repo/pulls/7"),
+            ("api", "repos/org/repo/commits/abc/status?per_page=100&page=1"),
+            ("api", "repos/org/repo/commits/abc/check-runs?per_page=100&page=1")])
+        self.assertFalse(info["isCrossRepository"])
+        self.assertEqual((info["mergeable"], info["mergeStateStatus"]), ("MERGEABLE", "CLEAN"))
+        self.assertTrue(ceo._is_pr_all_green(info, linked_issue={"state": "closed"})[0])
+        for failed in (None, {"total_count": 2, "check_runs": runs["check_runs"]}):
+            with self.subTest(failed=failed), mock.patch.object(ceo, "REPO", "org/repo"), \
+                 mock.patch.object(ceo, "gh_json", side_effect=[pull, status, failed]):
+                info = ceo._fetch_pr_rest(7)
+                self.assertEqual(info["statusCheckRollup"], [])
+                self.assertFalse(ceo._is_pr_all_green(info, linked_issue={"state": "closed"})[0])
+        fork = {**pull, "mergeable": None, "head": {**pull["head"], "repo": {"full_name": "other/repo"}}}
+        with mock.patch.object(ceo, "REPO", "org/repo"), mock.patch.object(ceo, "gh_json", side_effect=[fork, status, runs]):
+            info = ceo._fetch_pr_rest(7)
+            self.assertTrue(info["isCrossRepository"])
+            self.assertEqual(info["mergeable"], "UNKNOWN")
 
 
 class BlockedReadyAndHumanDemotionTests(unittest.TestCase):

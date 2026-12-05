@@ -86,7 +86,7 @@ def material(d):
             return True
         if login not in perm_cache:
             r = subprocess.run(
-                ["gh", "api", f"repos/{repo}/collaborators/{quote(login, safe='')}/permission", "-q", ".permission"],
+                [gh_tokens.shipyard_cli(), "api", f"repos/{repo}/collaborators/{quote(login, safe='')}/permission", "-q", ".permission"],
                 capture_output=True, text=True,
             )
             perm_cache[login] = (r.stdout.strip() in ("admin", "maintain", "write")) if r.returncode == 0 else False
