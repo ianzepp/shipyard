@@ -170,6 +170,50 @@ rejoin_history() {
 # was saved, resumed and committed as the agent's own work (11-24: a skill-docs issue's pull request
 # grew to 35 files of compiler code). The join goes to the branch before the save, so the saved
 # commit's parent is still the branch tip and the next run resumes it.
+# Never print raw push stderr, including pushes made while saving failed work.
+sanitize_push_stderr() {
+  python3 - "$1" <<'PYDIAG'
+import re, sys
+with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
+    lines = f.read().splitlines()
+# Fixed strings only: server-supplied text may contain secrets in any position.
+def diagnostic(line):
+    if re.search(r'refusing to allow a GitHub App to create or update workflow|without `workflows` permission', line, re.I):
+        return "GitHub App lacks workflows permission for a workflow update."
+    for pattern, message in (
+        (r'HTTP 408|\b408\b', "HTTP 408 (request timeout)."),
+        (r'\b403\b', "HTTP 403 (forbidden)."),
+        (r'\b401\b', "HTTP 401 (unauthorized)."),
+        (r'non-fast-forward', "Push rejected (non-fast-forward)."),
+        (r'Authentication failed', "Authentication failed."),
+        (r'Permission denied', "Permission denied."),
+        (r'Could not resolve host', "Could not resolve host."),
+        (r'repository not found', "Repository not found."),
+        (r'pre-receive hook declined', "Push rejected by pre-receive hook."),
+        (r'connection timed out', "Connection timed out."),
+        (r'failed to push some refs', "Failed to push some refs."),
+    ):
+        if re.search(pattern, line, re.I):
+            return message
+    return "[other push stderr redacted]"
+print("\n".join(diagnostic(line) for line in lines) or "[no push stderr]")
+PYDIAG
+
+}
+
+push_saved_work() {
+  local err result
+  err=$(mktemp "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/push-XXXXXX") || { say "could not create push diagnostics file"; return 1; }
+  if git push -q origin "$1" 2>"$err"; then
+    rm -f "$err"
+    return 0
+  fi
+  result=$(sanitize_push_stderr "$err")
+  rm -f "$err"
+  printf 'run-agent: save push failed; sanitized stderr:\n%s\n' "$result"
+  return 1
+}
+
 save_wip() {
   [ "$AGENT_RAN" = 1 ] && [ -n "$START" ] && [ -z "$WIP_SAVED" ] || return 0
   if [ -f "$(git rev-parse --git-dir)/MERGE_HEAD" ]; then
@@ -181,7 +225,7 @@ save_wip() {
   rejoin_history || { say "the branch's history was rewritten and could not be joined; the unfinished work is not saved"; return 0; }
   # Only a join the branch does not hold yet: once the work is pushed, START is past it.
   if [ -n "$JOIN" ] && [ "$START" != "$JOIN" ] && git merge-base --is-ancestor "$START" "$JOIN"; then
-    if ! git push -q origin "$JOIN:refs/heads/$BRANCH"; then
+    if ! push_saved_work "$JOIN:refs/heads/$BRANCH"; then
       say "could not push the joined history; the saved work stays for a person, not resumed"
       WIP_RESUMES="it is kept for a person: its parent, the joined history, could not be pushed, so no run resumes it"
     fi
@@ -193,7 +237,7 @@ save_wip() {
   local ref="$WIP_PREFIX/${GITHUB_RUN_ID:-$(date +%s)}"
   git -c user.name="$GIT_COMMIT_NAME" -c user.email="$GIT_COMMIT_EMAIL" commit -q --no-verify \
     -m "agent: unfinished work, cut off; the next run resumes it" || return 0
-  git push -q origin "HEAD:refs/heads/$ref" || { say "could not save the unfinished work"; return 0; }
+  push_saved_work "HEAD:refs/heads/$ref" || { say "could not save the unfinished work"; return 0; }
   say "saved the unfinished work as $ref"
   WIP_SAVED=$ref
   WIP_TREE=$(git rev-parse "HEAD^{tree}")
@@ -837,33 +881,7 @@ for wait in 0 20 60; do
   if grep -qiE 'refusing to allow a GitHub App to create or update workflow|without `workflows` permission' "$push_err"; then
     workflow_refusal=1
   fi
-  push_diagnostics=$(python3 - "$push_err" <<'PYDIAG'
-import re, sys
-with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
-    lines = f.read().splitlines()
-# Fixed strings only: server-supplied text may contain secrets in any position.
-def diagnostic(line):
-    if re.search(r'refusing to allow a GitHub App to create or update workflow|without `workflows` permission', line, re.I):
-        return "GitHub App lacks workflows permission for a workflow update."
-    for pattern, message in (
-        (r'HTTP 408|\b408\b', "HTTP 408 (request timeout)."),
-        (r'\b403\b', "HTTP 403 (forbidden)."),
-        (r'\b401\b', "HTTP 401 (unauthorized)."),
-        (r'non-fast-forward', "Push rejected (non-fast-forward)."),
-        (r'Authentication failed', "Authentication failed."),
-        (r'Permission denied', "Permission denied."),
-        (r'Could not resolve host', "Could not resolve host."),
-        (r'repository not found', "Repository not found."),
-        (r'pre-receive hook declined', "Push rejected by pre-receive hook."),
-        (r'connection timed out', "Connection timed out."),
-        (r'failed to push some refs', "Failed to push some refs."),
-    ):
-        if re.search(pattern, line, re.I):
-            return message
-    return "[other push stderr redacted]"
-print("\n".join(diagnostic(line) for line in lines) or "[no push stderr]")
-PYDIAG
-)
+  push_diagnostics=$(sanitize_push_stderr "$push_err")
   printf 'run-agent: push attempt %s failed; sanitized stderr:\n%s\n' "$attempt" "$push_diagnostics"
   push_tail=$(printf '%s\n' "$push_diagnostics" | tail -n 10 | head -c 2000)
   [ "$workflow_refusal" = 1 ] && break
