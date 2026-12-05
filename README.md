@@ -2,7 +2,7 @@
 
 <img alt="Shipyard — From rough seas to verified port" src="assets/shipyard-hero.svg" width="100%" />
 
-<p><strong>GitHub-native agent skills for turning rough ideas into grounded issues, reviewed pull requests, and shipped code.</strong></p>
+<p><strong>Interactive engineering skills and reusable GitHub Actions orchestration for turning ideas into grounded issues and reviewed pull requests.</strong></p>
 
 <p>
   <a href="https://github.com/ianzepp/shipyard/commits/main"><img alt="Last Commit" src="https://img.shields.io/github/last-commit/ianzepp/shipyard?style=flat-square&color=0284c7" /></a>
@@ -97,9 +97,9 @@ skip what you do not need.
    review (`clear` → ready; `split` → ordered child issues + epic parent;
    `needs-operator` → parked + assigned to you).
 5. **Slice & Build:** `factory` cuts the plan into ordered slices (shared types
-   → limiter/middleware/metrics → tidy commit), branches `agent/issue-42`, and
-   commits each slice after sign-off (new behavior proves a failing test first
-   via `red_first: yes`).
+   → limiter/middleware/metrics → tidy commit), branches using the repo convention
+   (automated runs default to `shipyard/issue-42`), and commits each slice after
+   sign-off (new behavior proves a failing test first via `red_first: yes`).
 6. **PR & Gate:** `factory` pushes the branch and opens PR `#43` with
    `Fixes #42` and executed evidence for every `Done when` item. Once CI is
    green, `poker-face` verifies `#42` + any `**Ruling:**` + the approved plan
@@ -189,7 +189,7 @@ Then invoke skills by name (for example, `$goal-forge`, `$factory`, or
 
 ## Automated Orchestration
 
-Beyond interactive skills, Shipyard ships **12 reusable GitHub Actions workflows**
+Beyond interactive skills, Shipyard ships **reusable GitHub Actions workflows**
 ([`.github/workflows/shipyard-*.yml`](.github/workflows)) and org-agnostic runner
 scripts ([`orchestration/`](orchestration/README.md)) so any organization or
 repository can run the full issue-to-PR pipeline automatically (`status:triage` →
@@ -202,16 +202,27 @@ repository can run the full issue-to-PR pipeline automatically (`status:triage` 
    `APP_PRIVATE_KEY` as org or repo secrets. Each org installation gets its own
    independent 5,000+ req/hr rate-limit bucket and clean `<app>[bot]` attribution.
 2. **Register self-hosted runner(s)** labeled `shipyard` on the org or repo
-   (2 lightweight repo runners allow concurrent implementation and review/triage).
+   (2 repo runners allow concurrent implementation and review/triage). Hosts need
+   `git`, `gh`, `python3`, and `pi` configured for LLM providers, plus `models.toml`.
 3. **Bootstrap the repo** with one command:
    ```bash
    ./orchestration/bootstrap <owner>/<repo> --labels \
      --workflows /path/to/<repo>/.github/workflows \
      --runs-on '["self-hosted", "shipyard"]'
    ```
-4. **Customize optionally** via `.shipyard/config.toml` (trusted bots, repo-specific
-   prompt addenda, custom `.shipyard/check-changed` proof script), then label an
-   issue `status:triage` + `status:auto` to run the loop end to end.
+4. **Customize optionally** via `.github/shipyard/config.toml` (legacy
+   `.shipyard/config.toml` is also supported), including trusted bots and prompt
+   addenda. An executable `.github/shipyard/check-changed` supplies a custom proof
+   check. Managed branches default to `shipyard/issue-<n>`; the prefix is configurable.
+5. **Start the loop:** label an issue `status:triage` + `status:auto`. For local
+   verification of Shipyard itself, run `python3 orchestration/check`; the
+   repository's [CI workflow](.github/workflows/ci.yml) runs the same check.
+
+Event-chaining jobs prefer an App installation token minted from `APP_ID` and
+`APP_PRIVATE_KEY`, then a repository-scoped `AGENT_TOKEN` PAT, then `github.token`.
+The last fallback is suitable for single-step runs, but does not provide the
+same event chaining. Read-only calls and PR review posting also use `github.token`;
+see the [authentication reference](orchestration/README.md#github-app-setup--authentication).
 
 See [`orchestration/README.md`](orchestration/README.md) for the full workflow
 catalog and config reference, or run the [`onboard`](skills/onboard/SKILL.md)
