@@ -10,10 +10,10 @@ HERE = Path(__file__).resolve().parent
 
 
 def load_module():
-    os.environ.setdefault("REPO", "faberlang/radix")
+    os.environ.setdefault("REPO", "example/app")
     os.environ.setdefault("ISSUE", "10108")
     os.environ.setdefault("RUN_ID", "99999")
-    os.environ.setdefault("RUN_URL", "https://github.com/faberlang/radix/actions/runs/99999")
+    os.environ.setdefault("RUN_URL", "https://github.com/example/app/actions/runs/99999")
     loader = importlib.machinery.SourceFileLoader("run_needs_compact_mod", str(HERE / "run-needs-compact"))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     mod = importlib.util.module_from_spec(spec)
@@ -24,13 +24,13 @@ def load_module():
 class RunNeedsCompactTests(unittest.TestCase):
     def setUp(self):
         self.mod = load_module()
-        self.mod.REPO = "faberlang/radix"
+        self.mod.REPO = "example/app"
         self.mod.ISSUE = 10108
         self.mod.ACTOR = "ianzepp"
         self.mod.EVENT_NAME = "issues"
         self.mod.TRIGGER_LABEL = ""
         self.mod.RUN_ID = "99999"
-        self.mod.RUN_URL = "https://github.com/faberlang/radix/actions/runs/99999"
+        self.mod.RUN_URL = "https://github.com/example/app/actions/runs/99999"
         self.mod.ORG_TOOLS = HERE.parent
         self.mod.TRUSTED_BOTS = {"github-actions[bot]", "shipyard-bot[bot]"}
         self.mod.STRIP_PREFIXES = ("size:", "legacy-", "peer:", "verify:")
@@ -77,17 +77,17 @@ class RunNeedsCompactTests(unittest.TestCase):
 
     def test_find_existing_compaction_respects_trust(self):
         untrusted = [{"user": {"login": "stranger"}, "author_association": "NONE", "body": "<!-- compacted-into: #12345 -->"}]
-        trusted = [{"user": {"login": "faber-romanus-agents[bot]"}, "author_association": "NONE", "body": "<!-- compacted-into: #12346 -->"}]
-        with mock.patch.object(self.mod, "has_write_access", side_effect=lambda u: u == "faber-romanus-agents[bot]"):
+        trusted = [{"user": {"login": "shipyard-bot[bot]"}, "author_association": "NONE", "body": "<!-- compacted-into: #12346 -->"}]
+        with mock.patch.object(self.mod, "has_write_access", side_effect=lambda u: u == "shipyard-bot[bot]"):
             self.assertIsNone(self.mod.find_existing_compaction(untrusted))
             self.assertEqual(self.mod.find_existing_compaction(untrusted + trusted), 12346)
 
     def test_format_comments_prioritizes_rulings_over_later_high_signal_comments(self):
         comments = [
-            {"user": {"login": "faber-romanus-agents[bot]"}, "author_association": "NONE", "created_at": "2026-12-04T10:00:00Z", "body": "<!-- reconciler {\"gen\":1} -->"},
+            {"user": {"login": "shipyard-bot[bot]"}, "author_association": "NONE", "created_at": "2026-12-04T10:00:00Z", "body": "<!-- reconciler {\"gen\":1} -->"},
             {"user": {"login": "ianzepp"}, "author_association": "OWNER", "created_at": "2026-12-04T10:05:00Z", "body": "**Ruling:** Always choose Option B."},
-            {"user": {"login": "faber-romanus-agents[bot]"}, "author_association": "NONE", "created_at": "2026-12-04T10:10:00Z", "body": "<!-- judge-verdict issue:10108 -->\n" + ("X" * 3000)},
-            {"user": {"login": "faber-romanus-agents[bot]"}, "author_association": "NONE", "created_at": "2026-12-04T10:20:00Z", "body": "<!-- cto-opinion -->\n" + ("Y" * 3000)},
+            {"user": {"login": "shipyard-bot[bot]"}, "author_association": "NONE", "created_at": "2026-12-04T10:10:00Z", "body": "<!-- judge-verdict issue:10108 -->\n" + ("X" * 3000)},
+            {"user": {"login": "shipyard-bot[bot]"}, "author_association": "NONE", "created_at": "2026-12-04T10:20:00Z", "body": "<!-- cto-opinion -->\n" + ("Y" * 3000)},
         ]
         text, rulings = self.mod.format_comments_for_prompt(comments, max_chars=3500)
         self.assertNotIn("<!-- reconciler", text)
@@ -99,7 +99,7 @@ class RunNeedsCompactTests(unittest.TestCase):
         ruling = {
             "user": {"login": "ianzepp"},
             "created_at": "2026-12-04T18:59:00Z",
-            "html_url": "https://github.com/faberlang/radix/issues/10014#issuecomment-1",
+            "html_url": "https://github.com/example/app/issues/10014#issuecomment-1",
             "body": ruling_text,
         }
         # Only quoting the opening line must still append the full verbatim ruling.
@@ -131,39 +131,39 @@ class RunNeedsCompactTests(unittest.TestCase):
         }
         parent_obj = {
             "number": 8822, "id": 908822, "state": "open", "title": "Parent epic", "body": "Full spec.",
-            "repository_url": "https://api.github.com/repos/faberlang/radix",
+            "repository_url": "https://api.github.com/repos/example/app",
             "labels": [], "user": {"login": "ianzepp"}, "author_association": "OWNER",
         }
         blocker_obj = {
             "number": 8786, "id": 908786, "state": "open", "title": "Open blocker",
-            "repository_url": "https://api.github.com/repos/faberlang/radix",
+            "repository_url": "https://api.github.com/repos/example/app",
             "user": {"login": "ianzepp"}, "author_association": "OWNER",
         }
         downstream_obj = {
             "number": 10107, "id": 910107, "state": "open", "title": "Part 2",
-            "repository_url": "https://api.github.com/repos/faberlang/radix",
+            "repository_url": "https://api.github.com/repos/example/app",
             "user": {"login": "ianzepp"}, "author_association": "OWNER",
         }
 
         def fake_gh(*args, check=True, inp=None):
             calls.append((args, inp))
-            if args == ("api", "repos/faberlang/radix"):
+            if args == ("api", "repos/example/app"):
                 return json.dumps({"private": True})
-            if args == ("api", "repos/faberlang/radix/issues/10108"):
+            if args == ("api", "repos/example/app/issues/10108"):
                 return json.dumps(issue_obj)
-            if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/pulls?state=open&per_page=100"):
+            if args == ("api", "--paginate", "--slurp", "repos/example/app/pulls?state=open&per_page=100"):
                 return json.dumps([[]])
-            if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/issues/10108/comments"):
+            if args == ("api", "--paginate", "--slurp", "repos/example/app/issues/10108/comments"):
                 return json.dumps([[]])
-            if args == ("api", "repos/faberlang/radix/issues/10108/parent"):
+            if args == ("api", "repos/example/app/issues/10108/parent"):
                 return json.dumps(parent_obj)
-            if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/issues/10108/dependencies/blocked_by"):
+            if args == ("api", "--paginate", "--slurp", "repos/example/app/issues/10108/dependencies/blocked_by"):
                 return json.dumps([[blocker_obj]])
-            if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/issues/10108/dependencies/blocking"):
+            if args == ("api", "--paginate", "--slurp", "repos/example/app/issues/10108/dependencies/blocking"):
                 return json.dumps([[downstream_obj]])
             if args[0] == "api" and "pulls?state=all" in args[1]:
                 return json.dumps([])
-            if args[:4] == ("api", "repos/faberlang/radix/issues", "-X", "POST"):
+            if args[:4] == ("api", "repos/example/app/issues", "-X", "POST"):
                 return json.dumps({"number": 10250, "id": 910250})
             return "{}"
 
@@ -186,13 +186,13 @@ class RunNeedsCompactTests(unittest.TestCase):
             rc = self.mod.main()
 
         self.assertEqual(rc, 0)
-        create_idx = next(i for i, (a, _) in enumerate(calls) if a[:4] == ("api", "repos/faberlang/radix/issues", "-X", "POST"))
-        parent_idx = next(i for i, (a, _) in enumerate(calls) if a[:2] == ("api", "repos/faberlang/radix/issues/8822/sub_issues"))
-        new_blocked_idx = next(i for i, (a, _) in enumerate(calls) if a[:2] == ("api", "repos/faberlang/radix/issues/10250/dependencies/blocked_by"))
-        down_blocked_idx = next(i for i, (a, _) in enumerate(calls) if a[:2] == ("api", "repos/faberlang/radix/issues/10107/dependencies/blocked_by"))
-        close_note_idx = next(i for i, (a, _) in enumerate(calls) if a[:2] == ("api", "repos/faberlang/radix/issues/10108/comments") and any("<!-- compacted-into: #10250 -->" in x for x in a))
-        close_idx = next(i for i, (a, _) in enumerate(calls) if a[:4] == ("api", "repos/faberlang/radix/issues/10108", "-X", "PATCH"))
-        labels_idx = next(i for i, (a, _) in enumerate(calls) if a[:4] == ("api", "repos/faberlang/radix/issues/10250/labels", "-X", "POST"))
+        create_idx = next(i for i, (a, _) in enumerate(calls) if a[:4] == ("api", "repos/example/app/issues", "-X", "POST"))
+        parent_idx = next(i for i, (a, _) in enumerate(calls) if a[:2] == ("api", "repos/example/app/issues/8822/sub_issues"))
+        new_blocked_idx = next(i for i, (a, _) in enumerate(calls) if a[:2] == ("api", "repos/example/app/issues/10250/dependencies/blocked_by"))
+        down_blocked_idx = next(i for i, (a, _) in enumerate(calls) if a[:2] == ("api", "repos/example/app/issues/10107/dependencies/blocked_by"))
+        close_note_idx = next(i for i, (a, _) in enumerate(calls) if a[:2] == ("api", "repos/example/app/issues/10108/comments") and any("<!-- compacted-into: #10250 -->" in x for x in a))
+        close_idx = next(i for i, (a, _) in enumerate(calls) if a[:4] == ("api", "repos/example/app/issues/10108", "-X", "PATCH"))
+        labels_idx = next(i for i, (a, _) in enumerate(calls) if a[:4] == ("api", "repos/example/app/issues/10250/labels", "-X", "POST"))
         drop_idx = next(i for i, (a, _) in enumerate(calls) if a[:2] == ("api", "-X") and "DELETE" in a and "issues/10108/labels/" in a[-1])
         self.assertLess(create_idx, parent_idx)
         self.assertLess(parent_idx, close_note_idx)
@@ -217,29 +217,29 @@ class RunNeedsCompactTests(unittest.TestCase):
         }
         cross_repo_dep = {
             "number": 42, "id": 777042, "state": "open", "title": "Other repo downstream",
-            "repository_url": "https://api.github.com/repos/faberlang/gradus",
+            "repository_url": "https://api.github.com/repos/example/lib",
             "user": {"login": "ianzepp"}, "author_association": "OWNER",
         }
 
         def fake_gh(*args, check=True, inp=None):
             calls.append((args, inp))
-            if args == ("api", "repos/faberlang/radix"):
+            if args == ("api", "repos/example/app"):
                 return json.dumps({"private": True})
-            if args == ("api", "repos/faberlang/radix/issues/10108"):
+            if args == ("api", "repos/example/app/issues/10108"):
                 return json.dumps(issue_obj)
-            if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/pulls?state=open&per_page=100"):
+            if args == ("api", "--paginate", "--slurp", "repos/example/app/pulls?state=open&per_page=100"):
                 return json.dumps([[]])
-            if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/issues/10108/comments"):
+            if args == ("api", "--paginate", "--slurp", "repos/example/app/issues/10108/comments"):
                 return json.dumps([[]])
-            if args == ("api", "repos/faberlang/radix/issues/10108/parent"):
+            if args == ("api", "repos/example/app/issues/10108/parent"):
                 return ""
-            if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/issues/10108/dependencies/blocked_by"):
+            if args == ("api", "--paginate", "--slurp", "repos/example/app/issues/10108/dependencies/blocked_by"):
                 return json.dumps([[]])
-            if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/issues/10108/dependencies/blocking"):
+            if args == ("api", "--paginate", "--slurp", "repos/example/app/issues/10108/dependencies/blocking"):
                 return json.dumps([[cross_repo_dep]])
             if args[0] == "api" and "pulls?state=all" in args[1]:
                 return json.dumps([])
-            if args[:4] == ("api", "repos/faberlang/radix/issues", "-X", "POST"):
+            if args[:4] == ("api", "repos/example/app/issues", "-X", "POST"):
                 return json.dumps({"number": 10251, "id": 910251})
             return "{}"
 
@@ -258,12 +258,12 @@ class RunNeedsCompactTests(unittest.TestCase):
         self.assertEqual(rc, 2)
         # Must NOT touch radix#42 and must NOT close #10108
         self.assertFalse(any("issues/42/" in " ".join(a) for a, _ in calls))
-        self.assertFalse(any(a[:4] == ("api", "repos/faberlang/radix/issues/10108", "-X", "PATCH") for a, _ in calls))
+        self.assertFalse(any(a[:4] == ("api", "repos/example/app/issues/10108", "-X", "PATCH") for a, _ in calls))
         # Replacement must be parked with status:parked + needs:human so CEO cannot route it
-        new_lbl_idx = next(i for i, (a, _) in enumerate(calls) if a[:4] == ("api", "repos/faberlang/radix/issues/10251/labels", "-X", "POST"))
+        new_lbl_idx = next(i for i, (a, _) in enumerate(calls) if a[:4] == ("api", "repos/example/app/issues/10251/labels", "-X", "POST"))
         self.assertEqual(json.loads(calls[new_lbl_idx][1])["labels"], ["status:parked", "needs:human"])
         # Original must be parked BEFORE needs:compact is deleted
-        park_orig_idx = next(i for i, (a, _) in enumerate(calls) if a[:4] == ("api", "repos/faberlang/radix/issues/10108/labels", "-X", "POST"))
+        park_orig_idx = next(i for i, (a, _) in enumerate(calls) if a[:4] == ("api", "repos/example/app/issues/10108/labels", "-X", "POST"))
         del_compact_idx = next(i for i, (a, _) in enumerate(calls) if "DELETE" in a and "needs%3Acompact" in a[-1])
         self.assertLess(park_orig_idx, del_compact_idx)
         self.assertEqual(json.loads(calls[park_orig_idx][1])["labels"], ["status:parked"])
@@ -281,36 +281,36 @@ class RunNeedsCompactTests(unittest.TestCase):
             }
             parent_obj = {
                 "number": 8822, "id": 908822, "state": "open", "title": "Parent epic",
-                "repository_url": "https://api.github.com/repos/faberlang/radix",
+                "repository_url": "https://api.github.com/repos/example/app",
                 "labels": [], "user": {"login": "ianzepp"}, "author_association": "OWNER",
             }
             cross_blocker = {
                 "number": 77, "id": 777077, "state": "open", "title": "Cross-repo blocker",
-                "repository_url": "https://api.github.com/repos/faberlang/gradus",
+                "repository_url": "https://api.github.com/repos/example/lib",
                 "user": {"login": "ianzepp"}, "author_association": "OWNER",
             }
 
             def fake_gh(*args, check=True, inp=None):
                 calls.append((args, inp))
-                if args == ("api", "repos/faberlang/radix"):
+                if args == ("api", "repos/example/app"):
                     return json.dumps({"private": True})
-                if args == ("api", "repos/faberlang/radix/issues/10108"):
+                if args == ("api", "repos/example/app/issues/10108"):
                     return json.dumps(issue_obj)
-                if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/pulls?state=open&per_page=100"):
+                if args == ("api", "--paginate", "--slurp", "repos/example/app/pulls?state=open&per_page=100"):
                     return json.dumps([[]])
-                if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/issues/10108/comments"):
+                if args == ("api", "--paginate", "--slurp", "repos/example/app/issues/10108/comments"):
                     return json.dumps([[]])
-                if args == ("api", "repos/faberlang/radix/issues/10108/parent"):
+                if args == ("api", "repos/example/app/issues/10108/parent"):
                     return json.dumps(parent_obj) if case == "parent_wire_fail" else ""
-                if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/issues/10108/dependencies/blocked_by"):
+                if args == ("api", "--paginate", "--slurp", "repos/example/app/issues/10108/dependencies/blocked_by"):
                     return json.dumps([[cross_blocker]]) if case == "blocked_by_cross_repo" else json.dumps([[]])
-                if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/issues/10108/dependencies/blocking"):
+                if args == ("api", "--paginate", "--slurp", "repos/example/app/issues/10108/dependencies/blocking"):
                     return json.dumps([[]])
                 if args[0] == "api" and "pulls?state=all" in args[1]:
                     return json.dumps([])
-                if args[:4] == ("api", "repos/faberlang/radix/issues", "-X", "POST"):
+                if args[:4] == ("api", "repos/example/app/issues", "-X", "POST"):
                     return json.dumps({"number": 10252, "id": 910252})
-                if args[:2] == ("api", "repos/faberlang/radix/issues/8822/sub_issues"):
+                if args[:2] == ("api", "repos/example/app/issues/8822/sub_issues"):
                     raise RuntimeError("500 parent wire failed")
                 return "{}"
 
@@ -327,8 +327,8 @@ class RunNeedsCompactTests(unittest.TestCase):
                 rc = self.mod.main()
 
             self.assertEqual(rc, 2, case)
-            self.assertFalse(any(a[:4] == ("api", "repos/faberlang/radix/issues/10108", "-X", "PATCH") for a, _ in calls), case)
-            new_lbl_idx = next(i for i, (a, _) in enumerate(calls) if a[:4] == ("api", "repos/faberlang/radix/issues/10252/labels", "-X", "POST"))
+            self.assertFalse(any(a[:4] == ("api", "repos/example/app/issues/10108", "-X", "PATCH") for a, _ in calls), case)
+            new_lbl_idx = next(i for i, (a, _) in enumerate(calls) if a[:4] == ("api", "repos/example/app/issues/10252/labels", "-X", "POST"))
             self.assertEqual(json.loads(calls[new_lbl_idx][1])["labels"], ["status:parked", "needs:human"], case)
 
     def test_main_skips_when_open_pr_or_open_sub_issues_exist(self):
@@ -344,11 +344,11 @@ class RunNeedsCompactTests(unittest.TestCase):
 
             def fake_gh(*args, check=True, inp=None):
                 calls.append(args)
-                if args == ("api", "repos/faberlang/radix"):
+                if args == ("api", "repos/example/app"):
                     return json.dumps({"private": True})
-                if args == ("api", "repos/faberlang/radix/issues/10108"):
+                if args == ("api", "repos/example/app/issues/10108"):
                     return json.dumps(issue_obj)
-                if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/pulls?state=open&per_page=100"):
+                if args == ("api", "--paginate", "--slurp", "repos/example/app/pulls?state=open&per_page=100"):
                     return json.dumps(open_prs)
                 return "{}"
 
@@ -372,20 +372,20 @@ class RunNeedsCompactTests(unittest.TestCase):
         created_calls = []
 
         def fake_gh(*args, check=True, inp=None):
-            if args == ("api", "repos/faberlang/radix"):
+            if args == ("api", "repos/example/app"):
                 return json.dumps({"private": True})
-            if args == ("api", "repos/faberlang/radix/issues/10108"):
+            if args == ("api", "repos/example/app/issues/10108"):
                 return json.dumps(issue_obj)
-            if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/pulls?state=open&per_page=100"):
+            if args == ("api", "--paginate", "--slurp", "repos/example/app/pulls?state=open&per_page=100"):
                 return json.dumps([[]])
-            if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/issues/10108/comments"):
+            if args == ("api", "--paginate", "--slurp", "repos/example/app/issues/10108/comments"):
                 comment_calls[0] += 1
                 if comment_calls[0] == 1:
                     return json.dumps([[]])
                 return json.dumps([[{"user": {"login": "shipyard-bot[bot]"}, "author_association": "NONE", "body": "<!-- compacted-into: #10250 -->"}]])
-            if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/issues/10108/dependencies/blocking"):
+            if args == ("api", "--paginate", "--slurp", "repos/example/app/issues/10108/dependencies/blocking"):
                 return json.dumps([[]])
-            if args[:4] == ("api", "repos/faberlang/radix/issues", "-X", "POST"):
+            if args[:4] == ("api", "repos/example/app/issues", "-X", "POST"):
                 created_calls.append(args)
             return json.dumps([])
 
@@ -416,9 +416,9 @@ class RunNeedsCompactTests(unittest.TestCase):
 
         def fake_gh(*args, check=True, inp=None):
             calls.append(args)
-            if args == ("api", "repos/faberlang/radix"):
+            if args == ("api", "repos/example/app"):
                 return json.dumps({"private": True})
-            if args == ("api", "repos/faberlang/radix/issues/10108"):
+            if args == ("api", "repos/example/app/issues/10108"):
                 return json.dumps(issue_obj)
             return "{}"
 
@@ -442,30 +442,30 @@ class RunNeedsCompactTests(unittest.TestCase):
             "user": {"login": "ianzepp"}, "author_association": "OWNER",
         }
         comments = [
-            {"user": {"login": "faber-romanus-agents[bot]"}, "author_association": "NONE",
+            {"user": {"login": "shipyard-bot[bot]"}, "author_association": "NONE",
              "created_at": f"2026-12-04T10:0{i}:00Z", "body": f"Comment {i}"}
             for i in range(6)
         ]
 
         def fake_gh(*args, check=True, inp=None):
             calls.append((args, inp))
-            if args == ("api", "repos/faberlang/radix"):
+            if args == ("api", "repos/example/app"):
                 return json.dumps({"private": True})
-            if args == ("api", "repos/faberlang/radix/issues/10108"):
+            if args == ("api", "repos/example/app/issues/10108"):
                 return json.dumps(issue_obj)
-            if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/pulls?state=open&per_page=100"):
+            if args == ("api", "--paginate", "--slurp", "repos/example/app/pulls?state=open&per_page=100"):
                 return json.dumps([[]])
-            if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/issues/10108/comments"):
+            if args == ("api", "--paginate", "--slurp", "repos/example/app/issues/10108/comments"):
                 return json.dumps([comments])
-            if args == ("api", "repos/faberlang/radix/issues/10108/parent"):
+            if args == ("api", "repos/example/app/issues/10108/parent"):
                 return ""
-            if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/issues/10108/dependencies/blocked_by"):
+            if args == ("api", "--paginate", "--slurp", "repos/example/app/issues/10108/dependencies/blocked_by"):
                 return json.dumps([[]])
-            if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/issues/10108/dependencies/blocking"):
+            if args == ("api", "--paginate", "--slurp", "repos/example/app/issues/10108/dependencies/blocking"):
                 return json.dumps([[]])
             if args[0] == "api" and "pulls?state=all" in args[1]:
                 return json.dumps([])
-            if args[:4] == ("api", "repos/faberlang/radix/issues", "-X", "POST"):
+            if args[:4] == ("api", "repos/example/app/issues", "-X", "POST"):
                 return json.dumps({"number": 10260, "id": 910260})
             return "{}"
 
@@ -482,11 +482,11 @@ class RunNeedsCompactTests(unittest.TestCase):
             rc = self.mod.main()
 
         self.assertEqual(rc, 0)
-        labels_idx = next(i for i, (a, _) in enumerate(calls) if a[:4] == ("api", "repos/faberlang/radix/issues/10260/labels", "-X", "POST"))
+        labels_idx = next(i for i, (a, _) in enumerate(calls) if a[:4] == ("api", "repos/example/app/issues/10260/labels", "-X", "POST"))
         labels_payload = json.loads(calls[labels_idx][1])
         self.assertEqual(labels_payload["labels"], ["needs:human", "status:parked", "priority:p1"])
         # Original closed, never tries to delete absent needs:compact label
-        self.assertTrue(any(a[:4] == ("api", "repos/faberlang/radix/issues/10108", "-X", "PATCH") for a, _ in calls))
+        self.assertTrue(any(a[:4] == ("api", "repos/example/app/issues/10108", "-X", "PATCH") for a, _ in calls))
         self.assertFalse(any("needs%3Acompact" in " ".join(a) for a, _ in calls))
 
     def test_manual_compact_without_needs_human_preserves_workflow_labels_only(self):
@@ -505,23 +505,23 @@ class RunNeedsCompactTests(unittest.TestCase):
 
         def fake_gh(*args, check=True, inp=None):
             calls.append((args, inp))
-            if args == ("api", "repos/faberlang/radix"):
+            if args == ("api", "repos/example/app"):
                 return json.dumps({"private": True})
-            if args == ("api", "repos/faberlang/radix/issues/10108"):
+            if args == ("api", "repos/example/app/issues/10108"):
                 return json.dumps(issue_obj)
-            if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/pulls?state=open&per_page=100"):
+            if args == ("api", "--paginate", "--slurp", "repos/example/app/pulls?state=open&per_page=100"):
                 return json.dumps([[]])
-            if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/issues/10108/comments"):
+            if args == ("api", "--paginate", "--slurp", "repos/example/app/issues/10108/comments"):
                 return json.dumps([[]])
-            if args == ("api", "repos/faberlang/radix/issues/10108/parent"):
+            if args == ("api", "repos/example/app/issues/10108/parent"):
                 return ""
-            if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/issues/10108/dependencies/blocked_by"):
+            if args == ("api", "--paginate", "--slurp", "repos/example/app/issues/10108/dependencies/blocked_by"):
                 return json.dumps([[]])
-            if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/issues/10108/dependencies/blocking"):
+            if args == ("api", "--paginate", "--slurp", "repos/example/app/issues/10108/dependencies/blocking"):
                 return json.dumps([[]])
             if args[0] == "api" and "pulls?state=all" in args[1]:
                 return json.dumps([])
-            if args[:4] == ("api", "repos/faberlang/radix/issues", "-X", "POST"):
+            if args[:4] == ("api", "repos/example/app/issues", "-X", "POST"):
                 return json.dumps({"number": 10262, "id": 910262})
             return "{}"
 
@@ -538,7 +538,7 @@ class RunNeedsCompactTests(unittest.TestCase):
             rc = self.mod.main()
 
         self.assertEqual(rc, 0)
-        labels_idx = next(i for i, (a, _) in enumerate(calls) if a[:4] == ("api", "repos/faberlang/radix/issues/10262/labels", "-X", "POST"))
+        labels_idx = next(i for i, (a, _) in enumerate(calls) if a[:4] == ("api", "repos/example/app/issues/10262/labels", "-X", "POST"))
         labels_payload = json.loads(calls[labels_idx][1])
         self.assertEqual(labels_payload["labels"], ["status:pick", "agent:t1", "priority:p1", "faber"])
         self.assertNotIn("needs:human", labels_payload["labels"])
@@ -565,13 +565,13 @@ class RunNeedsCompactTests(unittest.TestCase):
 
             def fake_gh(*args, check=True, inp=None):
                 calls.append(args)
-                if args == ("api", "repos/faberlang/radix"):
+                if args == ("api", "repos/example/app"):
                     return json.dumps({"private": case != "public_untrusted"})
-                if args == ("api", "repos/faberlang/radix/issues/10108"):
+                if args == ("api", "repos/example/app/issues/10108"):
                     return json.dumps(issue_obj)
-                if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/pulls?state=open&per_page=100"):
+                if args == ("api", "--paginate", "--slurp", "repos/example/app/pulls?state=open&per_page=100"):
                     return json.dumps(open_prs)
-                if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/issues/10108/comments"):
+                if args == ("api", "--paginate", "--slurp", "repos/example/app/issues/10108/comments"):
                     return json.dumps([comments])
                 return "{}"
 
@@ -610,24 +610,24 @@ class RunNeedsCompactTests(unittest.TestCase):
             ]
 
             def fake_gh(*args, check=True, inp=None):
-                if args == ("api", "repos/faberlang/radix"):
+                if args == ("api", "repos/example/app"):
                     return json.dumps({"private": True})
-                if args == ("api", "repos/faberlang/radix/issues/10108"):
+                if args == ("api", "repos/example/app/issues/10108"):
                     issue_calls[0] += 1
                     return json.dumps(initial_issue if issue_calls[0] == 1 else fresh_issue)
-                if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/pulls?state=open&per_page=100"):
+                if args == ("api", "--paginate", "--slurp", "repos/example/app/pulls?state=open&per_page=100"):
                     return json.dumps([[]])
-                if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/issues/10108/comments"):
+                if args == ("api", "--paginate", "--slurp", "repos/example/app/issues/10108/comments"):
                     return json.dumps([comments])
-                if args == ("api", "repos/faberlang/radix/issues/10108/parent"):
+                if args == ("api", "repos/example/app/issues/10108/parent"):
                     return ""
-                if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/issues/10108/dependencies/blocked_by"):
+                if args == ("api", "--paginate", "--slurp", "repos/example/app/issues/10108/dependencies/blocked_by"):
                     return json.dumps([[]])
-                if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/issues/10108/dependencies/blocking"):
+                if args == ("api", "--paginate", "--slurp", "repos/example/app/issues/10108/dependencies/blocking"):
                     return json.dumps([[]])
                 if args[0] == "api" and "pulls?state=all" in args[1]:
                     return json.dumps([])
-                if args[:4] == ("api", "repos/faberlang/radix/issues", "-X", "POST"):
+                if args[:4] == ("api", "repos/example/app/issues", "-X", "POST"):
                     created_calls.append(args)
                 return "{}"
 
@@ -659,23 +659,23 @@ class RunNeedsCompactTests(unittest.TestCase):
 
         def fake_gh(*args, check=True, inp=None):
             calls.append((args, inp))
-            if args == ("api", "repos/faberlang/radix"):
+            if args == ("api", "repos/example/app"):
                 return json.dumps({"private": True})
-            if args == ("api", "repos/faberlang/radix/issues/10108"):
+            if args == ("api", "repos/example/app/issues/10108"):
                 return json.dumps(issue_obj)
-            if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/pulls?state=open&per_page=100"):
+            if args == ("api", "--paginate", "--slurp", "repos/example/app/pulls?state=open&per_page=100"):
                 return json.dumps([[]])
-            if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/issues/10108/comments"):
+            if args == ("api", "--paginate", "--slurp", "repos/example/app/issues/10108/comments"):
                 return json.dumps([[]])
-            if args == ("api", "repos/faberlang/radix/issues/10108/parent"):
+            if args == ("api", "repos/example/app/issues/10108/parent"):
                 return ""
-            if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/issues/10108/dependencies/blocked_by"):
+            if args == ("api", "--paginate", "--slurp", "repos/example/app/issues/10108/dependencies/blocked_by"):
                 return json.dumps([[]])
-            if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/issues/10108/dependencies/blocking"):
+            if args == ("api", "--paginate", "--slurp", "repos/example/app/issues/10108/dependencies/blocking"):
                 return json.dumps([[]])
             if args[0] == "api" and "pulls?state=all" in args[1]:
                 return json.dumps([])
-            if args[:4] == ("api", "repos/faberlang/radix/issues", "-X", "POST"):
+            if args[:4] == ("api", "repos/example/app/issues", "-X", "POST"):
                 return json.dumps({"number": 10261, "id": 910261})
             return "{}"
 
@@ -692,7 +692,7 @@ class RunNeedsCompactTests(unittest.TestCase):
             rc = self.mod.main()
 
         self.assertEqual(rc, 0)
-        create_idx = next(i for i, (a, _) in enumerate(calls) if a[:4] == ("api", "repos/faberlang/radix/issues", "-X", "POST"))
+        create_idx = next(i for i, (a, _) in enumerate(calls) if a[:4] == ("api", "repos/example/app/issues", "-X", "POST"))
         created_payload = json.loads(calls[create_idx][1])
         self.assertEqual(created_payload.get("assignees"), ["ianzepp"])
 
@@ -716,13 +716,13 @@ class RunNeedsCompactTests(unittest.TestCase):
 
             def fake_gh(*args, check=True, inp=None):
                 calls.append(args)
-                if args == ("api", "repos/faberlang/radix"):
+                if args == ("api", "repos/example/app"):
                     return json.dumps({"private": True})
-                if args == ("api", "repos/faberlang/radix/issues/10108"):
+                if args == ("api", "repos/example/app/issues/10108"):
                     return json.dumps(issue_obj)
-                if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/pulls?state=open&per_page=100"):
+                if args == ("api", "--paginate", "--slurp", "repos/example/app/pulls?state=open&per_page=100"):
                     return json.dumps([[]])
-                if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/issues/10108/comments"):
+                if args == ("api", "--paginate", "--slurp", "repos/example/app/issues/10108/comments"):
                     return json.dumps([comments])
                 return "{}"
 

@@ -30,7 +30,7 @@
         "properties": {
           "line": {
             "type": "string",
-            "description": "Exact bullet/line from the issue body's Done-when section that requires something an agent lane cannot legally execute (e.g. `cargo build -p faber`, `cargo test -p faber`, running `faber` CLI integration tests, whole-workspace `cargo test`/`clippy`/`cargo doc`, benchmarks/timing/speedup gates, MIR interpreter `--device interpreter`/`-c`/REPL, or physical GPU/CUDA/Metal execution in-lane)."
+            "description": "Exact bullet/line from the issue body's Done-when section that cannot be satisfied under the agent lane's actual capabilities and configured restrictions, including approved after-merge verification."
           },
           "reason": {
             "type": "string",

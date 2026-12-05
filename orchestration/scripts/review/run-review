@@ -1,6 +1,6 @@
 #!/bin/bash
 # run-review: LLM review of one pull request (the pr-review job in .github/workflows/pr-review.yml),
-# on a dedicated faber-review lane. Runs pi via pi-json (--role pr-review, resolved from hub's
+# on a dedicated review lane. Runs pi via pi-json (--role pr-review, resolved from hub's
 # synced models.toml) with read-only tools (read, grep, find, ls) and posts one review via post-review.
 set -u
 WORK=$(git rev-parse --show-toplevel) || exit 2
@@ -19,7 +19,7 @@ trap 'rm -rf "$WORK/.review"' EXIT
 # emitter is that big; then the diff comes from git itself: the checkout is the pull request
 # merged into its base, so the merge commit's first parent is the base it was built on (not
 # the base branch's tip, which may have moved since) and HEAD^1..HEAD is exactly the change.
-# On a faber-review lane (.github/lane/prepare) origin is the LAN mirror, which holds no
+# On a review lane (.github/lane/prepare) origin is the LAN mirror, which holds no
 # refs/pull/* commits — but prepare fetched refs/pull/<N>/merge from GitHub, so both merge
 # parents are already local: fetch from origin only when HEAD^1 is somehow missing.
 if ! gh pr diff "$PR" -R "$REPO" > "$WORK/.review/pr.diff" 2>"$OUT/diff.err"; then

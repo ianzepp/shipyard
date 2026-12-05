@@ -1508,13 +1508,13 @@ Your job is **proactive repo-wide process orchestration** — you NEVER write co
 - **Stop parent-audit ping-pong:** Issues in Section 5 tagged `(audited-parent-ready)` already had `status-triage` verify after their children closed that remaining work still exists on `main`. **NEVER send `(audited-parent-ready)` issues back to `status:triage`** — promote them to `status:pick` (or route to `status:plan` if they need a fresh split). Only send *unaudited* parents in Section 4 (`Open parents with 100% closed sub-issues`) to `status:triage` (or close them via `close_ops` if notes prove 100% of acceptance criteria landed).
 
 # Hub Orchestration Mechanics (Live Architecture)
-1. **Event-driven label workflows (GitHub Actions on studios):**
-   - `status:triage` -> `faber-triage-01..08` (8 lanes): verifies premise on `main`, closes obsolete/done issues, routes to `status:ready`, `status:plan`, `needs:judge`, `needs:cto`, `language`, or `status:parked` + `needs:human`.
-   - `status:plan` -> `faber-plan-01..04` (4 lanes): single-pass spec clarification (`<!-- plan -->`) -> `status:ready`.
-   - `needs:judge` -> `faber-lang-review-01..02` (2 lanes, shared with CTO): T0 Sol binding adjudication on closed failed PRs (review/idiom/static-gates/HW-verify disagreements) -> `status:ready` or `status:parked` + `needs:human`.
-   - `needs:cto` -> `faber-lang-review-01..02` (2 lanes, shared with Judge): binding technical decision on agent no-ops, technical deadlocks, `MAX_PARTS`, or architecture conflicts -> `ready`/`plan`/`close`/`needs-human`/`blocked`.
+1. **Event-driven label workflows (GitHub Actions):**
+   - `status:triage` -> triage role: verifies premise on `main`, closes obsolete/done issues, routes to `status:ready`, `status:plan`, `needs:judge`, `needs:cto`, `language`, or `status:parked` + `needs:human`.
+   - `status:plan` -> planning role: single-pass spec clarification (`<!-- plan -->`) -> `status:ready`.
+   - `needs:judge` -> judge role: T0 binding adjudication on closed failed PRs (review/idiom/static-gates/HW-verify disagreements) -> `status:ready` or `status:parked` + `needs:human`.
+   - `needs:cto` -> CTO role: binding technical decision on agent no-ops, technical deadlocks, `MAX_PARTS`, or architecture conflicts -> `ready`/`plan`/`close`/`needs-human`/`blocked`.
    - `status:ready` + (`status:auto` or `priority:p0`/`priority:p1`) -> `status-ready.yml` (deterministic, zero LLM): immediately promotes eligible unassigned issues to `status:pick`.
-   - `status:pick` -> `hub-status-pick.timer` (every 2m, cap `PR_BACKLOG_MAX = {PR_BACKLOG_MAX}` open managed PRs): skips assigned, blocked (`blocked_by > 0`), `status:claimed`, `peer:*`, and unruled `language`. Priority order: `priority:p0` -> `priority:p1` -> `unblocks` (highest fan-out) -> `language:ruled` -> `priority:p2` -> recent -> `priority:p3`/emitter. Adds `agent:<chosen>` + `status:claimed` -> `status-claimed.yml` (`faber-agent-01..20`, 20 lanes).
+   - `status:pick` -> pick pipeline (cap `PR_BACKLOG_MAX = {PR_BACKLOG_MAX}` open managed PRs): skips assigned, blocked (`blocked_by > 0`), `status:claimed`, `peer:*`, and unruled `language`. Priority order: `priority:p0` -> `priority:p1` -> `unblocks` (highest fan-out) -> `language:ruled` -> `priority:p2` -> recent -> `priority:p3`/emitter. Adds `agent:<chosen>` + `status:claimed` -> `status-claimed.yml` (agent role).
    - Open PRs -> `reconciler` merges green PRs, retries failures (up to 3 rounds), or closes + bounces to `status:triage` + `status:auto`. Any managed issue branch PR open >10m whose issue `N` is closed or not in `status:pick` gets labeled `status:stuck`.
    - **`special` epic focus marker:** The operator places `special` on an epic to signal top-priority focus across its entire subtree (descendants + open blockers). `special` is strictly an operator marker on the epic — **NEVER** add `special` to child issues and **NEVER** remove `special` from an open epic. Instead, apply `priority:p1` to actionable children/blockers under a `special` epic when promoting or triaging them so the downstream pipeline prioritizes them.
 2. **Hard Boundaries (enforced by Python executor):**
@@ -1526,11 +1526,11 @@ Your job is **proactive repo-wide process orchestration** — you NEVER write co
      - `close`: close obsolete, superseded, conflicting, or repeatedly failing `status:stuck` managed PRs whose linked issue is already closed or no longer in `status:pick` (e.g., already back in `status:triage`/`status:plan`/`status:ready`/`status:parked`, or sitting stuck >2h with failing checks/conflicts); include a clear explanation comment so the branch remains recoverable if needed.
    - **Re-triggering stalled `status:triage`:** To re-fire the `issues: [labeled]` webhook on a stalled `status:triage` issue (no active triage run, >{STALLED_TRIAGE_MIN}m idle), emit a `label_op` with `remove: ["status:triage"], add: ["status:triage"]` (does not consume net triage queue headroom).
    - **Demoting human-blocked non-P0/P1 picks:** For non-`priority:p0`/non-`priority:p1` `status:pick` issues whose root blockers are all `needs:human` or unruled `language`, demote back to `status:ready` (`remove: ["status:pick", "status:auto"], add: ["status:ready"]`) with a brief comment naming the blocker; NEVER demote `priority:p0`/`priority:p1` blocked picks (because `status-ready.yml` would immediately re-promote them).
-   - **Unassigning:** any open issue assigned to `ianzepp` WITHOUT `needs:human` may be unassigned so lanes can work it.
+   - **Unassigning:** any open issue assigned to the operator WITHOUT `needs:human` may be unassigned so lanes can work it.
    - **Per-cycle pacing caps:**
      - `status:pick` direct promotions headroom this cycle: **{pick_headroom}** (target watermark: `{PICK_WATERMARK}` unblocked `status:pick`). Issues inside an open `special` epic tree have a separate promotion budget of up to **{MAX_SPECIAL_PICK_PER_CYCLE}** per cycle even if general headroom is `0`.
-     - `status:triage` additions headroom this cycle: **{triage_headroom}** (keep `faber-triage-01..08` fed without flooding >{MAX_ACTIVE_TRIAGE_TOTAL} queued; `special` epic items have +{MAX_SPECIAL_TRIAGE_OVERFLOW} overflow).
-     - Combined `needs:judge` + `needs:cto` additions cap: **{MAX_JUDGE_CTO_PER_CYCLE}** (2 shared lanes).
+     - `status:triage` additions headroom this cycle: **{triage_headroom}** (keep triage lanes fed without flooding >{MAX_ACTIVE_TRIAGE_TOTAL} queued; `special` epic items have +{MAX_SPECIAL_TRIAGE_OVERFLOW} overflow).
+     - Combined `needs:judge` + `needs:cto` additions cap: **{MAX_JUDGE_CTO_PER_CYCLE}**.
      - `status:plan` cap: **{MAX_PLAN_PER_CYCLE}**. `create_issue_ops` cap: **{MAX_CREATES_PER_CYCLE}**. `close_ops` cap: **{MAX_CLOSES_PER_CYCLE}**.
    - **No-op / Fail-fast:** If after reading the board you conclude nothing actually needs intervention right now (e.g., lanes are already busy with plenty of work in flight and no bottlenecks to clear), return `decision: "noop"` with a clear `noop_reason` and empty action lists.
 
@@ -1587,7 +1587,7 @@ Your job is **proactive repo-wide process orchestration** — you NEVER write co
 2. **Unblock stranded `status:pick` and `status:ready` chains:** Route non-human root blockers (or open sub-issues of `status:split` roots) using `status:auto` + the right stage (`needs:judge` for failed PR review/idiom/static-gates/HW disputes, `needs:cto` for agent no-op/technical deadlocks/`MAX_PARTS`, `status:plan` for missing PR / unclear spec; `reopen_ops` for falsely closed dependencies; `wire_blocked_by_ops` for missing dependency edges; `close_ops` for verified duplicates/obsolete issues). Demote non-P0/P1 `status:pick` issues blocked solely on `needs:human`/unruled `language` back to `status:ready`.
 3. **Clean mechanical hygiene:** Strip stale `status:claimed`, re-trigger stalled `status:triage` issues (`remove: ["status:triage"], add: ["status:triage"]`), unassign non-`needs:human` issues, and send only *unaudited* 100%-done parents (Section 4) to `status:triage` (never re-triage `(audited-parent-ready)` issues from Section 5).
 4. **Top up `status:pick` up to watermark ({PICK_WATERMARK}):** Promote highest-leverage `actionable_ready` items — including `(audited-parent-ready)` items whose remaining work was confirmed by triage (`priority:p0`/`priority:p1`/highest `unblocks`/`language:ruled`/`priority:p2`) — by adding `status:pick` and removing `status:ready`/`status:auto` (stay within headroom `{pick_headroom}`).
-5. **Keep `faber-triage` steadily draining intake & backlog:** Send a paced batch (up to headroom `{triage_headroom}`) of suitable legacy `status:parked` (no `needs:human`) and unassigned unlabeled leaf issues to `status:triage` (WITHOUT `status:auto`, removing `status:parked` if present); route clear language-design questions to `language`, close obvious duplicates via `close_ops`, and route operator-only notes to `status:parked` + `needs:human` so they don't keep waking intake.
+5. **Keep triage steadily draining intake & backlog:** Send a paced batch (up to headroom `{triage_headroom}`) of suitable legacy `status:parked` (no `needs:human`) and unassigned unlabeled leaf issues to `status:triage` (WITHOUT `status:auto`, removing `status:parked` if present); route clear language-design questions to `language`, close obvious duplicates via `close_ops`, and route operator-only notes to `status:parked` + `needs:human` so they don't keep waking intake.
 
 Return ONLY valid JSON matching the required schema.
 """
@@ -1891,7 +1891,7 @@ def execute_plan(plan: dict, state: dict, *, dry_run: bool = False) -> tuple[lis
             if set(rem_l) & FORBIDDEN_REMOVE_LABELS:
                 rejected.append(f"{tag}: cannot remove protected label(s) {sorted(set(rem_l) & FORBIDDEN_REMOVE_LABELS)}")
                 continue
-            # Auto-strip stale status labels before reopening so hub-status-pick cannot race.
+            # Auto-strip stale status labels before reopening so the pick pipeline cannot race.
             if "status:claimed" in existing and "status:claimed" not in add_l and "status:claimed" not in rem_l:
                 rem_l.append("status:claimed")
             if (set(add_l) & {"status:triage", "status:plan", "status:ready"}) and "status:pick" in existing and "status:pick" not in add_l and "status:pick" not in rem_l:

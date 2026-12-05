@@ -10,10 +10,10 @@ HERE = Path(__file__).resolve().parent
 
 
 def load_module():
-    os.environ.setdefault("REPO", "faberlang/radix")
+    os.environ.setdefault("REPO", "example/app")
     os.environ.setdefault("ISSUE", "10115")
     os.environ.setdefault("RUN_ID", "99999")
-    os.environ.setdefault("RUN_URL", "https://github.com/faberlang/radix/actions/runs/99999")
+    os.environ.setdefault("RUN_URL", "https://github.com/example/app/actions/runs/99999")
     loader = importlib.machinery.SourceFileLoader("run_status_reject_mod", str(HERE / "run-status-reject"))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     mod = importlib.util.module_from_spec(spec)
@@ -24,12 +24,12 @@ def load_module():
 class RunStatusRejectTests(unittest.TestCase):
     def setUp(self):
         self.mod = load_module()
-        self.mod.REPO = "faberlang/radix"
+        self.mod.REPO = "example/app"
         self.mod.ISSUE = 10115
         self.mod.ACTOR = "shipyard-bot[bot]"
         self.mod.EVENT_NAME = "issues"
         self.mod.RUN_ID = "99999"
-        self.mod.RUN_URL = "https://github.com/faberlang/radix/actions/runs/99999"
+        self.mod.RUN_URL = "https://github.com/example/app/actions/runs/99999"
         self.mod.ORG_TOOLS = HERE.parent
         self.mod.TRUSTED_BOTS = {"github-actions[bot]", "shipyard-bot[bot]"}
         self.mod._PERM_CACHE.clear()
@@ -37,6 +37,53 @@ class RunStatusRejectTests(unittest.TestCase):
     def test_schema_is_valid_json(self):
         schema = json.loads((HERE / "schema.json").read_text())
         self.assertEqual(set(schema["required"]), {"outcome", "escalate_tier", "summary", "guidance", "illegal_done_when"})
+
+    def test_reject_prompt_with_and_without_repo_addendum(self):
+        import tempfile
+        issue = {
+            'number': 10115, 'state': 'open', 'title': 'Test',
+            'body': '### Done when\n- Verify work.\n',
+            'labels': [{'name': 'status:reject'}],
+            'user': {'login': 'owner'}, 'author_association': 'OWNER',
+        }
+        def gh(*args, **kwargs):
+            if args == ('api', 'repos/example/app'):
+                return json.dumps({'private': True})
+            if args == ('api', 'repos/example/app/issues/10115'):
+                return json.dumps(issue)
+            if '--slurp' in args:
+                return json.dumps([[]])
+            return '{}'
+        for addendum in ('', 'Reject repository guidance'):
+            with self.subTest(addendum=addendum), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                if addendum:
+                    cfg = root / '.github/shipyard/config.toml'
+                    cfg.parent.mkdir(parents=True)
+                    cfg.write_text('[prompts]\nreject = "Reject repository guidance"\n')
+                captured = []
+                def run(cmd, **kwargs):
+                    if 'issue-thread' in str(cmd[1]):
+                        return mock.Mock(returncode=0, stdout='# Issue', stderr='')
+                    captured.append(Path(cmd[-3]).read_text())
+                    Path(cmd[-1]).write_text(json.dumps({'structured_output': {
+                        'outcome': 'blocked', 'escalate_tier': 'none', 'summary': 'Blocked',
+                        'guidance': '', 'illegal_done_when': []}}))
+                    return mock.Mock(returncode=0, stdout='', stderr='')
+                with mock.patch.object(self.mod, 'flow_enabled', return_value=True), \
+                     mock.patch.object(self.mod, 'gh', side_effect=gh), \
+                     mock.patch.object(self.mod.prompts.config, 'find_repo_root', return_value=root), \
+                     mock.patch.object(self.mod.subprocess, 'check_output', return_value='abc'), \
+                     mock.patch.object(self.mod.subprocess, 'run', side_effect=run):
+                    self.assertEqual(self.mod.main(), 0)
+                prompt = captured[0]
+                self.assertIn('actual capabilities and configured restrictions', prompt)
+                self.assertIn('approved verification can occur after merge', prompt)
+                self.assertNotIn('cargo', prompt.lower())
+                self.assertEqual(prompt.count('Reject repository guidance'), int(bool(addendum)))
+        line = json.loads((HERE / 'schema.json').read_text())['properties']['illegal_done_when']['items']['properties']['line']['description']
+        self.assertIn('configured restrictions', line)
+        self.assertNotIn('cargo', line.lower())
 
     def test_repeat_rejection_after_prior_review_escalates_mechanically_to_needs_human(self):
         calls = []
@@ -56,13 +103,13 @@ class RunStatusRejectTests(unittest.TestCase):
 
         def fake_gh(*args, check=True, inp=None):
             calls.append((args, inp))
-            if args == ("api", "repos/faberlang/radix"):
+            if args == ("api", "repos/example/app"):
                 return json.dumps({"private": True})
-            if args == ("api", "repos/faberlang/radix/issues/10115"):
+            if args == ("api", "repos/example/app/issues/10115"):
                 return json.dumps(issue_obj)
-            if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/pulls?state=open&per_page=100"):
+            if args == ("api", "--paginate", "--slurp", "repos/example/app/pulls?state=open&per_page=100"):
                 return json.dumps([[]])
-            if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/issues/10115/comments"):
+            if args == ("api", "--paginate", "--slurp", "repos/example/app/issues/10115/comments"):
                 return json.dumps([comments])
             return "{}"
 
@@ -93,13 +140,13 @@ class RunStatusRejectTests(unittest.TestCase):
 
         def fake_gh(*args, check=True, inp=None):
             calls.append((args, inp))
-            if args == ("api", "repos/faberlang/radix"):
+            if args == ("api", "repos/example/app"):
                 return json.dumps({"private": True})
-            if args == ("api", "repos/faberlang/radix/issues/10115"):
+            if args == ("api", "repos/example/app/issues/10115"):
                 return json.dumps(issue_obj)
-            if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/pulls?state=open&per_page=100"):
+            if args == ("api", "--paginate", "--slurp", "repos/example/app/pulls?state=open&per_page=100"):
                 return json.dumps([[]])
-            if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/issues/10115/comments"):
+            if args == ("api", "--paginate", "--slurp", "repos/example/app/issues/10115/comments"):
                 return json.dumps([[]])
             return "{}"
 
@@ -132,7 +179,7 @@ class RunStatusRejectTests(unittest.TestCase):
         patched = json.loads(calls[patch_idx][1])
         self.assertNotIn("cargo test -p faber", patched["body"])
         self.assertIn("radix-kir-oracle", patched["body"])
-        comment_idx = next(i for i, (a, _) in enumerate(calls) if a[:2] == ("api", "repos/faberlang/radix/issues/10115/comments"))
+        comment_idx = next(i for i, (a, _) in enumerate(calls) if a[:2] == ("api", "repos/example/app/issues/10115/comments"))
         pick_idx = next(i for i, (a, _) in enumerate(calls) if "labels[]=status:pick" in a)
         self.assertLess(comment_idx, pick_idx)
         self.assertTrue(any("labels[]=agent:t1" in a for a, _ in calls))
@@ -150,13 +197,13 @@ class RunStatusRejectTests(unittest.TestCase):
 
         def fake_gh(*args, check=True, inp=None):
             calls.append((args, inp))
-            if args == ("api", "repos/faberlang/radix"):
+            if args == ("api", "repos/example/app"):
                 return json.dumps({"private": True})
-            if args == ("api", "repos/faberlang/radix/issues/10115"):
+            if args == ("api", "repos/example/app/issues/10115"):
                 return json.dumps(issue_obj)
-            if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/pulls?state=open&per_page=100"):
+            if args == ("api", "--paginate", "--slurp", "repos/example/app/pulls?state=open&per_page=100"):
                 return json.dumps([[]])
-            if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/issues/10115/comments"):
+            if args == ("api", "--paginate", "--slurp", "repos/example/app/issues/10115/comments"):
                 return json.dumps([[]])
             return "{}"
 
@@ -204,7 +251,7 @@ class RunStatusRejectTests(unittest.TestCase):
 
         def fake_gh_actor(*args, check=True, inp=None):
             calls.append(args)
-            if args == ("api", "repos/faberlang/radix"):
+            if args == ("api", "repos/example/app"):
                 return json.dumps({"private": False})
             if "collaborators/random-outsider/permission" in args[-1]:
                 return json.dumps({"permission": "none"})
@@ -230,9 +277,9 @@ class RunStatusRejectTests(unittest.TestCase):
 
         def fake_gh_author(*args, check=True, inp=None):
             calls.append(args)
-            if args == ("api", "repos/faberlang/radix"):
+            if args == ("api", "repos/example/app"):
                 return json.dumps({"private": False})
-            if args == ("api", "repos/faberlang/radix/issues/10115"):
+            if args == ("api", "repos/example/app/issues/10115"):
                 return json.dumps(untrusted_issue)
             if "collaborators/outsider/permission" in args[-1]:
                 return json.dumps({"permission": "read"})
@@ -258,9 +305,9 @@ class RunStatusRejectTests(unittest.TestCase):
 
         def fake_gh_entry(*args, check=True, inp=None):
             calls.append(args)
-            if args == ("api", "repos/faberlang/radix"):
+            if args == ("api", "repos/example/app"):
                 return json.dumps({"private": True})
-            if args == ("api", "repos/faberlang/radix/issues/10115"):
+            if args == ("api", "repos/example/app/issues/10115"):
                 return json.dumps(assigned_issue)
             return "{}"
 
@@ -279,14 +326,14 @@ class RunStatusRejectTests(unittest.TestCase):
 
         def fake_gh_mid(*args, check=True, inp=None):
             calls.append(args)
-            if args == ("api", "repos/faberlang/radix"):
+            if args == ("api", "repos/example/app"):
                 return json.dumps({"private": True})
-            if args == ("api", "repos/faberlang/radix/issues/10115"):
+            if args == ("api", "repos/example/app/issues/10115"):
                 issue_reads[0] += 1
                 return json.dumps(unassigned if issue_reads[0] == 1 else assigned_issue)
-            if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/pulls?state=open&per_page=100"):
+            if args == ("api", "--paginate", "--slurp", "repos/example/app/pulls?state=open&per_page=100"):
                 return json.dumps([[]])
-            if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/issues/10115/comments"):
+            if args == ("api", "--paginate", "--slurp", "repos/example/app/issues/10115/comments"):
                 return json.dumps([[]])
             return "{}"
 
@@ -414,9 +461,9 @@ class RunStatusRejectTests(unittest.TestCase):
 
             def fake_gh(*args, check=True, inp=None):
                 calls.append(args)
-                if args == ("api", "repos/faberlang/radix"):
+                if args == ("api", "repos/example/app"):
                     return json.dumps({"private": True})
-                if args == ("api", "repos/faberlang/radix/issues/10115"):
+                if args == ("api", "repos/example/app/issues/10115"):
                     issue_reads[0] += 1
                     if issue_reads[0] == 1:
                         return json.dumps(base_issue)
@@ -425,12 +472,12 @@ class RunStatusRejectTests(unittest.TestCase):
                     if mode == "label_removed":
                         return json.dumps(dict(base_issue, labels=[]))
                     return json.dumps(base_issue)
-                if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/pulls?state=open&per_page=100"):
+                if args == ("api", "--paginate", "--slurp", "repos/example/app/pulls?state=open&per_page=100"):
                     pr_reads[0] += 1
                     if mode == "open_pr" and pr_reads[0] >= 2:
-                        return json.dumps([[{"head": {"ref": "agent/issue-10115", "repo": {"full_name": "faberlang/radix"}}}]])
+                        return json.dumps([[{"head": {"ref": "agent/issue-10115", "repo": {"full_name": "example/app"}}}]])
                     return json.dumps([[]])
-                if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/issues/10115/comments"):
+                if args == ("api", "--paginate", "--slurp", "repos/example/app/issues/10115/comments"):
                     return json.dumps([[]])
                 return "{}"
 
@@ -447,13 +494,13 @@ class RunStatusRejectTests(unittest.TestCase):
 
         def fake_gh_bad(*args, check=True, inp=None):
             calls.append(args)
-            if args == ("api", "repos/faberlang/radix"):
+            if args == ("api", "repos/example/app"):
                 return json.dumps({"private": True})
-            if args == ("api", "repos/faberlang/radix/issues/10115"):
+            if args == ("api", "repos/example/app/issues/10115"):
                 return json.dumps(base_issue)
-            if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/pulls?state=open&per_page=100"):
+            if args == ("api", "--paginate", "--slurp", "repos/example/app/pulls?state=open&per_page=100"):
                 return json.dumps([[]])
-            if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/issues/10115/comments"):
+            if args == ("api", "--paginate", "--slurp", "repos/example/app/issues/10115/comments"):
                 return json.dumps([[]])
             return "{}"
 
@@ -509,10 +556,10 @@ class RunStatusRejectTests(unittest.TestCase):
         spec = importlib.util.spec_from_loader(loader.name, loader)
         claimed = importlib.util.module_from_spec(spec)
         loader.exec_module(claimed)
-        claimed.REPO = "faberlang/radix"
+        claimed.REPO = "example/app"
         claimed.ISSUE = 10115
         claimed.RUN_ID = "77777"
-        claimed.RUN_URL = "https://github.com/faberlang/radix/actions/runs/77777"
+        claimed.RUN_URL = "https://github.com/example/app/actions/runs/77777"
         claimed.TRUSTED_BOTS = {"github-actions[bot]", "shipyard-bot[bot]"}
         claimed._PERM_CACHE.clear()
 
@@ -529,19 +576,19 @@ class RunStatusRejectTests(unittest.TestCase):
 
         def fake_gh(*args, check=True):
             calls.append(args)
-            if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/pulls?state=open&per_page=100"):
+            if args == ("api", "--paginate", "--slurp", "repos/example/app/pulls?state=open&per_page=100"):
                 return json.dumps([[]])
-            if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/issues/10115/comments"):
+            if args == ("api", "--paginate", "--slurp", "repos/example/app/issues/10115/comments"):
                 return json.dumps([comments])
-            if args == ("api", "repos/faberlang/radix/actions/workflows/status-reject.yml"):
+            if args == ("api", "repos/example/app/actions/workflows/status-reject.yml"):
                 return json.dumps({"state": "active"})
-            if args == ("api", "repos/faberlang/radix/issues/10115"):
+            if args == ("api", "repos/example/app/issues/10115"):
                 return json.dumps(issue_obj)
             return "{}"
 
         with mock.patch.object(claimed, "gh", side_effect=fake_gh):
             self.assertTrue(claimed.maybe_route_rejection({"status_reject": True}))
-        comment_idx = next(i for i, a in enumerate(calls) if a[:2] == ("api", "repos/faberlang/radix/issues/10115/comments") and "-f" in a)
+        comment_idx = next(i for i, a in enumerate(calls) if a[:2] == ("api", "repos/example/app/issues/10115/comments") and "-f" in a)
         reject_idx = next(i for i, a in enumerate(calls) if "labels[]=status:reject" in a)
         self.assertLess(comment_idx, reject_idx)
         self.assertTrue(any("DELETE" in a and "status%3Apick" in a[-1] for a in calls))
