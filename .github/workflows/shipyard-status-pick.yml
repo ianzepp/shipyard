@@ -1,0 +1,96 @@
+name: Shipyard Status Pick
+
+on:
+  workflow_call:
+    inputs:
+      issue:
+        description: Optional triggering issue number
+        required: false
+        type: string
+        default: ''
+      runs_on:
+        description: JSON array of runner labels
+        required: false
+        type: string
+        default: '["self-hosted", "shipyard"]'
+      shipyard_ref:
+        description: Git ref of ianzepp/shipyard to fetch orchestration scripts from
+        required: false
+        type: string
+        default: main
+    secrets:
+      APP_ID:
+        required: false
+      APP_PRIVATE_KEY:
+        required: false
+      AGENT_TOKEN:
+        required: false
+
+jobs:
+  pick:
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    concurrency:
+      group: status-pick-${{ github.repository }}
+      cancel-in-progress: false
+    timeout-minutes: 5
+    steps:
+      - name: Check App secrets
+        id: app-secrets
+        env:
+          APP_ID: ${{ secrets.APP_ID }}
+          APP_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$APP_KEY" ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Mint GitHub App token
+        id: app-token
+        if: steps.app-secrets.outputs.available == 'true'
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-actions: read
+          permission-contents: read
+          permission-issues: write
+          permission-metadata: read
+          permission-pull-requests: read
+      - name: Fetch Shipyard tools
+        env:
+          SHIPYARD_REF: ${{ inputs.shipyard_ref }}
+        run: |
+          set -euo pipefail
+          export GIT_TERMINAL_PROMPT=0
+          dst="$GITHUB_WORKSPACE/_shipyard_tools"
+          rm -rf "$dst" && mkdir -p "$dst"
+          git -C "$dst" init -q
+          git -C "$dst" config core.hooksPath /dev/null
+          git -C "$dst" fetch -q --depth 1 https://github.com/ianzepp/shipyard.git "$SHIPYARD_REF"
+          git -C "$dst" checkout -q FETCH_HEAD
+          echo "ORG_TOOLS=$dst/orchestration/scripts" >> "$GITHUB_ENV"
+      - name: Run Status Pick
+        env:
+          REPO: ${{ github.repository }}
+          ISSUE: ${{ inputs.issue }}
+          ACTOR: ${{ github.actor }}
+          EVENT_NAME: ${{ github.event_name }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.AGENT_TOKEN || github.token }}
+          GH_READ_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          ORG_TOOLS: ${{ env.ORG_TOOLS }}
+        run: |
+          set -euo pipefail
+          if [ -n "$ISSUE" ]; then
+            case "$ISSUE" in
+              *[!0-9]*) echo "status-pick: invalid issue number: $ISSUE" >&2; exit 2 ;;
+            esac
+          fi
+          if [ ! -f "$ORG_TOOLS/pick/run-status-pick" ]; then
+            echo "status-pick: $ORG_TOOLS/pick/run-status-pick not present yet; skipping"
+            exit 0
+          fi
+          python3 "$ORG_TOOLS/pick/run-status-pick"
