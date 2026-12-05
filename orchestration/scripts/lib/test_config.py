@@ -50,6 +50,14 @@ class ConfigTest(unittest.TestCase):
                 self.assertEqual(config.prompt_addendum("triage", root), "Inline triage rule.")
                 self.assertEqual(config.prompt_addendum("review", root), "Custom review rules.")
 
+    def test_explicit_gate_ruled_label(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {}, clear=True):
+            root = Path(td) / ".shipyard"
+            root.mkdir()
+            (root / "config.toml").write_text('[repo]\ngate_label = "rfc"\ngate_ruled_label = "approved"\n')
+            self.assertEqual(config.gate_labels(td), ("rfc", "approved"))
+            self.assertIn("rfc", config.skip_labels(td))
+
     def test_branch_prefix_defaults_env_config_and_legacy_deduplication(self):
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {}, clear=True):
             self.assertEqual(config.branch_prefix(td), "shipyard")

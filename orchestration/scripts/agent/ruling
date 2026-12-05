@@ -22,6 +22,10 @@ import json
 import re
 import subprocess
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import config as shipyard_config
 
 TRUSTED = ("OWNER", "MEMBER", "COLLABORATOR")
 
@@ -43,7 +47,8 @@ def trusted(repo, association, login):
                            capture_output=True, text=True)
         _PERMISSION[login] = r.stdout.strip() if r.returncode == 0 else ""
     return _PERMISSION[login] in ("admin", "maintain", "write")
-LABEL = "language:ruled"
+GATE_LABEL, GATE_RULED_LABEL = shipyard_config.gate_labels()
+LABEL = GATE_RULED_LABEL or f"{GATE_LABEL or 'language'}:ruled"
 RULING = re.compile(r"^\s*(?:#+\s*|\*\*)?Ruling\b", re.I)
 
 

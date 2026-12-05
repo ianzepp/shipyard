@@ -33,6 +33,10 @@ import config as shipyard_config
 import done_when
 import gh_tokens
 
+GATE_LABEL, GATE_RULED_LABEL = shipyard_config.gate_labels()
+GATE_LABEL = GATE_LABEL or "language"
+GATE_RULED_LABEL = GATE_RULED_LABEL or f"{GATE_LABEL}:ruled"
+
 REPO = os.environ.get("REPO", "")
 ISSUE = int(os.environ.get("ISSUE", "0"))
 ACTOR = os.environ.get("ACTOR", "")
@@ -94,9 +98,9 @@ def flow_enabled() -> bool:
 
 
 def never_worked(labels: set[str]) -> bool:
-    skip = set(SKIP_LABELS)
-    if "language:ruled" in labels:
-        skip.discard("language")
+    skip = set(SKIP_LABELS) | {GATE_LABEL}
+    if GATE_RULED_LABEL in labels:
+        skip.discard(GATE_LABEL)
     return bool(skip & labels) or any(lb == "peer" or lb.startswith("peer:") for lb in labels)
 
 
@@ -263,8 +267,8 @@ def apply_escalation(escalate: str, existing: set[str]) -> str | None:
 
 def resolve_disposition(fresh: dict, outcome: str) -> str:
     existing = {lb["name"] for lb in (fresh.get("labels") or [])}
-    if outcome in ("ready", "pick") and "language" in existing and "language:ruled" not in existing:
-        print(f"WARNING: {REPO}#{ISSUE} has unruled 'language' label; routing {outcome} -> needs-human")
+    if outcome in ("ready", "pick") and GATE_LABEL in existing and GATE_RULED_LABEL not in existing:
+        print(f"WARNING: {REPO}#{ISSUE} has unruled '{GATE_LABEL}' label; routing {outcome} -> needs-human")
         return "needs-human"
     if outcome == "pick" and has_open_sub_issues(fresh):
         print(f"WARNING: {REPO}#{ISSUE} has open sub-issues; routing pick -> blocked")
