@@ -21,6 +21,10 @@ on:
         required: false
       APP_PRIVATE_KEY:
         required: false
+      SHIPYARD_LLM_ENV:
+        required: false
+      LLM_ENV:
+        required: false
 
 jobs:
   pr-review:
@@ -115,6 +119,7 @@ jobs:
           PR: ${{ inputs.pr }}
           REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
+          SHIPYARD_LLM_ENV: ${{ secrets.SHIPYARD_LLM_ENV || secrets.LLM_ENV }}
           APP_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: bash "$ORG_TOOLS/review/run-review"

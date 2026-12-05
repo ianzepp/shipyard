@@ -23,6 +23,10 @@ on:
         required: false
       AGENT_TOKEN:
         required: false
+      SHIPYARD_LLM_ENV:
+        required: false
+      LLM_ENV:
+        required: false
 
 jobs:
   stuck:
@@ -108,6 +112,7 @@ jobs:
           RUN_ID: ${{ github.run_id }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           ORG_TOOLS: ${{ env.ORG_TOOLS }}
+          SHIPYARD_LLM_ENV: ${{ secrets.SHIPYARD_LLM_ENV || secrets.LLM_ENV }}
         run: |
           set -euo pipefail
           case "$PR" in

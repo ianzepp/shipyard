@@ -24,6 +24,10 @@ on:
         required: false
       AGENT_TOKEN:
         required: false
+      SHIPYARD_LLM_ENV:
+        required: false
+      LLM_ENV:
+        required: false
 
 jobs:
   cso:
@@ -108,4 +112,5 @@ jobs:
           RUN_ID: ${{ github.run_id }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           ORG_TOOLS: ${{ env.ORG_TOOLS }}
+          SHIPYARD_LLM_ENV: ${{ secrets.SHIPYARD_LLM_ENV || secrets.LLM_ENV }}
         run: python3 "$ORG_TOOLS/cso/run-needs-cso"

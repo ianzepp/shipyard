@@ -42,6 +42,10 @@ on:
         required: false
       AGENT_TOKEN:
         required: false
+      SHIPYARD_LLM_ENV:
+        required: false
+      LLM_ENV:
+        required: false
 
 jobs:
   agent:
@@ -137,6 +141,7 @@ jobs:
           MODE: ${{ inputs.mode }}
           REPO: ${{ github.repository }}
           GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.AGENT_TOKEN || github.token }}
+          SHIPYARD_LLM_ENV: ${{ secrets.SHIPYARD_LLM_ENV || secrets.LLM_ENV }}
           DISPATCH_CI: ${{ (steps.app-token.outputs.token == '' && secrets.AGENT_TOKEN == '') && '1' || '0' }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
