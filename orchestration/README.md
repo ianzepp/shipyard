@@ -2,6 +2,8 @@
 
 Reusable, org-agnostic GitHub Actions workflows and pipeline scripts for turning GitHub issues into reviewed, merged pull requests across any organization or repository.
 
+> Looking for an agent-executable onboarding runbook? See [`skills/onboard/SKILL.md`](../skills/onboard/SKILL.md).
+
 ## Reusable Workflows (`.github/workflows/shipyard-*.yml`)
 
 | Workflow | Trigger Pattern | Purpose |
@@ -19,22 +21,42 @@ Reusable, org-agnostic GitHub Actions workflows and pipeline scripts for turning
 | `shipyard-needs-ceo.yml` | `issues: [labeled]` (`needs:ceo`) | Repo-wide pipeline health & backlog orchestration pass |
 | `shipyard-pr-audit.yml` | `workflow_dispatch` | Holistic post-merge PR audit against live `main` |
 
-## Authentication Modes
+## GitHub App Setup & Authentication
 
 Every event-chaining workflow resolves credentials automatically in priority order:
 
-1. **GitHub App (recommended for org-admin setups):** Set `APP_ID` and `APP_PRIVATE_KEY` secrets (org or repo level). Each job mints a least-privilege, repo-scoped installation token via `actions/create-github-app-token@v2`.
-2. **Fine-Grained PAT (self-service for repo admins without org admin):** Set `AGENT_TOKEN` as a repo secret scoped to the target repository (`Contents: R/W`, `Issues: R/W`, `Pull requests: R/W`, `Actions: R/W`, `Metadata: R`). Enables full `on: issues: [labeled]` and `on: pull_request` event chaining.
+1. **GitHub App (recommended):** Set `APP_ID` and `APP_PRIVATE_KEY` secrets (org or repo level). Each job mints a least-privilege, single-repo installation token via `actions/create-github-app-token@v2` (`repositories: ${{ github.event.repository.name }}`), giving each org its own 5,000+ req/hr API rate-limit bucket, clean `<app-slug>[bot]` attribution, and native GitHub Actions event chaining.
+2. **Fine-Grained PAT (temporary self-service bridge):** Set `AGENT_TOKEN` as a repo secret scoped to the target repository (`Contents/Issues/Pull requests/Actions: R/W`, `Metadata: R`). Enables full event chaining while waiting on org-owner App approval.
 3. **`github.token` fallback:** Used automatically for read-only calls (`GH_READ_TOKEN`), PR review posting (so reviews always post as a bot), and single-step runs when neither App secrets nor `AGENT_TOKEN` are set.
+
+### Creating & Installing the GitHub App
+
+1. Create a GitHub App at `https://github.com/settings/apps/new`:
+   * **Where can this GitHub App be installed?** `Any account`
+   * **Webhook:** Unchecked (`Active: off`)
+   * **Repository permissions:**
+     * `Actions`: Read & write
+     * `Checks`: Read-only
+     * `Contents`: Read & write
+     * `Issues`: Read & write
+     * `Metadata`: Read-only
+     * `Pull requests`: Read & write
+2. Generate a private key (`.pem`), save it securely (`chmod 600`), and note the **App ID** and **App slug**.
+3. Install the App on each target organization using **Only select repositories** so access is strictly scoped to opted-in repos (for orgs where you are a repo admin / org member, submit the installation request for an org owner to approve once).
+4. Configure secrets on the org or each selected repo:
+   ```bash
+   printf '%s' "<APP_ID>" | gh secret set APP_ID -R <owner>/<repo>
+   gh secret set APP_PRIVATE_KEY -R <owner>/<repo> < /path/to/app.private-key.pem
+   ```
 
 ## Runner Configuration
 
-Pass `runs_on` as a JSON array string (default `'["self-hosted", "shipyard"]'`). A single repo-level runner labeled `shipyard` can handle all roles for a low-volume repo, or an org can pass role-specific pools (e.g. `'["self-hosted", "org-agent"]'`).
+Pass `runs_on` as a JSON array string (default `'["self-hosted", "shipyard"]'`). A single repo-level runner labeled `shipyard` handles all roles for a low-volume repo (2 runners per repo allow concurrent implementation + review/triage), or an org can pass role-specific pools (e.g. `'["self-hosted", "org-agent"]'`).
 
 Optional runner `.env` variables:
 * `LANE_DIR` — persistent workspace directory for reused repo clones (defaults to `$RUNNER_TEMP/shipyard-lane`).
 * `MODELS_TOML` — path to `models.toml` (auto-discovered at `$LANE_DIR/../../cache/models.toml` or `~/.config/shipyard/models.toml`).
-* `SHIPYARD_TRUSTED_BOTS` — comma-separated list of automation bot logins (e.g. `my-org-agents[bot]`).
+* `SHIPYARD_TRUSTED_BOTS` — comma-separated list of automation bot logins (e.g. `shipyard-agents[bot]`).
 * `SHIPYARD_GIT_NAME` / `SHIPYARD_GIT_EMAIL` — commit identity for agent commits.
 * `SHIPYARD_MIRROR_BASE` — optional local LAN git mirror prefix (e.g. `git@mirror.local:`) to speed up unshallowing large repos.
 
@@ -44,7 +66,7 @@ Repositories can customize prompts, labels, and local proof checks without modif
 
 ```toml
 [repo]
-trusted_bots = ["my-org-agents[bot]"]
+trusted_bots = ["shipyard-agents[bot]"]
 skip_labels = []
 strip_label_prefixes = ["size:", "peer:", "verify:"]
 gate_label = ""            # e.g. "rfc" or "language" for operator-gated design changes
@@ -65,10 +87,13 @@ If an executable `.shipyard/check-changed` exists in the repository, `run-agent`
 
 ```bash
 # 1. Sync standard Shipyard labels to the repository
-./orchestration/bootstrap owner/repo --labels
+./orchestration/bootstrap <owner>/<repo> --labels
 
 # 2. Scaffold thin caller workflows
-./orchestration/bootstrap owner/repo \
-  --workflows /path/to/repo/.github/workflows \
+./orchestration/bootstrap <owner>/<repo> \
+  --workflows /path/to/<repo>/.github/workflows \
   --runs-on '["self-hosted", "shipyard"]'
+
+# 3. Enable automatic branch cleanup on merge
+gh api -X PATCH repos/<owner>/<repo> -F delete_branch_on_merge=true
 ```

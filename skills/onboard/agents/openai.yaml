@@ -1,0 +1,4 @@
+interface:
+  display_name: "Onboard"
+  short_description: "Onboard a GitHub org or repo onto Shipyard's automated GitHub Actions pipeline"
+  default_prompt: "Use $onboard to set up the Shipyard GitHub App, self-hosted runners, labels, caller workflows, .shipyard/config.toml, and an end-to-end smoke test for a GitHub repository."

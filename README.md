@@ -12,6 +12,7 @@
 
 <p>
   <a href="#the-pipeline"><strong>Pipeline</strong></a> ·
+  <a href="#automated-orchestration"><strong>Orchestration</strong></a> ·
   <a href="#where-to-start"><strong>Where to Start</strong></a> ·
   <a href="#install"><strong>Quick Install</strong></a> ·
   <a href="#skill-catalog"><strong>Skill Catalog</strong></a> ·
@@ -150,6 +151,7 @@ counters each failure mode directly:
 | Multi-slide technical deck or LinkedIn PDF carousel | [`carousel`](skills/carousel/SKILL.md) | Swipeable `4:5` / `1:1` / `16:9` PDF carousel + per-slide high-DPI PNGs |
 | Short-form animated code/benchmark video for X | [`reel`](skills/reel/SKILL.md) | Deterministic 30/60fps H.264 `yuv420p` `.mp4` + poster PNG + interactive HTML5 |
 | Full version release or flagship launch media kit | [`herald`](skills/herald/SKILL.md) | Git/tag intake + synchronized Release Broadsheet, LinkedIn Carousel, X Video, and post copy |
+| Wire a new org or repo onto Shipyard's automated CI pipeline | [`onboard`](skills/onboard/SKILL.md) | GitHub App setup, runners, labels, caller workflows, `.shipyard/config.toml`, and smoke test |
 | One small, obvious change | Just open a PR | Skip `factory` unless you want the full lifecycle |
 
 ## Install
@@ -185,6 +187,36 @@ Then invoke skills by name (for example, `$goal-forge`, `$factory`, or
 
 </details>
 
+## Automated Orchestration
+
+Beyond interactive skills, Shipyard ships **12 reusable GitHub Actions workflows**
+([`.github/workflows/shipyard-*.yml`](.github/workflows)) and org-agnostic runner
+scripts ([`orchestration/`](orchestration/README.md)) so any organization or
+repository can run the full issue-to-PR pipeline automatically (`status:triage` →
+`status:plan` → `status:ready` → `status:pick` → `status:claimed` → PR →
+`pr-review` → merge).
+
+1. **Create & install a GitHub App** (set to **Any account**, webhook disabled,
+   `Actions/Contents/Issues/Pull requests: R/W`, `Checks/Metadata: R`), install it
+   on your org using **Only select repositories**, and store `APP_ID` +
+   `APP_PRIVATE_KEY` as org or repo secrets. Each org installation gets its own
+   independent 5,000+ req/hr rate-limit bucket and clean `<app>[bot]` attribution.
+2. **Register self-hosted runner(s)** labeled `shipyard` on the org or repo
+   (2 lightweight repo runners allow concurrent implementation and review/triage).
+3. **Bootstrap the repo** with one command:
+   ```bash
+   ./orchestration/bootstrap <owner>/<repo> --labels \
+     --workflows /path/to/<repo>/.github/workflows \
+     --runs-on '["self-hosted", "shipyard"]'
+   ```
+4. **Customize optionally** via `.shipyard/config.toml` (trusted bots, repo-specific
+   prompt addenda, custom `.shipyard/check-changed` proof script), then label an
+   issue `status:triage` + `status:auto` to run the loop end to end.
+
+See [`orchestration/README.md`](orchestration/README.md) for the full workflow
+catalog and config reference, or run the [`onboard`](skills/onboard/SKILL.md)
+skill to have an agent walk through the setup.
+
 ## Skill Catalog
 
 ### Planning
@@ -218,6 +250,7 @@ Then invoke skills by name (for example, `$goal-forge`, `$factory`, or
 | [`red-green`](skills/red-green/SKILL.md) | Testability decomposition and two-wave unit coverage loops | Broad and incremental modes; ends at a clearance gate |
 | [`readme`](skills/readme/SKILL.md) | Modern GitHub `README.md` design and ground-truth repo sync | Standalone utility (great before releases or after milestones); includes `scripts/readme-audit.py` |
 | [`reporting`](skills/reporting/SKILL.md) | Grounded statistical reports, release broadsheets, and visual dossiers | Theme-agnostic JSON spec (`code_block`, `code_compare`, KPIs, shift tracks, receipts) + 6 visual themes (`audit-broadsheet`, `studio-dark`, `lab-notebook`, `field-notebook`, `whiteboard-marker`, `blueprint`); includes `scripts/render-report.py` for HTML/PNG/PDF |
+| [`onboard`](skills/onboard/SKILL.md) | GitHub App, runner, and repo onboarding for automated orchestration | Step-by-step runbook for `orchestration/bootstrap`, `.shipyard/config.toml`, repo/org secrets, and smoke tests |
 
 ### Release & Launch Media
 
@@ -292,6 +325,8 @@ skills/<name>/
   references/         detail loaded only when needed
   scripts/            deterministic helpers (polish, cleanliness, readme, reporting, carousel, reel, herald)
   agents/openai.yaml  display metadata for compatible harnesses
+orchestration/        org-agnostic runner scripts, label catalog, and repo bootstrapper
+.github/workflows/    reusable shipyard-*.yml workflows (and self-hosted dogfooding callers)
 assets/               animated hero & dual-theme pipeline SVGs + card icons
 .claude-plugin/       Claude Code plugin and marketplace manifests
 ```

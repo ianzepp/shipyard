@@ -1,0 +1,128 @@
+---
+name: onboard
+description: Onboard a GitHub organization or repository onto Shipyard's automated GitHub Actions orchestration (GitHub App setup, runners, labels, caller workflows, config, and smoke test).
+---
+
+# Onboard
+
+Onboard a new GitHub organization or repository so it runs Shipyard's event-driven issue-to-PR automation (`triage → plan → ready → pick → claimed → PR → pr-review → merge`) cleanly, securely, and with zero cross-org coupling.
+
+```text
+check access → install GitHub App (selected repos) → provision runners → bootstrap labels & workflows → configure .shipyard/config.toml → smoke test
+```
+
+## 1. Check Access & Repo Posture
+
+Inspect the target org and repo(s) before changing anything:
+
+```bash
+gh api orgs/<owner>/memberships/$(gh api user -q .login) --jq '{role, state}'
+gh api repos/<owner>/<repo> --jq '{private, default_branch, allow_squash_merge, delete_branch_on_merge, permissions}'
+gh api repos/<owner>/<repo>/actions/permissions
+```
+
+Determine your access tier:
+- **Org owner / App manager:** You can install the GitHub App directly, set org-level secrets, and register org-level runners.
+- **Org member + repo admin:** You can register **repo-level** runners, set **repo-level** secrets, sync labels, and commit workflows independently. For the GitHub App, submit an installation request restricted to **Only select repositories** so an org owner approves it once.
+- **Public repos (`private: false`):** Verify all self-hosted PR workflows gate on `github.event.pull_request.head.repo.full_name == github.repository` and keep `public = true` in your control plane so external fork PRs and untrusted issue authors never execute on self-hosted runners.
+
+## 2. GitHub App Setup (Recommended)
+
+Use a single GitHub App (installed per org on **Only select repositories**) so every org gets its own independent 5,000+ req/hr rate-limit bucket, clean `<app-slug>[bot]` attribution, and native GitHub Actions event chaining (`on: issues: [labeled]` and `on: pull_request`).
+
+### Creating the App (one-time)
+Create the App at `https://github.com/settings/apps/new`:
+- **Where can this GitHub App be installed?** `Any account`
+- **Webhook:** Unchecked (`Active: off`)
+- **Repository permissions:**
+  - `Actions`: Read & write
+  - `Checks`: Read-only
+  - `Contents`: Read & write
+  - `Issues`: Read & write
+  - `Metadata`: Read-only
+  - `Pull requests`: Read & write
+- Generate a private key (`.pem`), store it securely (`chmod 600`), and record the **App ID** and **App slug** (the bot login is `<slug>[bot]`).
+
+### Installing on an Org (Repo-by-Repo Scope)
+1. Open the App's **Install App** page, choose the target org, select **Only select repositories**, and pick only the repos you want automated.
+2. If you are not an org owner, submit the request and have an org owner click **Approve** once.
+3. Set the App secrets at org level (if org admin) or per repo (`gh secret set APP_ID` and `gh secret set APP_PRIVATE_KEY < key.pem`).
+
+> **Temporary bridge without App approval:** If you have repo `admin` and need automation before an org owner approves the App, create a fine-grained PAT scoped strictly to the target repo(s) (`Contents/Issues/Pull requests/Actions: R/W`, `Metadata: R`) and store it as repo secret `AGENT_TOKEN`. Shipyard workflows automatically use `APP_ID`+`APP_PRIVATE_KEY` → `AGENT_TOKEN` → `github.token` in priority order.
+
+## 3. Provision Self-Hosted Runners
+
+GitHub self-hosted runners are scoped to one org or one repo.
+- **Low-volume / repo-by-repo setup:** Register 1–2 multi-role repo runners per repo with label `shipyard` (runs with the default `runs_on: '["self-hosted", "shipyard"]'`). Two runners per repo allow an implementer round and a review/triage/check job to run concurrently.
+- **High-throughput org setup:** Register role-specialized org runner pools and pass custom `runs_on` JSON arrays in your caller workflows (e.g. `'["self-hosted", "myorg-agent"]'`).
+
+Ensure each runner host has `git`, `gh`, `python3`, `pi` (configured for your LLM providers), and `models.toml`, and set these variables in the runner `.env`:
+- `LANE_DIR` — persistent workspace directory for reused repo clones (optional; defaults to `$RUNNER_TEMP/shipyard-lane`).
+- `MODELS_TOML` — path to `models.toml` (auto-discovered at `$LANE_DIR/../../cache/models.toml` or `~/.config/shipyard/models.toml`).
+- `SHIPYARD_TRUSTED_BOTS` — comma-separated automation bot logins (e.g. `shipyard-agents[bot]`).
+- `SHIPYARD_GIT_NAME` / `SHIPYARD_GIT_EMAIL` — commit author identity for agent commits.
+- `SHIPYARD_MIRROR_BASE` — optional local LAN git mirror prefix for large repos.
+
+Verify runners show `online`:
+
+```bash
+gh api repos/<owner>/<repo>/actions/runners --jq '.runners[] | {name, status, labels: [.labels[].name]}'
+```
+
+## 4. Bootstrap the Repository
+
+From a checkout of `ianzepp/shipyard`:
+
+```bash
+# 1. Sync the standard Shipyard label taxonomy
+./orchestration/bootstrap <owner>/<repo> --labels
+
+# 2. Scaffold thin caller workflows calling ianzepp/shipyard@main
+./orchestration/bootstrap <owner>/<repo> \
+  --workflows /path/to/<repo>/.github/workflows \
+  --runs-on '["self-hosted", "shipyard"]'
+
+# 3. Enable automatic branch deletion on squash merge
+gh api -X PATCH repos/<owner>/<repo> -F delete_branch_on_merge=true
+```
+
+Pass `--include-ceo` and/or `--include-audit` if you also want `needs-ceo.yml` or `pr-audit.yml`.
+
+### Optional `.shipyard/config.toml`
+Commit `.shipyard/config.toml` in the target repo to declare trusted bot logins, custom skip/gate labels, or repo-specific prompt addenda:
+
+```toml
+[repo]
+trusted_bots = ["shipyard-agents[bot]"]
+skip_labels = []
+strip_label_prefixes = ["size:", "peer:", "verify:"]
+gate_label = ""            # e.g. "rfc" or "language" for operator-gated design changes
+gate_ruled_label = ""      # defaults to "<gate_label>:ruled"
+
+[prompts]
+agent = ".shipyard/prompts/agent.md"
+review = ".shipyard/prompts/review.md"
+triage = ".shipyard/prompts/triage.md"
+plan = ".shipyard/prompts/plan.md"
+```
+
+If an executable `.shipyard/check-changed` script exists in the repo, `run-agent` delegates local hand-in verification to it automatically (otherwise it validates `.commit-message` and runs `cargo fmt` + `cargo check --locked --all-targets` on touched Rust crates if `Cargo.toml` is present).
+
+## 5. Wire Control Plane & Smoke-Test
+
+1. Register the org's App installation (or PAT) and target repo in your scheduler/reconciler config (`repos.toml`), setting `public = true` for public repos and matching `required_checks` (default `["pr-review"]`).
+2. Run read-only dry-runs of your slot allocator and reconciler against `<owner>/<repo>` to verify auth and rate-limit isolation.
+3. Open one small, genuinely useful issue on `<owner>/<repo>` labeled `status:auto` + `status:triage` and verify the full end-to-end chain:
+   - `Status Triage` runs as `<app-slug>[bot]` and transitions to `status:ready`
+   - `Status Ready` chains immediately and promotes to `status:pick`
+   - Slot allocator claims (`status:claimed`) → `Status Claimed` opens `agent/issue-<n>` PR
+   - `PR review` runs and passes → reconciler squash-merges and deletes the branch
+
+## Troubleshooting
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| Label transition does not trigger downstream workflow | Job wrote with `GITHUB_TOKEN` (GitHub suppresses Actions recursion) | Verify `APP_ID` + `APP_PRIVATE_KEY` (or `AGENT_TOKEN`) secrets exist on the repo/org |
+| `403 Resource not accessible by integration` on reads | Caller workflow missing `issues` / `pull-requests` permissions | Re-run `./orchestration/bootstrap` so callers declare `issues: write` and `pull-requests: read` |
+| Public repo skips automation on bot-labeled issue | Bot login not in `trusted_bots` | Add `<app-slug>[bot]` to `.shipyard/config.toml` and `SHIPYARD_TRUSTED_BOTS` in runner `.env` |
+| `Status Claimed` / `Agent` fails to find `models.toml` | `MODELS_TOML` not set and not in `$LANE_DIR/../../cache/models.toml` | Export `MODELS_TOML` in the runner's `.env` |
