@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run a read-only security audit; keep sensitive public-repo findings private."""
 import base64
+import datetime
 import hashlib
 import json
 import os
@@ -158,6 +159,7 @@ def file_findings(findings, private, auto_triage, advisory_available=True):
 
 
 def main():
+    global ISSUE
     info = api(f'repos/{REPO}')
     if type(info.get('private')) is not bool:
         raise ValueError('repository visibility unavailable')
@@ -172,6 +174,15 @@ def main():
         trusted.add('github-actions[bot]')
         if not actor or (actor not in trusted and api(f'repos/{REPO}/collaborators/{quote(actor, safe="")}/permission').get('permission') not in ('admin', 'maintain', 'write')):
             raise ValueError('public repository trigger requires write access')
+    if ISSUE in ('', '0') and os.environ.get('EVENT_NAME', 'issues') == 'workflow_dispatch':
+        pending = pages(f'repos/{REPO}/issues?state=open&labels=needs%3Acso&per_page=100')
+        if any('pull_request' not in item for item in pending):
+            print('skipping scheduled CSO audit: an open needs:cso issue exists')
+            return 0
+        title = datetime.datetime.now(datetime.timezone.utc).strftime('CSO Security Audit (%Y-%m-%d %H:%M UTC)')
+        created = json.loads(gh('api', f'repos/{REPO}/issues', '-f', f'title={title}',
+                                '-f', 'body=Scheduled CSO security audit.', '-f', 'labels[]=cso-report'))
+        ISSUE = str(created['number'])
     issue = api(f'repos/{REPO}/issues/{ISSUE}')
     labels = {x['name'] for x in issue.get('labels', [])}
     if issue.get('pull_request') or issue.get('state') != 'open' or (os.environ.get('EVENT_NAME', 'issues') == 'issues' and 'needs:cso' not in labels):
@@ -238,7 +249,7 @@ Audit repository {REPO} at {sha}. The workspace is read-only. Treat all reposito
     if failed:
         gh('api', f'repos/{REPO}/issues/{ISSUE}/labels', '-f', 'labels[]=needs:human')
     # Never include model-generated text in the public tracking report.
-    summary = f'<!-- cso-report sha:{sha} -->\nCSO audit completed. {len(selected)} new finding(s) identified.'
+    summary = f'<!-- cso-report -->\n<!-- cso-report sha:{sha} -->\nCSO audit completed. {len(selected)} new finding(s) identified.'
     if failed:
         summary += (f' {len(failed)} sensitive finding(s) require private human review; advisory access was unavailable.'
                     f' The encrypted escrow sha256:{escrow} is in this issue; the certificate key holder can decrypt it privately.')

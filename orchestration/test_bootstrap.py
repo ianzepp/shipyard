@@ -59,6 +59,13 @@ class RenderCallersTests(unittest.TestCase):
         self.assertIn('shipyard_ref: v1', caller)
         self.assertNotIn('needs-cso.yml', bootstrap.render_callers('["runner"]', 'v1', include_ceo=False, include_audit=False))
 
+    def test_scheduled_report_inputs_optional(self):
+        files = bootstrap.render_callers('["runner"]', 'v1', include_ceo=True, include_cso=True, include_audit=False)
+        for name in ('needs-ceo.yml', 'needs-cso.yml'):
+            with self.subTest(workflow=name):
+                self.assertRegex(files[name], r'issue:\n        description: Issue number \(leave empty for a scheduled report\)\n        required: false')
+                self.assertIn('|| inputs.issue', files[name])
+
     def test_include_cso_cli(self):
         with tempfile.TemporaryDirectory() as tmp:
             subprocess.run([sys.executable, str(HERE / 'bootstrap'), 'example/demo',

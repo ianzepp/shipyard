@@ -313,5 +313,43 @@ class PortableHashTest(unittest.TestCase):
                 self.assertEqual(marker.read_text().strip(), chosen)
 
 
+
+class ScheduleTest(unittest.TestCase):
+    def test_intervals(self):
+        for spec, seconds in [('30m', 1800), ('2h', 7200), ('12h', 43200), ('7d', 604800), ('1w', 604800), ('hourly', 3600), ('daily', 86400), ('weekly', 604800)]:
+            self.assertEqual(config.parse_interval_seconds(spec), seconds)
+        for spec in ['', '0m', '-1h', '1s', '1.5h', 'off', ' 2h', 2]:
+            with self.subTest(spec=spec), self.assertRaises(ValueError):
+                config.parse_interval_seconds(spec)
+
+    def test_schedules(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {}, clear=True):
+            path = Path(td) / '.github/shipyard/config.toml'
+            path.parent.mkdir(parents=True)
+            path.write_text('''[workflows."audit.yml"]
+every = "30m"
+inputs = { max_prs = 5, name = "x", flag = true }
+[workflows."ceo.yaml"]
+every = "weekly"
+ref = "dev"
+[workflows."disabled.yml"]
+every = "bad"
+enabled = false
+[workflows."off.yml"]
+every = "off"
+[workflows."metadata"]
+note = "ignored"
+''')
+            config.clear_cache()
+            self.assertEqual(config.scheduled_workflows(td), [
+                dict(workflow='audit.yml', every='30m', interval_s=1800, enabled=True, ref='main', inputs={'max_prs': '5', 'name': 'x', 'flag': 'True'}),
+                dict(workflow='ceo.yaml', every='weekly', interval_s=604800, enabled=True, ref='dev', inputs={})])
+            for name in ['../bad.yml', 'x/evil.yml', 'a..yml']:
+                path.write_text(f'[workflows."{name}"]\nevery = "1h"\n')
+                config.clear_cache()
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    config.scheduled_workflows(td)
+
+
 if __name__ == "__main__":
     unittest.main()

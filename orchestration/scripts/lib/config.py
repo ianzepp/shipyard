@@ -10,6 +10,7 @@ from __future__ import annotations
 import datetime
 import json
 import os
+import re
 import subprocess
 import tempfile
 import urllib.request
@@ -79,6 +80,51 @@ def load_repo_config(repo_root: str | Path | None = None) -> dict[str, Any]:
                 pass
     _CONFIG_CACHE[key] = data
     return data
+
+
+def parse_interval_seconds(spec: str) -> int:
+    """Parse a positive compact cadence or named interval."""
+    if not isinstance(spec, str):
+        raise ValueError("interval must be a string")
+    aliases = {"hourly": 3600, "daily": 86400, "weekly": 604800}
+    if spec in aliases:
+        return aliases[spec]
+    match = re.fullmatch(r"([0-9]+)([mhdw])", spec)
+    if not match or int(match.group(1)) <= 0:
+        raise ValueError(f"invalid interval: {spec!r}")
+    return int(match.group(1)) * {"m": 60, "h": 3600, "d": 86400, "w": 604800}[match.group(2)]
+
+
+def scheduled_workflows(repo_root: str | Path | None = None) -> list[dict]:
+    """Return enabled, validated workflow schedules from repository config."""
+    workflows = load_repo_config(repo_root).get("workflows", {})
+    if not isinstance(workflows, dict):
+        raise ValueError("workflows must be a table")
+    result = []
+    for workflow, settings in workflows.items():
+        if not isinstance(settings, dict):
+            raise ValueError("workflow settings must be a table")
+        if "every" not in settings:
+            continue
+        if not re.fullmatch(r"[A-Za-z0-9._-]+\.ya?ml", workflow) or ".." in workflow:
+            raise ValueError(f"unsafe workflow filename: {workflow!r}")
+        enabled = settings.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise ValueError("workflow enabled must be a boolean")
+        every = settings["every"]
+        if not enabled or every == "off":
+            continue
+        interval = parse_interval_seconds(every)
+        ref = settings.get("ref", "main")
+        inputs = settings.get("inputs", {})
+        if not isinstance(ref, str) or not ref or not isinstance(inputs, dict):
+            raise ValueError("invalid workflow ref or inputs")
+        if any(not isinstance(v, (str, int, float, bool)) for v in inputs.values()):
+            raise ValueError("workflow inputs must be scalar values")
+        result.append({"workflow": workflow, "every": every, "interval_s": interval,
+                       "enabled": enabled, "ref": ref,
+                       "inputs": {str(k): str(v) for k, v in inputs.items()}})
+    return result
 
 
 def _repo_models(root: Path | None, trusted_ref: str | None) -> Path | None:

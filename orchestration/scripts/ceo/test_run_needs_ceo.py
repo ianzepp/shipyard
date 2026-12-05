@@ -425,5 +425,77 @@ class FailFastStalledTriageTests(unittest.TestCase):
         self.assertEqual(res[0], "pick_pool_healthy")
 
 
+
+class ScheduledCeoTests(unittest.TestCase):
+    def test_dedup_ignores_prs_and_skips_issue(self):
+        with mock.patch.object(ceo, 'REPO', 'o/r'), mock.patch.object(ceo, 'ISSUE', 0), \
+             mock.patch.object(ceo, 'EVENT_NAME', 'workflow_dispatch'), \
+             mock.patch.object(ceo, 'gh_json', side_effect=[{'private': True}, [[{'pull_request': {}}, {'number': 3}]]]) as api:
+            self.assertEqual(0, ceo.main())
+            self.assertEqual(2, api.call_count)
+
+    def test_creates_report_and_closes_with_telemetry(self):
+        calls = []
+        issue = _issue(10, ['ceo-report'], body='<!-- ceo-timer -->')
+        def api(*args, **kwargs):
+            calls.append(args)
+            if '--slurp' in args:
+                return [[{'pull_request': {}}]]
+            if args == ('api', 'repos/o/r'):
+                return {'private': True}
+            if args[:2] == ('api', 'repos/o/r/issues'):
+                body = next(x[5:] for x in args if x.startswith('body='))
+                issue['body'] = body
+                return {'number': 10}
+            return issue
+        with mock.patch.object(ceo, 'REPO', 'o/r'), mock.patch.object(ceo, 'ISSUE', 0), \
+             mock.patch.object(ceo, 'EVENT_NAME', 'workflow_dispatch'), \
+             mock.patch.object(ceo, 'gh_json', side_effect=api), mock.patch.object(ceo, 'gh') as gh, \
+             mock.patch.object(ceo, 'evaluate_fail_fast', return_value=('test', 'reason')), \
+             mock.patch.dict('os.environ', {'TELEMETRY_JSON': '{"quota_holds": ["x"]}'}):
+            self.assertEqual(0, ceo.main())
+            self.assertEqual({'quota_holds': ['x']}, ceo.parse_telemetry_json(issue['body']))
+            self.assertIn('<!-- ceo-timer -->', issue['body'])
+            self.assertIn('labels[]=ceo-report', repr(calls))
+            self.assertIn('state=closed', repr(gh.call_args_list))
+            self.assertIn('ceo-report', repr(gh.call_args_list))
+
+    def test_scheduled_cycle_runs_model_and_posts_report(self):
+        import json
+        import subprocess
+        issue = _issue(10, ['ceo-report'], body='<!-- ceo-timer -->')
+        def api(*args, **kwargs):
+            if '--slurp' in args:
+                return [[]]
+            if args == ('api', 'repos/o/r'):
+                return {'private': True}
+            if args[:2] == ('api', 'repos/o/r/issues'):
+                return {'number': 10}
+            return issue
+        state = _base_state({})
+        state.update(graph_cache=None, done_parents=[], actionable_ready=[], special_epics=[],
+                     blocked_pick=[], by_num={}, busy_issues=set())
+        def run(args, **kwargs):
+            Path(args[-1]).write_text(json.dumps({'decision': 'noop'}))
+            return subprocess.CompletedProcess(args, 0, stdout='', stderr='')
+        with mock.patch.object(ceo, 'REPO', 'o/r'), mock.patch.object(ceo, 'ISSUE', 0), \
+             mock.patch.object(ceo, 'EVENT_NAME', 'workflow_dispatch'), \
+             mock.patch.object(ceo, 'gh_json', side_effect=api), mock.patch.object(ceo, 'gh') as gh, \
+             mock.patch.object(ceo, 'evaluate_fail_fast', return_value=None), \
+             mock.patch.object(ceo, 'collect_repo_state', return_value=state), \
+             mock.patch.object(ceo, 'filter_unaudited_done_parents', return_value=([], [], set())), \
+             mock.patch.object(ceo, 'attach_special_notes'), mock.patch.object(ceo, 'find_human_blocked_picks', return_value=[]), \
+             mock.patch.object(ceo, 'build_board_prompt', return_value='prompt'), \
+             mock.patch.object(ceo.prompts, 'compose_role_overlay', return_value=''), \
+             mock.patch.object(ceo, 'sync_special_progress_comments'), \
+             mock.patch.object(ceo.subprocess, 'check_output', return_value='abc'), \
+             mock.patch.object(ceo.subprocess, 'run', side_effect=run) as model, \
+             mock.patch.dict('os.environ', {'TELEMETRY_JSON': ''}):
+            self.assertEqual(0, ceo.main())
+            model.assert_called_once()
+            self.assertIn('ceo-report status:noop', repr(gh.call_args_list))
+            self.assertIn('state=closed', repr(gh.call_args_list))
+
+
 if __name__ == "__main__":
     unittest.main()

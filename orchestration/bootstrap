@@ -347,8 +347,8 @@ on:
   workflow_dispatch:
     inputs:
       issue:
-        description: Issue number
-        required: true
+        description: Issue number (leave empty for a scheduled report)
+        required: false
 
 permissions:
   contents: read
@@ -376,8 +376,8 @@ on:
   workflow_dispatch:
     inputs:
       issue:
-        description: Issue number
-        required: true
+        description: Issue number (leave empty for a scheduled report)
+        required: false
 
 permissions:
   contents: read
