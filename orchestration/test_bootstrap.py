@@ -12,6 +12,7 @@ import sys
 import tempfile
 import tomllib
 import unittest
+from unittest import mock
 
 
 HERE = Path(__file__).resolve().parent
@@ -59,7 +60,20 @@ class RenderCallersTests(unittest.TestCase):
 
     def test_stuck_caller_matches_checked_in_workflow(self):
         files = bootstrap.render_callers('["self-hosted", "shipyard"]', "main", include_ceo=False, include_audit=False)
-        self.assertEqual(files["status-stuck.yml"], (HERE.parent / ".github/workflows/status-stuck.yml").read_text())
+        checked_in = (HERE.parent / ".github/workflows/status-stuck.yml").read_text()
+        mapping = ("    secrets: inherit\n"
+                   "    # If the reusable workflow declares LLM_ENV, replace inherit with:\n"
+                   "    # secrets:\n"
+                   "    #   APP_ID: ${{ secrets.APP_ID }}\n"
+                   "    #   APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}\n"
+                   "    #   AGENT_TOKEN: ${{ secrets.AGENT_TOKEN }}\n"
+                   "    #   LLM_ENV: ${{ secrets.SHIPYARD_LLM_ENV }}\n")
+        self.assertEqual(files["status-stuck.yml"], checked_in.replace("    secrets: inherit\n", mapping))
+
+    def test_auditor_caller_keeps_checked_in_content(self):
+        source = (HERE.parent / ".github/workflows/needs-auditor.yml").read_text()
+        self.assertIn("    secrets: inherit\n", source)
+        self.assertEqual(bootstrap.add_secret_guidance("needs-auditor.yml", source), source)
 
     def test_include_cso(self):
         files = bootstrap.render_callers('["runner"]', 'v1', include_ceo=False, include_audit=False, include_cso=True)
@@ -106,6 +120,61 @@ class WriteWorkflowsTests(unittest.TestCase):
             bootstrap.write_workflows(destination, {name: "changed" for name in files}, dry=True)
             for name, content in files.items():
                 self.assertEqual((destination / name).read_text(encoding="utf-8"), content)
+
+
+class ModelsStarterTests(unittest.TestCase):
+    def test_cli_creates_valid_routable_config_and_never_overwrites(self):
+        sys.path.insert(0, str(HERE / "scripts/lib"))
+        try:
+            import models
+            with tempfile.TemporaryDirectory() as tmp:
+                cmd = [sys.executable, str(HERE / "bootstrap"), "--init-models"]
+                subprocess.run(cmd + ["--dry-run"], cwd=tmp, check=True, capture_output=True)
+                path = Path(tmp) / ".github/shipyard/models.toml"
+                self.assertFalse(path.exists())
+                subprocess.run(cmd, cwd=tmp, check=True, capture_output=True)
+                with path.open("rb") as f:
+                    cfg = tomllib.load(f)
+                providers = models._providers(cfg)
+                self.assertEqual({p.driver for p in providers.values()}, {"pi", "claude", "command"})
+                for tier in ("t0", "t1", "t2"):
+                    self.assertEqual(models.resolve_candidates(cfg, tier=tier)[0].provider, "gateway")
+                for role in ("triage", "plan"):
+                    models.resolve_candidates(cfg, role=role)
+                path.write_text("existing config\n")
+                result = subprocess.run(cmd, cwd=tmp, check=True, capture_output=True, text=True)
+                self.assertIn("keeping existing", result.stdout)
+                self.assertEqual(path.read_text(), "existing config\n")
+                subprocess.run([sys.executable, str(HERE / "bootstrap"), "example/demo", "--all", "--dry-run"], cwd=tmp, check=True, capture_output=True)
+                self.assertEqual(path.read_text(), "existing config\n")
+        finally:
+            sys.path.pop(0)
+
+    def test_all_creates_models_and_preserves_existing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(bootstrap, "sync_labels"), mock.patch.object(sys, "argv", ["bootstrap", "example/demo", "--all"]):
+                old = Path.cwd()
+                try:
+                    import os
+                    os.chdir(tmp)
+                    bootstrap.main()
+                    path = Path(tmp) / ".github/shipyard/models.toml"
+                    self.assertEqual(path.read_text(), bootstrap.MODELS_STARTER)
+                    path.write_text("keep")
+                    bootstrap.main()
+                    self.assertEqual(path.read_text(), "keep")
+                finally:
+                    os.chdir(old)
+
+    def test_secret_mapping_is_commented_and_conditional(self):
+        files = bootstrap.render_callers('["runner"]', 'main', include_ceo=True, include_audit=True, include_cso=True)
+        for name, content in files.items():
+            if name == 'needs-auditor.yml':
+                self.assertNotIn('If the reusable workflow declares LLM_ENV', content)
+                continue
+            self.assertIn('#   LLM_ENV: ${{ secrets.SHIPYARD_LLM_ENV }}', content)
+            self.assertIn('If the reusable workflow declares LLM_ENV', content)
+            self.assertEqual('#   AGENT_TOKEN:' in content, name != 'pr-review.yml')
 
 
 class LabelsTests(unittest.TestCase):

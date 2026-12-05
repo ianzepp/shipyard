@@ -90,6 +90,153 @@ Optional runner `.env` variables:
 * `SHIPYARD_GIT_NAME` / `SHIPYARD_GIT_EMAIL` — commit identity for agent commits.
 * `SHIPYARD_MIRROR_BASE` — optional local LAN git mirror prefix (e.g. `git@mirror.local:`) to speed up unshallowing large repos.
 
+## Model routing and credentials
+
+From the consumer checkout, run `/path/to/shipyard/orchestration/bootstrap --init-models`.
+It creates `.github/shipyard/models.toml` only if absent (also included in `--all`;
+`--all` additionally requires `owner/repo`, syncs labels and writes callers). Replace
+placeholder model IDs and wrapper paths. Never commit credentials. Add roles for
+all enabled stages (e.g. `triage`, `plan`, `pr-review`, `cto`, `judge`, `compact`,
+`ceo`, `cso`, `pr-audit`); the starter is deliberately minimal.
+
+### Schema and precedence
+
+`[providers.<name>]` defines a `driver` (`pi` by default), optional `api`,
+`base_url`, `base_url_env`, `api_key_env`, `env` (literal non-secret strings),
+`env_from` (child-variable → source-variable mapping), `extra_args` (argv array),
+`usage_limit` (regex array), and, for `command`, `command` (nonempty argv array).
+`[[models]]` rows select `tier`, `provider`, `model`, and optional `route`,
+`reasoning`, `budget_min`, `order`, `enabled`. `[[roles]]` rows select `name`
+and either `tier` or a direct `provider`/`model` with the same optional fields.
+Enabled candidates with the same tier or role are tried in `order` (default 99).
+A role using a tier resolves that tier's models; its `budget_min` overrides theirs.
+`route` defaults to the provider name. Configure only supported model IDs and
+reasoning levels for the selected driver.
+
+Resolution is repo `.github/shipyard/models.toml` → existing `MODELS_TOML`
+(or legacy `SHIPYARD_MODELS_TOML`) → HTTPS `MODELS_TOML_URL` → lane cache
+(`$LANE_DIR/../../cache/models.toml`, then `$LANE_DIR/cache/models.toml`) →
+`${XDG_CONFIG_HOME:-~/.config}/shipyard/models.toml`. A missing local path is
+skipped; a configured URL fetch failure is an error, not a cache fallback. URL
+fetches are cached in `RUNNER_TEMP/shipyard-models.toml` for the run; optional
+`MODELS_TOML_TOKEN` supplies a bearer token. A repo file normally replaces the
+runner config. With top-level `inherit_runner = true`, it merges the first runner
+fallback: provider fields merge by name, while repo model tiers and role names
+replace *all* fallback rows with the same identity. Other keys override wholesale.
+
+For PR events, `pi-json` and the agent driver load the repo config from trusted
+`origin/main`, not the PR checkout (or use the explicitly configured trusted ref).
+A PR cannot introduce a command provider or alter routing just by editing its own
+config; trusted fallback configuration must also be outside the untrusted checkout.
+This is not a sandbox for arbitrary PR code: keep runner/event trust gates and
+protect main, runner credentials, and wrapper scripts.
+
+### Drivers and secret delivery
+
+* `pi` invokes `pi --mode json`, optionally constructing a temporary provider
+  definition from `api`, URL and key environment names. `api = "openai-completions"`
+  works for OpenAI-compatible gateways.
+* `claude` invokes local `claude -p`; `codex` invokes `codex exec --json`. Install
+  and authenticate the appropriate CLI on the runner. Role runs are read-only;
+  implementation runs use the driver's write-capable mode.
+* `command` runs the configured argv directly (no shell expansion), only with trusted
+  configuration. It receives the prompt on stdin and may emit pi NDJSON events or
+  plain text on stdout. Its environment includes `SHIPYARD_MODE` (`role` or agent
+  mode), `SHIPYARD_ROLE`, `SHIPYARD_MODEL`, `SHIPYARD_REASONING`,
+  `SHIPYARD_PROMPT_FILE`, `SHIPYARD_SCHEMA_FILE` (possibly empty), and
+  `SHIPYARD_READ_ONLY` (`1` for role, `0` otherwise). The wrapper must enforce
+  read-only mode itself. Install and protect it on the runner.
+
+Two delivery channels feed the same provider environment builder:
+
+1. **Runner environment:** on self-hosted studios, VPS, Fly.io, or RunPod, keep
+   keys and proxy URLs in the lane/runner environment. Reference their *names*
+   through `api_key_env`, `base_url_env`, or `env_from`. Required named variables
+   must exist and be nonempty. The child inherits the runner environment except for
+   scrubbed GitHub tokens and Git config credentials, so isolate runner secrets.
+2. **GitHub Actions secret:** `SHIPYARD_LLM_ENV` is a JSON object of string values
+   or newline-separated `KEY=VALUE` lines (not shell code). The provider builder
+   reads it as an overlay on the runner environment and copies only referenced
+   values into the child; never put the secret contents in TOML or logs. Cross-org
+   callers should explicitly map one generic `LLM_ENV` secret rather than rely on
+   `secrets: inherit` across organizations or proliferate provider-specific
+   workflow inputs; also explicitly map any App/authentication secrets needed.
+
+**Current workflow limitation:** the reusable workflows in this revision do not
+actually declare `workflow_call.secrets.LLM_ENV` or export it as
+`SHIPYARD_LLM_ENV` to the LLM steps. The commented caller mapping generated by
+bootstrap is a template, not working wiring by itself. Until a reusable workflow
+revision declares and forwards that secret, use the runner environment channel;
+passing an undeclared secret to the current reusable workflow is invalid. No
+workflow file is changed by model initialization.
+
+### Examples
+
+**Standalone OpenRouter/gateway using an Actions secret** (requires the reusable
+workflow secret support described above): put this in repo `models.toml` and add
+other tiers/roles as needed:
+
+```toml
+[providers.gateway]
+driver = "pi"
+api = "openai-completions"
+base_url_env = "OPENROUTER_BASE_URL"
+api_key_env = "OPENROUTER_API_KEY"
+[[models]]
+tier = "t2"
+provider = "gateway"
+model = "openai/gpt-4o-mini"
+[[roles]]
+name = "triage"
+tier = "t2"
+```
+
+Set repo secret `SHIPYARD_LLM_ENV` to
+`{"OPENROUTER_BASE_URL":"https://openrouter.ai/api/v1","OPENROUTER_API_KEY":"<key>"}`.
+Once supported, replace `secrets: inherit` in each relevant caller with the
+following where those authentication secrets are declared (omit `AGENT_TOKEN`
+for `pr-review.yml`):
+
+```yaml
+    secrets:
+      APP_ID: ${{ secrets.APP_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+      AGENT_TOKEN: ${{ secrets.AGENT_TOKEN }}
+      LLM_ENV: ${{ secrets.SHIPYARD_LLM_ENV }}
+```
+
+**Self-hosted Claude or wrapper:** install the CLI and export `LANE_ANTHROPIC_KEY`
+on the runner, or install a protected wrapper and select it instead:
+
+```toml
+[providers.local]
+driver = "claude"
+env_from = { ANTHROPIC_API_KEY = "LANE_ANTHROPIC_KEY" }
+[providers.wrapper]
+driver = "command"
+command = ["/opt/shipyard/llm-wrapper"]
+[[models]]
+tier = "t1"
+provider = "local" # or "wrapper"
+model = "claude-sonnet-4-5"
+[[roles]]
+name = "plan"
+tier = "t1"
+```
+
+**Organization shared baseline:** set `MODELS_TOML_URL` to an HTTPS org-owned
+config (or place it in the runner lane cache); distribute provider credentials on
+runners separately. Each repo can override a tier without copying the baseline:
+
+```toml
+inherit_runner = true
+[[models]]
+tier = "t2"
+provider = "gateway" # defined in the shared config
+model = "openai/gpt-4o-mini"
+```
+
+
 ## Optional Repo Configuration (`.github/shipyard/config.toml`)
 
 Repositories can customize prompts, labels, and local proof checks without modifying Shipyard:

@@ -56,7 +56,7 @@ GitHub self-hosted runners are scoped to one org or one repo.
 - **Low-volume / repo-by-repo setup:** Register 1–2 multi-role repo runners per repo with label `shipyard` (runs with the default `runs_on: '["self-hosted", "shipyard"]'`). Two runners per repo allow an implementer round and a review/triage/check job to run concurrently.
 - **High-throughput org setup:** Register role-specialized org runner pools and pass custom `runs_on` JSON arrays in your caller workflows (e.g. `'["self-hosted", "myorg-agent"]'`).
 
-Ensure each runner host has `git`, `gh`, `python3`, `pi` (configured for your LLM providers), and `models.toml`, and set these variables in the runner `.env`:
+Ensure each runner host has `git`, `gh`, `python3`, the selected LLM CLI or wrapper, and access to a models configuration, and set these variables in the runner `.env`:
 - `LANE_DIR` — persistent workspace directory for reused repo clones (optional; defaults to `$RUNNER_TEMP/shipyard-lane`).
 - `MODELS_TOML` — path to `models.toml` (auto-discovered at `$LANE_DIR/../../cache/models.toml` or `~/.config/shipyard/models.toml`).
 - `SHIPYARD_TRUSTED_BOTS` — comma-separated automation bot logins (e.g. `shipyard-agents[bot]`).
@@ -89,6 +89,89 @@ gh api -X PATCH repos/<owner>/<repo> -F delete_branch_on_merge=true
 The standard set includes `needs-auditor.yml` and the `needs:auditor` label. Apply the label to a trusted issue describing a PR, code area, search pattern, or issue-research scope (or dispatch the caller with the issue number). The runner supplies bounded read-only snapshots and uses a credential-scrubbed model; it posts a report and closes the issue on success. On model/output failure it removes the label, posts a failure note, and leaves the issue open. Public-repo actors and authors must be trusted. Configure an enabled `auditor` model role or rely on the `pr-audit` → `cto` → `pr-review` fallback; `AUDITOR_ROLE` overrides selection.
 
 Pass `--include-ceo`, `--include-cso`, and/or `--include-audit` to scaffold the optional callers. For CSO, configure an enabled `cso` role in the runner models.toml, then label a tracking issue `needs:cso` (optionally `cso-report`) or dispatch the caller. Configure `[cso]` `min_severity`, `accepted_risks`, and `auto_triage` in `.github/shipyard/config.toml`. Public audits require a `[cso].escrow_certificate` PEM certificate and a securely held private key; encrypted findings are posted to the tracking issue before advisory creation. Public findings go to private advisories; advisory permission failures produce only a redacted `needs:human` notice for manual private review. See the CSO section of `orchestration/README.md` for configuration and token limitations.
+
+### Model routing, drivers, and secret delivery
+
+In the **consumer checkout**, run `/path/to/shipyard/orchestration/bootstrap --init-models`.
+It never overwrites `.github/shipyard/models.toml`; `--all <owner>/<repo>` also
+initializes it if absent, syncs labels and writes the default callers. Change the
+placeholder models and wrapper path. Add roles for every enabled stage, such as
+`triage`, `plan`, `pr-review`, `cto`, `judge`, `compact`, `ceo`, `cso`, and
+`pr-audit` (the starter includes only two). Do not commit secret values.
+
+`[providers.<name>]` sets `driver`, optionally `api`, `base_url`, `base_url_env`,
+`api_key_env`, literal non-secret `env`, `env_from` (child name → source name),
+`extra_args`, `usage_limit`, or `command` argv. `[[models]]` associates `tier`,
+`provider`, `model` and optional `route`, `reasoning`, `budget_min`, `order`,
+`enabled`; `[[roles]]` maps a role `name` to a `tier`, or directly to a provider
+and model. Enabled candidates are ordered by `order` (default 99). See the
+[model routing reference](../../orchestration/README.md#model-routing-and-credentials)
+for the full schema and runnable examples.
+
+Resolution: repo file → existing `MODELS_TOML` (or `SHIPYARD_MODELS_TOML`) →
+HTTPS `MODELS_TOML_URL` → `$LANE_DIR/../../cache/models.toml`, then
+`$LANE_DIR/cache/models.toml` → XDG `shipyard/models.toml`. An unavailable URL is
+an error. The URL result is cached in runner temp; `MODELS_TOML_TOKEN` is an
+optional bearer token. A repo file replaces the fallback unless it starts with
+`inherit_runner = true`: provider fields merge by name, and repo model tiers and
+role names replace all fallback rows with the same identity.
+
+On PR events the LLM drivers read repo models from trusted `origin/main` (or the
+explicit trusted ref), never PR-head config; fallback must be outside the untrusted
+checkout. This prevents PR config changes from injecting a command or changing
+routing, but is not a sandbox for PR code. Maintain public PR trigger gates and
+protect main, runner configuration, credentials and wrapper scripts.
+
+Choose a driver per provider:
+- `pi`: invokes pi JSON mode; optional `api`, `base_url_env`, `api_key_env` create
+  a temporary gateway definition.
+- `claude`: local Claude CLI; `codex`: local Codex CLI. Install/authenticate the
+  selected CLI. Role mode restricts tools/sandbox; implementation mode can write.
+- `command`: trusted configuration only; direct argv, prompt on stdin, pi NDJSON
+  or plain text on stdout. The wrapper gets `SHIPYARD_MODE`, `SHIPYARD_ROLE`,
+  `SHIPYARD_MODEL`, `SHIPYARD_REASONING`, `SHIPYARD_PROMPT_FILE`,
+  `SHIPYARD_SCHEMA_FILE` and `SHIPYARD_READ_ONLY` (`1` for roles, `0` otherwise).
+  The wrapper is responsible for enforcing read-only operation.
+
+**Runner channel:** on self-hosted studios, VPS, Fly.io or RunPod, provision keys
+and proxy URLs in the lane environment; `api_key_env`, `base_url_env`, and
+`env_from` reference variable names. Required variables must be nonempty. The child
+inherits runner environment apart from scrubbed GitHub/Git credentials; isolate
+runner secrets accordingly.
+
+**Actions secret channel:** `SHIPYARD_LLM_ENV` can contain a JSON string mapping
+or `KEY=VALUE` lines; it overlays runner values and referenced variables are
+copied into the provider environment. A cross-org reusable workflow should receive
+one generic secret explicitly via `secrets:`, not `secrets: inherit` across orgs or
+provider-specific workflow inputs. Map App/authentication secrets explicitly too.
+**Limitation:** the reusable workflows in this revision do not declare `LLM_ENV`
+or export it as `SHIPYARD_LLM_ENV` to LLM steps; the commented generated caller
+mapping is a template only. Do not enable it until a reusable workflow revision
+adds that support. Use the runner channel in the meantime.
+
+Three configurations (add remaining required tiers and roles):
+
+1. **Standalone gateway:** use a `pi` provider with `api = "openai-completions"`,
+   `base_url_env = "OPENROUTER_BASE_URL"`, `api_key_env = "OPENROUTER_API_KEY"`,
+   and a `t2` model such as `openai/gpt-4o-mini`. Set `SHIPYARD_LLM_ENV` to
+   `{"OPENROUTER_BASE_URL":"https://openrouter.ai/api/v1","OPENROUTER_API_KEY":"<key>"}`.
+   When the reusable workflow supports it, replace caller `secrets: inherit` with
+   the explicit mappings in the generated comment, including
+   `LLM_ENV: ${{ secrets.SHIPYARD_LLM_ENV }}`. Until then use runner variables.
+2. **Local CLI or wrapper:** `[providers.local]` with `driver = "claude"` and
+   `env_from = { ANTHROPIC_API_KEY = "LANE_ANTHROPIC_KEY" }`; set that source on
+   the runner and route a model to `local`. Alternatively use `driver = "command"`
+   and `command = ["/opt/shipyard/llm-wrapper"]` with a protected installed script.
+3. **Shared organization baseline:** provision an HTTPS `MODELS_TOML_URL` or lane
+   cache on each runner; keep credentials local. In each repo override only a tier:
+
+   ```toml
+   inherit_runner = true
+   [[models]]
+   tier = "t2"
+   provider = "gateway" # defined in shared config
+   model = "openai/gpt-4o-mini"
+   ```
 
 ### Optional `.github/shipyard/config.toml`
 Commit `.github/shipyard/config.toml` in the target repo to declare trusted bot logins, custom skip/gate labels, or repo-specific prompt addenda:
