@@ -11,6 +11,7 @@ Reusable, org-agnostic GitHub Actions workflows and pipeline scripts for turning
 | `shipyard-status-triage.yml` | `issues: [labeled]` (`status:triage`) | Triage against `main` + open issues; routes to `status:ready`, `status:plan`, `needs:judge`, `needs:cto`, `status:parked` + `needs:human`, or closed |
 | `shipyard-status-plan.yml` | `issues: [labeled]` (`status:plan`) | Single-pass spec clarification delta in `<!-- plan -->` body block → `status:ready` |
 | `shipyard-status-ready.yml` | `issues: [labeled]` (`status:ready` + `status:auto`/`p0`/`p1`) | Deterministic zero-LLM promotion to `status:pick` |
+| `shipyard-status-stuck.yml` | `pull_request: [labeled]` (`status:stuck`) / dispatch | Guarded, read-only model diagnosis and one-shot managed PR recovery |
 | `shipyard-status-claimed.yml` | `issues: [labeled]` (`status:claimed`) | Event-driven round-1 implementation on an agent lane |
 | `shipyard-agent.yml` | `workflow_dispatch` | Follow-up implement / fix / merge / part rounds |
 | `shipyard-pr-review.yml` | `pull_request` | Read-only LLM PR review (`blocking` vs `follow-up`) |
@@ -27,6 +28,25 @@ Reusable, org-agnostic GitHub Actions workflows and pipeline scripts for turning
 ### Read-only research
 
 Label an issue `needs:auditor` (or dispatch `needs-auditor.yml` with its number) to investigate a PR, code area, pattern, or open issues. The standard bootstrap includes this caller. Public-repository triggers and issue authors must be trusted. The runner snapshots the issue thread, referenced issues/PRs and bounded indexes, then runs a credential-scrubbed model with read-only tools. On success it posts a report, removes the label and closes the issue as completed; on model/output failure it posts a failure note, removes the label and leaves the issue open. No code or follow-up issues are created. Set `AUDITOR_ROLE` to override model selection; otherwise enabled roles are tried in order `auditor`, `pr-audit`, `cto`, `pr-review`. Optional `auditor` prompt overlays come from `origin/main` and cannot override safety rules.
+
+## Stuck PR recovery
+
+The standard `status-stuck.yml` caller invokes recovery when an open same-repo PR is
+labeled `status:stuck`, or manually by PR number. On public repositories both the
+actor and PR author must be trusted bots or collaborators with write access. Forks,
+drafts, unmanaged or assigned PRs, and PRs already labeled `needs:human` are skipped.
+Configure `SHIPYARD_TRUSTED_BOTS` (or `[repo].trusted_bots`) for the App's bot login,
+so its outcome comments can be recognized on later runs.
+
+The model sees bounded diff and issue context, has read-only tools and no GitHub
+tokens, and chooses merge, close, unblock-issue, or needs-human. `STUCK_ROLE` can
+select a model role; otherwise an enabled `stuck` role is used, falling back to
+`pr-review`. Merge is rechecked against the current head, mergeability, checks,
+hardware and issue gates and uses a SHA-pinned squash merge. Issue unblocking
+also requires a fresh open, unassigned, ungated issue. A guard failure or invalid
+model response escalates to `needs:human`, retaining `status:stuck`. Trusted
+`<!-- stuck-outcome:` comments prevent another automatic attempt; remove neither
+label nor marker as a way to silently retry without human investigation.
 
 ## GitHub App Setup & Authentication
 
@@ -95,6 +115,28 @@ plan = ".github/shipyard/prompts/plan.md"
 Shipyard creates `shipyard/issue-<n>` branches by default. `[repo].branch_prefix` takes precedence over `SHIPYARD_BRANCH_PREFIX`; existing `agent/` branches remain recognized during migration.
 
 If an executable `.github/shipyard/check-changed` exists in the repository, `run-agent` delegates local hand-in verification to it automatically.
+
+### Periodic workflow dispatch
+
+Declare schedules in `.github/shipyard/config.toml` (the named workflow must exist and support `workflow_dispatch`):
+
+```toml
+[workflows."needs-ceo.yml"]
+every = "2h"
+
+[workflows."needs-cso.yml"]
+every = "7d"
+
+[workflows."pr-audit.yml"]
+every = "30m"
+enabled = true
+ref = "main"
+inputs = { max_prs = "5" }
+```
+
+`every` accepts positive integer minutes, hours, days or weeks (`m`, `h`, `d`, `w`), or `hourly`, `daily`, `weekly`. `enabled` defaults to true; `enabled = false` or `every = "off"` disables scheduling. `ref` defaults to `main` and `inputs` to an empty table; input values are passed as strings. Tables without `every` are metadata, not schedules.
+
+A stateless hub/VPS scheduler can read these entries, query `GET /repos/{owner}/{repo}/actions/workflows/{file}/runs?per_page=1`, compare the latest run's creation time with the interval, and POST a `workflow_dispatch` with the configured `ref` and `inputs` when due. This avoids GitHub cron jitter without repository-specific scheduling code; serialize scheduler invocations to avoid duplicate dispatches, and handle API failures and pagination/history retention conservatively. CEO and CSO dispatches with no issue number open a report issue unless an open issue already has the corresponding needs label. The bootstrap templates make the dispatch issue input optional; existing callers that require it must be updated by a workflow-authorized maintainer. Public-repository trigger authorization and CSO escrow requirements still apply.
 
 ### Prompt overlays
 

@@ -23,7 +23,7 @@ loader.exec_module(bootstrap)
 CORE = {
     "agent.yml", "needs-auditor.yml", "needs-compact.yml", "needs-cto.yml", "needs-judge.yml",
     "pr-review.yml", "status-claimed.yml", "status-plan.yml", "status-ready.yml",
-    "status-reject.yml", "status-triage.yml",
+    "status-reject.yml", "status-triage.yml", "status-stuck.yml",
 }
 
 
@@ -57,6 +57,10 @@ class RenderCallersTests(unittest.TestCase):
         rendered = bootstrap.render_callers('["runner"]', "release", include_ceo=False, include_audit=False)
         self.assertIn("shipyard_ref: release", rendered["needs-auditor.yml"])
 
+    def test_stuck_caller_matches_checked_in_workflow(self):
+        files = bootstrap.render_callers('["self-hosted", "shipyard"]', "main", include_ceo=False, include_audit=False)
+        self.assertEqual(files["status-stuck.yml"], (HERE.parent / ".github/workflows/status-stuck.yml").read_text())
+
     def test_include_cso(self):
         files = bootstrap.render_callers('["runner"]', 'v1', include_ceo=False, include_audit=False, include_cso=True)
         caller = files['needs-cso.yml']
@@ -65,6 +69,13 @@ class RenderCallersTests(unittest.TestCase):
         self.assertIn('workflow_dispatch:', caller)
         self.assertIn('shipyard_ref: v1', caller)
         self.assertNotIn('needs-cso.yml', bootstrap.render_callers('["runner"]', 'v1', include_ceo=False, include_audit=False))
+
+    def test_scheduled_report_inputs_optional(self):
+        files = bootstrap.render_callers('["runner"]', 'v1', include_ceo=True, include_cso=True, include_audit=False)
+        for name in ('needs-ceo.yml', 'needs-cso.yml'):
+            with self.subTest(workflow=name):
+                self.assertRegex(files[name], r'issue:\n        description: Issue number \(leave empty for a scheduled report\)\n        required: false')
+                self.assertIn('|| inputs.issue', files[name])
 
     def test_include_cso_cli(self):
         with tempfile.TemporaryDirectory() as tmp:

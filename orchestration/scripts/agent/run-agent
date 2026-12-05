@@ -346,63 +346,9 @@ drop_strays() {
 # Resolve model, reasoning, and budget from models.toml by tier (t0/t1/t2) or legacy lane name.
 PI_MODEL=""; PI_THINKING=""; FORMAT=pi-json
 BRIEF=$RUNNER_TEMP/brief-$ISSUE.md
-RESOLVED=$(python3 - "$AGENT" "$RUNNER_TEMP/lib" <<'PY'
-import shlex, sys, tomllib
-want, lib_dir = sys.argv[1], sys.argv[2]
-sys.path.insert(0, lib_dir)
-import config as shipyard_config
-path = str(shipyard_config.resolve_models_toml())
-legacy = {
-    "default":        ("opencode-go",      "opencode-go",      "deepseek-v4.1-flash", "",      30),
-    "deepseek-flash": ("deepseek",         "deepseek",         "deepseek-flash",      "high",  30),
-    "glm-5.3":        ("zai",              "zai",              "glm-5.3",             "high",  45),
-    "glm-5.3-flash":  ("zai",              "zai",              "glm-5.3-flash",       "max",   30),
-    "terra":          ("codex",            "codex",            "gpt-6.1-terra",       "medium", 30),
-    "luna":           ("codex",            "codex",            "gpt-6-luna",          "xhigh", 30),
-    "luna-go":        ("opencode-go",      "opencode-go-luna", "gpt-6-luna",          "xhigh", 30),
-}
-legacy_tiers = {
-    "default": "t2",
-    "deepseek-flash": "t2",
-    "glm-5.3": "t1",
-    "glm-5.3-flash": "t2",
-    "terra": "t1",
-    "luna": "t2",
-    "luna-go": "t2",
-}
-try:
-    cfg = tomllib.load(open(path, "rb"))
-except OSError:
-    cfg = {}
-row = None
-if want in ("t0", "t1", "t2"):
-    rows = sorted((r for r in cfg.get("models", []) if r.get("tier") == want and r.get("enabled", True)),
-                  key=lambda r: r.get("order", 99))
-    if rows:
-        r = rows[0]
-        row = (r["provider"], r.get("route") or r["provider"], r["model"], r.get("reasoning", ""), int(r.get("budget_min", 30)))
-elif want in legacy:
-    row = legacy[want]
-    # Apply only enabled rows from this legacy lane's corresponding tier.
-    rows = sorted((r for r in cfg.get("models", [])
-                   if r.get("tier") == legacy_tiers[want] and r.get("enabled", True)
-                   and r.get("provider") == row[0] and r.get("model") == row[2]),
-                  key=lambda r: r.get("order", 99))
-    if rows:
-        r = rows[0]
-        row = (row[0], r.get("route") or row[1], row[2], r.get("reasoning", row[3]), int(r.get("budget_min", row[4])))
-if not row:
-    sys.exit(1)
-print(f"PI_MODEL={shlex.quote(row[1] + '/' + row[2])}")
-print(f"PI_THINKING={shlex.quote(row[3])}")
-print(f"TOML_BUDGET_S={row[4] * 60}")
-PY
-) || { status "failed" "**Failed:** no model resolved for agent:$AGENT"; exit 1; }
+RESOLVED=$(python3 "$HERE/run-driver" --resolve "$AGENT" "$RUNNER_TEMP/driver-$ISSUE.json") || { status "failed" "**Failed:** no model resolved for agent:$AGENT"; exit 1; }
 eval "$RESOLVED"
 [ -n "$BUDGET_FROM_ENV" ] || BUDGET_S=$TOML_BUDGET_S
-PI_ARGS=(pi --mode json --no-session --model "$PI_MODEL")
-[ -n "$PI_THINKING" ] && PI_ARGS+=(--thinking "$PI_THINKING")
-PI_ARGS+=("@$BRIEF")
 
 status "preparing the branch"
 
@@ -664,16 +610,16 @@ status "implementing"
 # then really orders it before the final edit (a killed loop's orphaned edit could land after it).
 ( trap 'exit 0' TERM; while :; do sleep 60 & wait $!; status "implementing"; done ) &
 REFRESH=$!
-say "running: ${PI_ARGS[*]}"
+say "running driver for agent:$AGENT ($PI_MODEL)"
 # The agent gets no GitHub credentials: the issue is in its brief, and the job does every
 # GitHub step. (2026-11-22: a GLM run spent its last minutes reading other issues.)
 USAGE_REC=$RUNNER_TEMP/usage-$ISSUE.json
 TIMEOUT_BIN=$(command -v gtimeout || command -v timeout || true)
 [ -n "$TIMEOUT_BIN" ] || fail "neither gtimeout nor timeout found on PATH" provider-error
-"$TIMEOUT_BIN" -k 30 "$BUDGET_S" env -u GH_TOKEN -u GITHUB_TOKEN -u GH_READ_TOKEN -u APP_TOKEN -u GH_ENTERPRISE_TOKEN -u DISPATCH_TOKEN \
-  -u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0 \
-  "${PI_ARGS[@]}" 2>&1 | ISSUE="$ISSUE" ROUND="$ROUND" MODE="$MODE" PI_THINKING="$PI_THINKING" PI_TIER="$AGENT" python3 "$HERE/pi-events" "$ACTIONS" "$FINAL" "$USAGE_REC"
-RC=${PIPESTATUS[0]}
+ISSUE="$ISSUE" ROUND="$ROUND" MODE="$MODE" PI_THINKING="$PI_THINKING" PI_TIER="$AGENT" \
+  "$TIMEOUT_BIN" -k 30 "$BUDGET_S" env -u GH_TOKEN -u GITHUB_TOKEN -u GH_READ_TOKEN -u APP_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN -u DISPATCH_TOKEN -u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0 python3 "$HERE/run-driver" "$RUNNER_TEMP/driver-$ISSUE.json" "$BRIEF" "$ACTIONS" "$FINAL" "$USAGE_REC"
+RC=$?
+rm -f "$RUNNER_TEMP/driver-$ISSUE.json"
 AGENT_RAN=1
 # Up to 30 s for a refresh in flight to finish (a hung gh call must not hold the job), then forced.
 kill $REFRESH 2>/dev/null

@@ -1,0 +1,224 @@
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).parent))
+import drivers
+import models
+
+
+class DriversTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.prompt = self.root / 'prompt'
+        self.prompt.write_text('hello driver')
+        self.capture = self.root / 'capture'
+        self.stub = self.root / 'stub'
+        self.stub.write_text('''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+p = os.environ.get('PI_CODING_AGENT_DIR')
+data = {'argv': sys.argv[1:], 'stdin': sys.stdin.read(), 'token': os.environ.get('GH_TOKEN'), 'mapped': os.environ.get('MAPPED'), 'api_key': os.environ.get('API_KEY'), 'dir': p, 'shipyard': {k:v for k,v in os.environ.items() if k.startswith('SHIPYARD_')}}
+if p:
+ data['models'] = json.loads((Path(p)/'models.json').read_text())
+ data['mode'] = (Path(p)/'models.json').stat().st_mode & 0o777
+ data['dir_mode'] = Path(p).stat().st_mode & 0o777
+Path(os.environ['CAPTURE']).write_text(json.dumps(data))
+print(os.environ.get('STUB_OUTPUT', 'hello'))
+sys.exit(int(os.environ.get('STUB_RC', '0')))
+''')
+        self.stub.chmod(0o755)
+        for name in ('pi', 'claude', 'codex'):
+            (self.root / name).symlink_to(self.stub)
+        self.env = patch.dict(os.environ, {'PATH': str(self.root) + os.pathsep + os.environ['PATH'], 'CAPTURE': str(self.capture), 'GH_TOKEN': 'secret', 'SHIPYARD_LLM_ENV': '{"KEY":"mapped-secret","API_KEY":"api-secret"}'}, clear=True)
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def candidate(self, driver, **kw):
+        cfg = models.ProviderConfig('example', driver=driver, env_from={'MAPPED': 'KEY'}, **kw)
+        return models.ModelCandidate('example', 'route', 'model', 'high', 60, driver, cfg)
+
+    def test_dynamic_pi_cleanup_success_and_failure(self):
+        c = self.candidate('pi', base_url='https://example.test', api='openai-completions', api_key_env='API_KEY')
+        for rc in (0, 1):
+            with patch.dict(os.environ, {'STUB_RC': str(rc)}):
+                result = drivers.run(c, str(self.prompt))
+            data = json.loads(self.capture.read_text())
+            self.assertEqual(result.returncode, rc)
+            self.assertFalse(Path(data['dir']).exists())
+            self.assertEqual(data['mode'], 0o600)
+            self.assertEqual(data['dir_mode'], 0o700)
+            self.assertEqual(data['api_key'], 'api-secret')
+            self.assertEqual(data['models']['providers']['route']['apiKey'], 'API_KEY')
+            self.assertNotIn('api-secret', json.dumps(data['models']))
+            self.assertEqual(data['mapped'], 'mapped-secret')
+            self.assertIsNone(data['token'])
+            self.assertIn('--no-mcp', data['argv'])
+
+    def test_dynamic_pi_cleanup_when_executable_missing(self):
+        c = self.candidate('pi', base_url='https://example.test')
+        with patch.dict(os.environ, {'PATH': str(self.root / 'missing'), 'TMPDIR': str(self.root)}), \
+             patch.object(tempfile, 'tempdir', str(self.root)):
+            with self.assertRaises(FileNotFoundError):
+                drivers.run(c, str(self.prompt))
+        self.assertEqual(list(self.root.glob('shipyard-pi-*')), [])
+
+    def test_legacy_pi_keeps_existing_agent_dir(self):
+        with patch.dict(os.environ, {'PI_CODING_AGENT_DIR': str(self.root / 'runner')}):
+            (self.root / 'runner').mkdir()
+            (self.root / 'runner/models.json').write_text('{}')
+            result = drivers.run(self.candidate('pi'), str(self.prompt))
+        self.assertEqual(result.returncode, 0)
+        self.assertTrue((self.root / 'runner/models.json').exists())
+        self.assertEqual(json.loads(self.capture.read_text())['dir'], str(self.root / 'runner'))
+
+    def test_claude_codex_and_command_stream(self):
+        events = {
+            'claude': [{'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'name': 'Read', 'input': {'path': 'a'}}]}}, {'type': 'result', 'result': 'answer', 'usage': {'input_tokens': 3, 'output_tokens': 2}}],
+            'codex': [{'type': 'item.completed', 'item': {'type': 'command_execution', 'command': 'ls'}}, {'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'answer'}}, {'type': 'turn.completed', 'usage': {'input_tokens': 3, 'output_tokens': 2}}],
+            'command': [{'type': 'tool_execution_start', 'toolName': 'read', 'args': {}}, {'type': 'message_end', 'message': {'role': 'assistant', 'usage': {'input': 3, 'output': 2}}}, {'type': 'agent_end', 'messages': [{'role': 'assistant', 'content': [{'type': 'text', 'text': 'answer'}]}]}],
+        }
+        for driver, stream in events.items():
+            with self.subTest(driver=driver):
+                cfg = {'command': [str(self.stub)]} if driver == 'command' else {}
+                c = self.candidate(driver, **cfg)
+                seen = []
+                with patch.dict(os.environ, {'STUB_OUTPUT': '\n'.join(map(json.dumps, stream))}):
+                    result = drivers.run(c, str(self.prompt), event_sink=seen.append)
+                data = json.loads(self.capture.read_text())
+                self.assertEqual(data['stdin'], 'hello driver')
+                self.assertEqual(data['mapped'], 'mapped-secret')
+                self.assertEqual(data['shipyard']['SHIPYARD_MODE'], 'role')
+                self.assertEqual(data['shipyard']['SHIPYARD_READ_ONLY'], '1')
+                self.assertEqual(data['shipyard']['SHIPYARD_MODEL'], 'model')
+                self.assertEqual(data['shipyard']['SHIPYARD_REASONING'], 'high')
+                self.assertEqual(data['shipyard']['SHIPYARD_SCHEMA_FILE'], '')
+                self.assertEqual(data['shipyard']['SHIPYARD_PROMPT_FILE'], str(self.prompt))
+                self.assertNotIn('SHIPYARD_LLM_ENV', data['shipyard'])
+                self.assertIsNone(data['token'])
+                self.assertIn('tool_execution_start', ''.join(seen))
+                reply, usage, provider, model, error = drivers.parse_pi_json_stream(''.join(seen))
+                self.assertEqual(reply, 'answer')
+                self.assertEqual(usage['input'], 3)
+                self.assertEqual(usage['output'], 2)
+                self.assertFalse(error)
+                if driver != 'command':
+                    self.assertEqual((provider, model), ('example', 'model'))
+                if driver == 'claude': self.assertIn('--allowedTools', data['argv'])
+                if driver == 'codex': self.assertIn('read-only', data['argv'])
+        with self.assertRaisesRegex(ValueError, 'trusted'):
+            drivers.run(self.candidate('command', command=[str(self.stub)]), str(self.prompt), trusted=False)
+
+    def test_plain_json_with_type_is_a_reply(self):
+        c = self.candidate('command', command=[str(self.stub)])
+        with patch.dict(os.environ, {'STUB_OUTPUT': '{"type":"report","ok":true}'}):
+            result = drivers.run(c, str(self.prompt))
+        reply, *_ = drivers.parse_pi_json_stream(result.stdout)
+        self.assertEqual(json.loads(reply), {'type': 'report', 'ok': True})
+
+    def test_normalized_provider_errors(self):
+        streams = {
+            'claude': {'type': 'result', 'is_error': True, 'result': 'quota error'},
+            'codex': {'type': 'turn.failed', 'error': {'message': 'quota error'}},
+        }
+        for name, event in streams.items():
+            with self.subTest(driver=name), patch.dict(os.environ, {'STUB_OUTPUT': json.dumps(event)}):
+                result = drivers.run(self.candidate(name), str(self.prompt))
+                reply, usage, provider, model, error = drivers.parse_pi_json_stream(result.stdout)
+                self.assertIn('quota error', error)
+                self.assertEqual(provider, 'example')
+                self.assertEqual(model, 'model')
+
+    def test_implementer_flags_and_plain_command(self):
+        for name, flag in [('claude', '--dangerously-skip-permissions'), ('codex', '--full-auto')]:
+            drivers.run(self.candidate(name), str(self.prompt), mode='implement')
+            self.assertIn(flag, json.loads(self.capture.read_text())['argv'])
+        result = drivers.run(self.candidate('command', command=[str(self.stub)]), str(self.prompt), mode='implement')
+        self.assertIn('hello', result.stdout)
+
+class RunDriverTest(unittest.TestCase):
+    def test_implementer_writes_events_and_uses_frozen_configuration(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = root / 'models.toml'
+            stub = root / 'wrapper'
+            stub.write_text('''#!/usr/bin/env python3
+import json, os, sys
+assert os.environ['SHIPYARD_MODE'] == 'implement'
+assert os.environ['SHIPYARD_READ_ONLY'] == '0'
+assert not os.environ.get('GH_TOKEN')
+assert sys.stdin.read() == 'brief'
+for e in [ {'type':'tool_execution_start','toolName':'read','args':{'path':'x'}}, {'type':'message_end','message':{'role':'assistant','provider':'p','model':'m','usage':{'input':5,'output':2,'totalTokens':7}}}, {'type':'agent_end','messages':[{'role':'assistant','content':[{'type':'text','text':'done'}]}]} ]:
+ print(json.dumps(e), flush=True)
+''')
+            stub.chmod(0o755)
+            cfg.write_text('[providers.p]\ndriver="command"\ncommand=[' + json.dumps(str(stub)) + ']\n[[models]]\ntier="t1"\nprovider="p"\nmodel="m"\n')
+            env = dict(os.environ, MODELS_TOML=str(cfg), REPO_DIR=str(root), GH_TOKEN='secret', PI_TIER='t1')
+            env.pop('GITHUB_EVENT_NAME', None)
+            env.pop('SHIPYARD_TRUSTED_REF', None)
+            script = Path(__file__).resolve().parents[1] / 'agent/run-driver'
+            snapshot, prompt, actions, final, usage = [root / x for x in ('snapshot', 'prompt', 'actions', 'final', 'usage')]
+            prompt.write_text('brief')
+            subprocess.run([sys.executable, str(script), '--resolve', 't1', str(snapshot)], env=env, check=True, capture_output=True)
+            cfg.write_text('invalid = [')
+            result = subprocess.run([sys.executable, str(script), *map(str, (snapshot, prompt, actions, final, usage))], env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('read `x`', actions.read_text())
+            self.assertEqual(final.read_text(), 'done')
+            self.assertEqual(json.loads(usage.read_text())['input'], 5)
+            stub.write_text('''#!/usr/bin/env python3
+import json
+print(json.dumps({'type':'message_end','message':{'role':'assistant','stopReason':'error','errorMessage':'provider unavailable'}}))
+''')
+            result = subprocess.run([sys.executable, str(script), *map(str, (snapshot, prompt, actions, final, usage))], env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('provider unavailable', (root / 'final.error').read_text())
+
+    def test_termination_keeps_streamed_reply_and_cleans_temp_dir(self):
+        import subprocess
+        import time
+        import signal
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = root / 'models.toml'
+            stub = root / 'pi'
+            stub.write_text('''#!/usr/bin/env python3
+import json, time
+print(json.dumps({'type':'agent_end','messages':[{'role':'assistant','content':[{'type':'text','text':'finished'}]}]}), flush=True)
+time.sleep(30)
+''')
+            stub.chmod(0o755)
+            cfg.write_text('[providers.p]\nbase_url="https://example.test"\napi="openai-completions"\n[[models]]\ntier="t1"\nprovider="p"\nmodel="m"\n')
+            env = dict(os.environ, MODELS_TOML=str(cfg), REPO_DIR=str(root), TMPDIR=str(root), PATH=str(root) + os.pathsep + os.environ['PATH'])
+            env.pop('GITHUB_EVENT_NAME', None)
+            env.pop('SHIPYARD_TRUSTED_REF', None)
+            script = Path(__file__).resolve().parents[1] / 'agent/run-driver'
+            snapshot, prompt, actions, final, usage = [root / x for x in ('snapshot', 'prompt', 'actions', 'final', 'usage')]
+            prompt.write_text('brief')
+            subprocess.run([sys.executable, str(script), '--resolve', 't1', str(snapshot)], env=env, check=True, capture_output=True)
+            proc = subprocess.Popen([sys.executable, str(script), *map(str, (snapshot, prompt, actions, final, usage))], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, start_new_session=True)
+            try:
+                deadline = time.monotonic() + 5
+                while (not final.exists() or not final.read_text()) and time.monotonic() < deadline:
+                    time.sleep(.02)
+                self.assertTrue(final.exists() and final.read_text() == 'finished')
+                self.assertTrue(list(root.glob('shipyard-pi-*')))
+                os.killpg(proc.pid, signal.SIGTERM)
+                proc.communicate(timeout=5)
+                self.assertEqual(proc.returncode, 143)
+                self.assertEqual(list(root.glob('shipyard-pi-*')), [])
+                self.assertTrue(usage.exists())
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.communicate()
+
+
+if __name__ == '__main__': unittest.main()
