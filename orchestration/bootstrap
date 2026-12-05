@@ -37,6 +37,34 @@ def render_callers(runs_on: str, ref: str, *, include_ceo: bool, include_audit: 
     ro = json.dumps(parsed)
 
     files: dict[str, str] = {
+        "status-stuck.yml": f"""name: Status Stuck
+run-name: "Status Stuck PR #${{{{ github.event_name == 'pull_request' && github.event.pull_request.number || inputs.pr }}}}"
+
+on:
+  pull_request:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number
+        required: true
+
+permissions:
+  checks: read
+  contents: write
+  issues: write
+  pull-requests: write
+
+jobs:
+  stuck:
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.label.name == 'status:stuck' && github.event.pull_request.state == 'open' && github.event.pull_request.head.repo.full_name == github.repository)
+    uses: {SHIPYARD_REPO}/.github/workflows/shipyard-status-stuck.yml@{ref}
+    secrets: inherit
+    with:
+      pr: ${{{{ github.event_name == 'pull_request' && format('{{0}}', github.event.pull_request.number) || inputs.pr }}}}
+      runs_on: '{ro}'
+      shipyard_ref: {ref}
+""",
         "status-triage.yml": f"""name: Status Triage
 run-name: "Status Triage #${{{{ github.event_name == 'issues' && github.event.issue.number || inputs.issue }}}}"
 

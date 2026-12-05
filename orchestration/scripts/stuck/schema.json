@@ -1,0 +1,11 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["verdict", "summary", "rationale"],
+  "properties": {
+    "verdict": {"type": "string", "enum": ["merge", "close", "unblock-issue", "needs-human"]},
+    "summary": {"type": "string", "description": "Concise one-line explanation of the diagnosis and action."},
+    "rationale": {"type": "array", "items": {"type": "string"}, "description": "Short evidence bullets citing exact commit SHAs, check conclusions and linked issue state."},
+    "superseded_by": {"type": "string", "description": "Superseding commit SHA or PR number, or empty."}
+  }
+}

@@ -11,6 +11,7 @@ Reusable, org-agnostic GitHub Actions workflows and pipeline scripts for turning
 | `shipyard-status-triage.yml` | `issues: [labeled]` (`status:triage`) | Triage against `main` + open issues; routes to `status:ready`, `status:plan`, `needs:judge`, `needs:cto`, `status:parked` + `needs:human`, or closed |
 | `shipyard-status-plan.yml` | `issues: [labeled]` (`status:plan`) | Single-pass spec clarification delta in `<!-- plan -->` body block → `status:ready` |
 | `shipyard-status-ready.yml` | `issues: [labeled]` (`status:ready` + `status:auto`/`p0`/`p1`) | Deterministic zero-LLM promotion to `status:pick` |
+| `shipyard-status-stuck.yml` | `pull_request: [labeled]` (`status:stuck`) / dispatch | Guarded, read-only model diagnosis and one-shot managed PR recovery |
 | `shipyard-status-claimed.yml` | `issues: [labeled]` (`status:claimed`) | Event-driven round-1 implementation on an agent lane |
 | `shipyard-agent.yml` | `workflow_dispatch` | Follow-up implement / fix / merge / part rounds |
 | `shipyard-pr-review.yml` | `pull_request` | Read-only LLM PR review (`blocking` vs `follow-up`) |
@@ -22,6 +23,25 @@ Reusable, org-agnostic GitHub Actions workflows and pipeline scripts for turning
 | `shipyard-needs-cso.yml` | `issues: [labeled]` (`needs:cso`) or `workflow_dispatch` | Threat-model-first security audit and private disclosure |
 | `shipyard-needs-ceo.yml` | `issues: [labeled]` (`needs:ceo`) | Repo-wide pipeline health & backlog orchestration pass |
 | `shipyard-pr-audit.yml` | `workflow_dispatch` | Holistic post-merge PR audit against live `main` |
+
+## Stuck PR recovery
+
+The standard `status-stuck.yml` caller invokes recovery when an open same-repo PR is
+labeled `status:stuck`, or manually by PR number. On public repositories both the
+actor and PR author must be trusted bots or collaborators with write access. Forks,
+drafts, unmanaged or assigned PRs, and PRs already labeled `needs:human` are skipped.
+Configure `SHIPYARD_TRUSTED_BOTS` (or `[repo].trusted_bots`) for the App's bot login,
+so its outcome comments can be recognized on later runs.
+
+The model sees bounded diff and issue context, has read-only tools and no GitHub
+tokens, and chooses merge, close, unblock-issue, or needs-human. `STUCK_ROLE` can
+select a model role; otherwise an enabled `stuck` role is used, falling back to
+`pr-review`. Merge is rechecked against the current head, mergeability, checks,
+hardware and issue gates and uses a SHA-pinned squash merge. Issue unblocking
+also requires a fresh open, unassigned, ungated issue. A guard failure or invalid
+model response escalates to `needs:human`, retaining `status:stuck`. Trusted
+`<!-- stuck-outcome:` comments prevent another automatic attempt; remove neither
+label nor marker as a way to silently retry without human investigation.
 
 ## GitHub App Setup & Authentication
 
