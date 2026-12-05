@@ -1,0 +1,4 @@
+# Shipyard self-hosting configuration for ianzepp/shipyard.
+
+[repo]
+trusted_bots = ["shipyard-agents[bot]"]
