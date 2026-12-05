@@ -293,5 +293,43 @@ class RunnerTests(unittest.TestCase):
         self.assertIn('Authorization bypass', repr(self.run_case(True)))
 
 
-if __name__ == '__main__':
+
+class ScheduledCsoTests(unittest.TestCase):
+    def test_dedup_skips_open_issue(self):
+        with patch.object(cso, 'REPO', 'o/r'), patch.object(cso, 'ISSUE', ''), \
+             patch.object(cso, 'api', return_value={'private': True}), \
+             patch.object(cso, 'main_config', return_value={}), \
+             patch.object(cso, 'pages', return_value=[{'pull_request': {}}, {'number': 4}]), \
+             patch.object(cso, 'gh') as gh, patch.dict(os.environ, {'EVENT_NAME': 'workflow_dispatch'}):
+            self.assertEqual(0, cso.main())
+            gh.assert_not_called()
+
+    def test_create_run_and_close(self):
+        calls = []
+        issue = {'state': 'open', 'labels': [{'name': 'cso-report'}]}
+        def api(path):
+            return {'private': True} if path == 'repos/o/r' else issue
+        def pages(path):
+            return [{'pull_request': {}}] if 'labels=needs%3Acso' in path else []
+        def gh(*args):
+            calls.append(args)
+            return '{"number": 10}' if args[:2] == ('api', 'repos/o/r/issues') else '{}'
+        def run(args, **kwargs):
+            Path(args[-1]).write_text('{"findings": []}')
+            return subprocess.CompletedProcess(args, 0)
+        with patch.object(cso, 'REPO', 'o/r'), patch.object(cso, 'ISSUE', ''), \
+             patch.object(cso, 'api', side_effect=api), patch.object(cso, 'pages', side_effect=pages), \
+             patch.object(cso, 'gh', side_effect=gh), patch.object(cso, 'main_config', return_value={}), \
+             patch.object(cso, 'git', return_value='a' * 40), patch.object(cso.subprocess, 'run', side_effect=run), \
+             patch.object(cso.prompts, 'compose_role_overlay', return_value=''), \
+             patch.dict(os.environ, {'EVENT_NAME': 'workflow_dispatch'}):
+            self.assertEqual(0, cso.main())
+        text = repr(calls)
+        self.assertIn('labels[]=cso-report', text)
+        self.assertIn('CSO Security Audit (', text)
+        self.assertIn('<!-- cso-report -->', text)
+        self.assertIn('state=closed', text)
+
+
+if __name__ == "__main__":
     unittest.main()

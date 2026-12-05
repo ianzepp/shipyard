@@ -2412,8 +2412,9 @@ def finalize_issue(
 
 
 def main() -> int:
-    if not REPO or not ISSUE:
-        print("REPO and ISSUE env vars are required", file=sys.stderr)
+    global ISSUE
+    if not REPO or (not ISSUE and EVENT_NAME != "workflow_dispatch"):
+        print("REPO and ISSUE env vars are required (ISSUE may be omitted for workflow_dispatch)", file=sys.stderr)
         return 2
 
     flows: dict = {}
@@ -2430,6 +2431,26 @@ def main() -> int:
         print(f"skipping {REPO}#{ISSUE}: triggering actor {ACTOR!r} lacks write access on public repo")
         return 0
 
+    scheduled = not ISSUE
+    if scheduled:
+        pages = gh_json("api", "--paginate", "--slurp",
+                        f"repos/{REPO}/issues?state=open&labels=needs%3Aceo&per_page=100")
+        if any("pull_request" not in item for page in pages for item in page):
+            print("skipping scheduled CEO cycle: an open needs:ceo issue exists")
+            return 0
+        body = "<!-- ceo-timer -->"
+        telemetry = os.environ.get("TELEMETRY_JSON", "")
+        if telemetry:
+            # Validate and reserialize so a comment terminator cannot escape the marker.
+            value = json.loads(telemetry)
+            if not isinstance(value, dict):
+                raise ValueError("TELEMETRY_JSON must be an object")
+            body += "\n<!-- ceo-telemetry-json " + json.dumps(value).replace("--", "\\u002d\\u002d") + " -->"
+        title = datetime.datetime.now(datetime.timezone.utc).strftime("CEO Cycle (%Y-%m-%d %H:%M UTC)")
+        created = gh_json("api", f"repos/{REPO}/issues", "-f", f"title={title}",
+                          "-f", f"body={body}", "-f", "labels[]=ceo-report")
+        ISSUE = int(created["number"])
+
     ceo_issue = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
     if "pull_request" in ceo_issue:
         print(f"skipping {REPO}#{ISSUE}: pull request, not an issue")
@@ -2441,7 +2462,7 @@ def main() -> int:
     if EVENT_NAME == "issues" and LABEL not in existing:
         print(f"skipping {REPO}#{ISSUE}: {LABEL} already cleared")
         return 0
-    if is_public and not is_trusted(ceo_issue):
+    if is_public and not scheduled and not is_trusted(ceo_issue):
         print(f"skipping {REPO}#{ISSUE}: untrusted issue author on public repo")
         delete_label(ISSUE, LABEL, existing)
         return 0
