@@ -143,7 +143,7 @@ def delete_label(issue_num: int, lb: str, existing: set[str] | None = None) -> b
     if existing is not None and lb not in existing:
         return False
     proc = subprocess.run(
-        ["gh", "api", "-X", "DELETE", f"repos/{REPO}/issues/{issue_num}/labels/{quote(lb, safe='')}"],
+        [gh_tokens.shipyard_cli(), "api", "-X", "DELETE", f"repos/{REPO}/issues/{issue_num}/labels/{quote(lb, safe='')}"],
         capture_output=True, text=True, timeout=60,
     )
     if proc.returncode != 0:
@@ -444,6 +444,48 @@ def _parse_iso_ts(raw: str | None) -> float:
         return 0.0
 
 
+def _fetch_pr_rest(pr_num: int) -> dict:
+    pr = gh_json("api", f"repos/{REPO}/pulls/{pr_num}", check=False) or {}
+    if not pr:
+        return {}
+    head = pr.get("head") or {}
+    head_repo = (head.get("repo") or {}).get("full_name", "")
+    sha = head.get("sha") or ""
+    checks = []
+    complete = bool(sha)
+    if sha:
+        for endpoint, key in (("status", "statuses"), ("check-runs", "check_runs")):
+            page = 1
+            entries = []
+            while True:
+                data = gh_json("api", f"repos/{REPO}/commits/{sha}/{endpoint}?per_page=100&page={page}", check=False)
+                if not isinstance(data, dict) or not isinstance(data.get(key), list):
+                    complete = False
+                    break
+                batch = data[key]
+                entries.extend(batch)
+                if len(batch) < 100:
+                    if isinstance(data.get("total_count"), int) and data["total_count"] > len(entries):
+                        complete = False
+                    break
+                page += 1
+                if page > 100:
+                    complete = False
+                    break
+            checks.extend(entries)
+    if not complete:
+        checks = []  # A partial rollup must never authorize a merge.
+    mergeable = pr.get("mergeable")
+    return {"number": pr.get("number"), "title": pr.get("title"),
+            "state": (pr.get("state") or "").upper(), "isDraft": pr.get("draft", True),
+            "isCrossRepository": head_repo.lower() != REPO.lower(),
+            "headRefName": head.get("ref"), "headRefOid": sha,
+            "mergeable": "UNKNOWN" if mergeable is None else ("MERGEABLE" if mergeable else "CONFLICTING"),
+            "mergeStateStatus": (pr.get("mergeable_state") or "unknown").upper(),
+            "labels": pr.get("labels") or [], "createdAt": pr.get("created_at"),
+            "updatedAt": pr.get("updated_at"), "statusCheckRollup": checks}
+
+
 def _fetch_pr_view_resolved(
     pr_num: int,
     fields: str,
@@ -451,8 +493,8 @@ def _fetch_pr_view_resolved(
     max_retries: int = PR_MERGEABLE_RETRIES,
     retry_delay: float = PR_MERGEABLE_RETRY_DELAY_S,
 ) -> dict:
-    """Query `gh pr view` and briefly retry when GitHub lazily returns UNKNOWN mergeability."""
-    info = gh_json("pr", "view", str(pr_num), "-R", REPO, "--json", fields, check=False) or {}
+    """Read the pull request and retry when mergeability is unknown."""
+    info = _fetch_pr_rest(pr_num)
     for _ in range(max_retries):
         if info.get("state") != "OPEN":
             break
@@ -460,7 +502,7 @@ def _fetch_pr_view_resolved(
             break
         if retry_delay > 0:
             time.sleep(retry_delay)
-        refreshed = gh_json("pr", "view", str(pr_num), "-R", REPO, "--json", fields, check=False) or {}
+        refreshed = _fetch_pr_rest(pr_num)
         if refreshed:
             info = refreshed
     return info
@@ -2181,7 +2223,7 @@ def execute_plan(plan: dict, state: dict, *, dry_run: bool = False) -> tuple[lis
             if act == "merge":
                 pr_info = _fetch_pr_view_resolved(pr_num, pr_fields)
             else:
-                pr_info = gh_json("pr", "view", str(pr_num), "-R", REPO, "--json", pr_fields, check=False) or {}
+                pr_info = _fetch_pr_rest(pr_num)
             head = pr_info.get("headRefName") or ""
             head_sha = pr_info.get("headRefOid") or ""
             plbls = {lb["name"] for lb in (pr_info.get("labels") or [])}
@@ -2213,7 +2255,7 @@ def execute_plan(plan: dict, state: dict, *, dry_run: bool = False) -> tuple[lis
             elif act == "close":
                 if op.get("comment"):
                     gh("api", f"repos/{REPO}/issues/{pr_num}/comments", "-f", f"body={op['comment']}")
-                gh("pr", "close", str(pr_num), "-R", REPO)
+                gh("api", "-X", "PATCH", f"repos/{REPO}/pulls/{pr_num}", "-f", "state=closed")
                 try:
                     delete_label(pr_num, "status:stuck")
                 except RuntimeError:

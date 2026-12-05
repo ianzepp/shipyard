@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import gh_tokens
 import config as shipyard_config
 
 GATE_LABEL, GATE_RULED_LABEL = shipyard_config.gate_labels()
@@ -25,7 +26,7 @@ HERE = Path(__file__).resolve().parent
 
 
 def gh_json_pages(endpoint):
-    r = subprocess.run(["gh", "api", "--paginate", "--slurp", endpoint], capture_output=True, text=True)
+    r = subprocess.run([gh_tokens.shipyard_cli(), "api", "--paginate", "--slurp", endpoint], capture_output=True, text=True)
     if r.returncode != 0:
         err = (r.stderr or r.stdout).strip()[-300:]
         raise RuntimeError(f"gh api {endpoint}: {err}")

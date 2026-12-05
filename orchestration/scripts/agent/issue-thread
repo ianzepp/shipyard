@@ -28,6 +28,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import gh_tokens
 import config as shipyard_config
 
 TRUSTED = ("OWNER", "MEMBER", "COLLABORATOR")
@@ -55,7 +56,7 @@ _PERMISSION = {}
 
 
 def gh(path, *args):
-    r = subprocess.run(["gh", "api", *args, path], capture_output=True, text=True)
+    r = subprocess.run([gh_tokens.shipyard_cli(), "api", *args, path], capture_output=True, text=True)
     if r.returncode != 0:
         sys.exit(print(f"gh: {(r.stderr or r.stdout).strip()[-300:]}", file=sys.stderr) or 2)
     return r.stdout
@@ -69,7 +70,7 @@ def trusted(repo, association, login):
     if not login or association not in ("CONTRIBUTOR", "NONE", "FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER"):
         return False
     if login not in _PERMISSION:
-        r = subprocess.run(["gh", "api", f"repos/{repo}/collaborators/{login}/permission", "-q", ".permission"],
+        r = subprocess.run([gh_tokens.shipyard_cli(), "api", f"repos/{repo}/collaborators/{login}/permission", "-q", ".permission"],
                            capture_output=True, text=True)
         _PERMISSION[login] = r.stdout.strip() if r.returncode == 0 else ""
     return _PERMISSION[login] in ("admin", "maintain", "write")

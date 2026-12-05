@@ -19,10 +19,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 import tomllib
 from pathlib import Path
+from urllib.parse import quote
 
 HERE = Path(__file__).resolve().parent
 LABELS_TOML = HERE / "labels.toml"
@@ -558,13 +560,24 @@ def add_secret_guidance(name: str, content: str) -> str:
 def sync_labels(repo: str, *, dry: bool) -> None:
     with open(LABELS_TOML, "rb") as f:
         labels = tomllib.load(f).get("labels", [])
+    cli = str(HERE / "shipyard")
     for lb in labels:
         name, color, desc = lb["name"], lb["color"], lb.get("description", "")
+        endpoint = f"repos/{repo}/labels"
         if dry:
-            print(f"[dry] gh label create {name!r} --repo {repo} --color {color} --force")
+            print(f"[dry] shipyard api sync {endpoint}/{quote(name, safe='')} --color {color}")
             continue
+        found = subprocess.run(
+            [cli, "api", f"{endpoint}/{quote(name, safe='')}"],
+            capture_output=True, text=True, timeout=30,
+        )
+        if found.returncode and not re.search(r"\bHTTP 404\b", found.stderr or found.stdout):
+            raise RuntimeError(f"label {name!r} lookup failed: {(found.stderr or found.stdout).strip()[:200]}")
+        method = "PATCH" if found.returncode == 0 else "POST"
+        path = f"{endpoint}/{quote(name, safe='')}" if method == "PATCH" else endpoint
         r = subprocess.run(
-            ["gh", "label", "create", name, "--repo", repo, "--color", color, "--description", desc, "--force"],
+            [cli, "api", "-X", method, path, "-f", f"{'new_name' if method == 'PATCH' else 'name'}={name}",
+             "-f", f"color={color}", "-f", f"description={desc}"],
             capture_output=True, text=True, timeout=30,
         )
         if r.returncode != 0:

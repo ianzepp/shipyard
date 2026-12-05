@@ -186,12 +186,14 @@ class NamespaceTests(unittest.TestCase):
         self.assertEqual(state["pr_by_issue"], {7: 1, 8: 2})
         for branch, accepted in (("custom/team/issue-7", True), ("agent/issue-7", True), ("human/issue-7", False)):
             info = {"state": "OPEN", "headRefName": branch, "labels": [{"name": "status:stuck"}]}
-            with self.subTest(branch=branch), mock.patch.object(ceo, "gh_json", return_value=info), \
+            with self.subTest(branch=branch), mock.patch.object(ceo, "_fetch_pr_rest", return_value=info), \
                  mock.patch.object(ceo, "gh") as gh, mock.patch.object(ceo, "delete_label"):
                 executed, rejected = ceo.execute_plan({"decision": "act", "pr_ops": [{"pr": 1, "action": "close"}]}, state)
                 self.assertEqual(bool(executed), accepted)
                 self.assertEqual(bool(rejected), not accepted)
                 self.assertEqual(gh.called, accepted)
+                if accepted:
+                    gh.assert_called_once_with("api", "-X", "PATCH", "repos/org/repo/pulls/1", "-f", "state=closed")
 
     def test_ceo_merge_guard_accepts_only_managed_prefixes(self):
         ceo = load("namespace_ceo", "ceo/run-needs-ceo")

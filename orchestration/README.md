@@ -4,6 +4,17 @@ Reusable, org-agnostic GitHub Actions workflows and pipeline scripts for turning
 
 > Looking for an agent-executable onboarding runbook? See [`skills/onboard/SKILL.md`](../skills/onboard/SKILL.md).
 
+## Forge REST API
+
+`orchestration/shipyard api` is the forge abstraction seam used by orchestration
+scripts and bootstrap. With no `SHIPYARD_API_URL`, it delegates REST requests to
+`gh api` (GitHub by default). Set `SHIPYARD_API_URL` to the base API URL of a
+GitHub-REST-compatible private forge or local test server to redirect requests;
+set `SHIPYARD_API_TOKEN` for its bearer token (otherwise `GH_TOKEN` is used).
+Read-token routing can use `GH_READ_TOKEN` and falls back to the write token on
+permission errors. Treat these tokens as secrets. The redirect supports the
+`shipyard api` flags used by the scripts and uses local `jq` for `-q` filters.
+
 ## Reusable Workflows (`.github/workflows/shipyard-*.yml`)
 
 | Workflow | Trigger Pattern | Purpose |

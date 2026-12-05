@@ -95,7 +95,7 @@ def add_labels(names: list[str], existing: set[str]) -> None:
 
 def delete_label(lb: str) -> None:
     proc = subprocess.run(
-        ["gh", "api", "-X", "DELETE", f"repos/{REPO}/issues/{ISSUE}/labels/{quote(lb, safe='')}"],
+        [gh_tokens.shipyard_cli(), "api", "-X", "DELETE", f"repos/{REPO}/issues/{ISSUE}/labels/{quote(lb, safe='')}"],
         capture_output=True, text=True, timeout=90,
     )
     if proc.returncode != 0:

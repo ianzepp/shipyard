@@ -3,11 +3,15 @@
 import json
 import subprocess
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import gh_tokens
 
 
 def items(path, repo):
     result = subprocess.run(
-        ["gh", "api", "--paginate", f"repos/{repo}/{path}", "-q", ".[]"],
+        [gh_tokens.shipyard_cli(), "api", "--paginate", f"repos/{repo}/{path}", "-q", ".[]"],
         capture_output=True,
         text=True,
     )
