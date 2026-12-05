@@ -102,6 +102,10 @@ def role():
     return 'pr-review'
 
 
+class InvalidVerdict(ValueError):
+    pass
+
+
 def model(context):
     overlay = prompts.compose_role_overlay('stuck', from_ref='origin/main')
     prompt = ('Diagnose this stuck managed PR. Choose merge, close, unblock-issue, or needs-human. '
@@ -112,18 +116,42 @@ def model(context):
     with tempfile.TemporaryDirectory() as tmp:
         p, out = Path(tmp) / 'prompt', Path(tmp) / 'out.json'
         p.write_text(prompt, encoding='utf-8')
+        stage = 'model execution'
         try:
             subprocess.run([str(tools / 'agent/pi-json'), '--role', role(), str(p), str(HERE / 'schema.json'), str(out)],
                            env=gh_tokens.scrub_env(), check=True, timeout=1500)
-            v = json.loads(out.read_text(encoding='utf-8'))
-            if (not isinstance(v, dict) or v.get('verdict') not in ('merge', 'close', 'unblock-issue', 'needs-human')
-                or not isinstance(v.get('summary'), str) or not v['summary'].strip() or '\n' in v['summary']
-                or not isinstance(v.get('rationale'), list) or not all(isinstance(x, str) for x in v['rationale'])
-                or not isinstance(v.get('superseded_by', ''), str)
-                or set(v) - {'verdict', 'summary', 'rationale', 'superseded_by'}):
-                raise ValueError('invalid verdict')
+            stage = 'model output read'
+            raw = json.loads(out.read_text(encoding='utf-8'))
+            v = raw.get('structured_output') if isinstance(raw, dict) and 'structured_output' in raw else raw
+            if not isinstance(v, dict):
+                raise InvalidVerdict('verdict is not an object')
+            if v.get('verdict') not in ('merge', 'close', 'unblock-issue', 'needs-human'):
+                raise InvalidVerdict('invalid verdict field')
+            if not isinstance(v.get('summary'), str) or not v['summary'].strip() or '\n' in v['summary']:
+                raise InvalidVerdict('invalid summary field')
+            if not isinstance(v.get('rationale'), list) or not all(isinstance(x, str) for x in v['rationale']):
+                raise InvalidVerdict('invalid rationale field')
+            if not isinstance(v.get('superseded_by', ''), str):
+                raise InvalidVerdict('invalid superseded_by field')
+            if set(v) - {'verdict', 'summary', 'rationale', 'superseded_by'}:
+                raise InvalidVerdict('unexpected verdict fields')
             return v
-        except (OSError, ValueError, subprocess.SubprocessError):
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            if isinstance(exc, json.JSONDecodeError):
+                reason = 'invalid JSON output'
+            elif isinstance(exc, InvalidVerdict):
+                reason = str(exc)
+            elif isinstance(exc, ValueError):
+                reason = 'invalid model output encoding or JSON'
+            elif isinstance(exc, subprocess.TimeoutExpired):
+                reason = 'model execution timed out'
+            elif isinstance(exc, subprocess.CalledProcessError):
+                reason = f'model execution exited with status {exc.returncode}'
+            elif isinstance(exc, OSError):
+                reason = f'{stage} failed' + (f' (errno {exc.errno})' if exc.errno is not None else '')
+            else:
+                reason = 'model execution failed'
+            print(f'run-status-stuck: {reason}', file=sys.stderr)
             return {'verdict': 'needs-human', 'summary': 'Model failed or returned malformed output', 'rationale': []}
 
 
