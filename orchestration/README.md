@@ -35,6 +35,7 @@ permission errors. Treat these tokens as secrets. The redirect supports the
 | `shipyard-needs-cso.yml` | `issues: [labeled]` (`needs:cso`) or `workflow_dispatch` | Threat-model-first security audit and private disclosure |
 | `shipyard-needs-ceo.yml` | `issues: [labeled]` (`needs:ceo`) | Repo-wide pipeline health & backlog orchestration pass |
 | `shipyard-pr-audit.yml` | `workflow_dispatch` | Holistic post-merge PR audit against live `main` |
+| `shipyard-pr-reconcile.yml` | `workflow_call` (via `pr-reconcile.yml` caller) | Event-driven reconcile of open managed PRs: squash-merge passing PRs, retry failing checks, bounce at round limits |
 
 ### Read-only research
 
@@ -58,6 +59,40 @@ also requires a fresh open, unassigned, ungated issue. A guard failure or invali
 model response escalates to `needs:human`, retaining `status:stuck`. Trusted
 `<!-- stuck-outcome:` comments prevent another automatic attempt; remove neither
 label nor marker as a way to silently retry without human investigation.
+
+## PR reconciliation
+
+The hub reconciler polls open managed PRs on a 90s loop: squash-merge when the
+required checks pass, dispatch a `fix` round when they fail, bounce to
+`needs:human` at the round limits, and dispatch bounded merge-current-main
+recovery on conflicts. The optional `pr-reconcile.yml` caller performs the same
+reconciliation event-driven inside GitHub Actions, with no hub in the loop.
+Scaffold it with `--include-pr-reconcile` (see
+[Bootstrapping a Consumer Repository](#bootstrapping-a-consumer-repository)); it
+delegates to `ianzepp/shipyard/.github/workflows/shipyard-pr-reconcile.yml@<ref>`,
+which fetches the orchestration scripts and runs `run-pr-reconcile` with the same
+guards as the hub loop: managed-branch and same-repo checks, `status:pick` issue
+gating, trusted authors on public repos, `needs:cuda`/`needs:metal` hardware
+gates, and per-PR lock refs that serialize concurrent runs.
+
+Triggers:
+
+- `workflow_run` (`CI`, `PR review`, `completed`): reconciles the associated PR
+  when the completed run has one, or sweeps all open managed PRs when it does
+  not.
+- `push` to `main`: sweeps open managed PRs to catch newly conflicting branches.
+- `workflow_dispatch` with optional `pr` input: targeted reconcile, or a full
+  sweep when omitted.
+
+Reconciliation reads `[repo].required_checks` (default `["pr-review"]`; a name
+matches check runs and commit statuses ending in `/ <name>`), `[repo].max_rounds`
+(default 3), and `[repo].max_merge_rounds` (default 3) from
+`.github/shipyard/config.toml` on `main`. The reusable workflow mints its own
+least-privilege token (`APP_ID`/`APP_PRIVATE_KEY`, falling back to `AGENT_TOKEN`,
+then `github.token`), so the caller keeps `secrets: inherit` unless the repo is
+cross-org. When a repository is cut over to event-driven reconciliation, set
+`reconciler = false` for it in the hub `repos.toml` so the 90s polling loop stops
+duplicating merges and fix dispatches.
 
 ## GitHub App Setup & Authentication
 
@@ -261,6 +296,9 @@ strip_label_prefixes = ["size:", "peer:", "verify:"]
 gate_label = ""            # e.g. "rfc" or "language" for operator-gated design changes
 gate_ruled_label = ""      # defaults to "<gate_label>:ruled"
 low_priority_labels = []
+required_checks = ["pr-review"] # check contexts that must pass before reconcile merges a managed PR
+max_rounds = 3                  # fix rounds dispatched for failing required checks before bouncing
+max_merge_rounds = 3            # merge-conflict recovery dispatches before bouncing
 
 [prompts]
 # Inline text or repo-relative path (also auto-loads .github/shipyard/prompts/<stage>.md)
@@ -271,6 +309,8 @@ plan = ".github/shipyard/prompts/plan.md"
 ```
 
 Shipyard creates `shipyard/issue-<n>` branches by default. `[repo].branch_prefix` takes precedence over `SHIPYARD_BRANCH_PREFIX`; existing `agent/` branches remain recognized during migration.
+
+`[repo].required_checks`, `[repo].max_rounds`, and `[repo].max_merge_rounds` drive PR reconciliation (see [PR reconciliation](#pr-reconciliation)); values must be a non-empty list of non-empty strings and positive integers respectively, and reconciliation refuses to act while any required check is pending.
 
 If an executable `.github/shipyard/check-changed` exists in the repository, `run-agent` delegates local hand-in verification to it automatically.
 
@@ -331,6 +371,9 @@ Accepted risks are supplied to the model and exact path/title/key matches are su
 ./orchestration/bootstrap <owner>/<repo> \
   --workflows /path/to/<repo>/.github/workflows \
   --runs-on '["self-hosted", "shipyard"]' --include-cso
+
+# Optional: also scaffold event-driven PR reconciliation (replaces the hub reconciler poll loop)
+# ./orchestration/bootstrap <owner>/<repo> --workflows /path/to/<repo>/.github/workflows --include-pr-reconcile
 
 # 3. Enable automatic branch cleanup on merge
 gh api -X PATCH repos/<owner>/<repo> -F delete_branch_on_merge=true

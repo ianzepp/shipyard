@@ -100,6 +100,14 @@ class RenderCallersTests(unittest.TestCase):
                             '--workflows', tmp, '--include-cso'], check=True, capture_output=True, text=True)
             self.assertTrue((Path(tmp) / 'needs-cso.yml').is_file())
 
+    def test_include_pr_reconcile_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run([sys.executable, str(HERE / 'bootstrap'), 'example/demo',
+                            '--workflows', tmp, '--include-pr-reconcile'], check=True, capture_output=True, text=True)
+            content = (Path(tmp) / 'pr-reconcile.yml').read_text(encoding='utf-8')
+            self.assertIn('shipyard-pr-reconcile.yml@main', content)
+            self.assertIn('workflow_run:', content)
+
     def test_invalid_runners(self):
         for value in ("not json", "[", '"runner"', '{}', 'null', '["runner", 1]', '[true]', '[null]'):
             with self.subTest(value=value):
@@ -123,6 +131,75 @@ class WriteWorkflowsTests(unittest.TestCase):
             bootstrap.write_workflows(destination, {name: "changed" for name in files}, dry=True)
             for name, content in files.items():
                 self.assertEqual((destination / name).read_text(encoding="utf-8"), content)
+
+
+class PRReconcileCallerTests(unittest.TestCase):
+    @staticmethod
+    def load_check():
+        loader = importlib.machinery.SourceFileLoader("shipyard_check", str(HERE / "check"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+        return module
+
+    def test_caller_is_opt_in_and_wired_to_reusable_workflow(self):
+        default = bootstrap.render_callers('["runner"]', "v1", include_ceo=False, include_audit=False)
+        self.assertNotIn("pr-reconcile.yml", default)
+        files = bootstrap.render_callers('["runner"]', "v1", include_ceo=False, include_audit=False,
+                                         include_pr_reconcile=True)
+        self.assertEqual(set(files) - set(default), {"pr-reconcile.yml"})
+        caller = files["pr-reconcile.yml"]
+        self.assertIn("uses: ianzepp/shipyard/.github/workflows/shipyard-pr-reconcile.yml@v1", caller)
+        self.assertIn("shipyard_ref: v1", caller)
+        match = re.search(r"^\s+runs_on: '([^']*)'\s*$", caller, re.MULTILINE)
+        self.assertIsNotNone(match)
+        self.assertEqual(json.loads(match.group(1)), ["runner"])
+        self.assertIn("secrets: inherit", caller)
+        # The reusable workflow declares AGENT_TOKEN, so the commented mapping includes it.
+        self.assertIn("#   AGENT_TOKEN: ${{ secrets.AGENT_TOKEN }}", caller)
+
+    def test_caller_triggers_and_pr_passthrough(self):
+        caller = bootstrap.render_callers('["runner"]', "main", include_ceo=False, include_audit=False,
+                                          include_pr_reconcile=True)["pr-reconcile.yml"]
+        self.assertRegex(caller, r"(?m)^  workflow_run:\n    workflows: \[\"CI\", \"PR review\"\]\n    types: \[completed\]$")
+        self.assertRegex(caller, r"(?m)^  push:\n    branches: \[main\]$")
+        self.assertRegex(caller, r"(?m)^  workflow_dispatch:\n    inputs:\n      pr:\n        description: Optional PR number \(leave empty to sweep open managed PRs\)\n        required: false$")
+        # Associated workflow_run PR number when present, dispatch input otherwise, empty for sweeps.
+        self.assertIn("pr: ${{ format('{0}', github.event.workflow_run.pull_requests[0] || inputs.pr || '') }}", caller)
+
+    def test_caller_passes_workflow_yaml_validation(self):
+        check = self.load_check()
+        for explicit_secrets in (False, True):
+            with self.subTest(explicit_secrets=explicit_secrets):
+                rendered = bootstrap.render_callers('["runner"]', "main", include_ceo=False,
+                                                    include_audit=False, include_pr_reconcile=True,
+                                                    explicit_secrets=explicit_secrets)
+                content = rendered["pr-reconcile.yml"]
+                if explicit_secrets:
+                    self.assertNotIn("secrets: inherit", content)
+                    self.assertIn("      APP_ID: ${{ secrets.APP_ID }}\n", content)
+                with tempfile.TemporaryDirectory() as tmp:
+                    path = Path(tmp) / "pr-reconcile.yml"
+                    path.write_text(content, encoding="utf-8")
+                    check.validate_workflow_yaml(path)
+
+    def test_caller_permissions_declared_once(self):
+        caller = bootstrap.render_callers('["runner"]', "main", include_ceo=False, include_audit=False,
+                                          include_pr_reconcile=True)["pr-reconcile.yml"]
+        permissions = re.search(r"^permissions:\n((?:  [^\n]+\n)+)", caller, re.MULTILINE)
+        self.assertIsNotNone(permissions)
+        for key in ("actions: write", "checks: read", "contents: write", "issues: write", "pull-requests: write"):
+            self.assertRegex(permissions.group(1), rf"(?m)^  {re.escape(key)}$")
+        self.assertEqual(len(re.findall(r"(?m)^permissions:$", caller)), 1)
+
+    def test_cli_flag_writes_caller(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run([sys.executable, str(HERE / "bootstrap"), "example/demo", "--workflows", tmp,
+                            "--include-pr-reconcile", "--dry-run"], check=True, capture_output=True, text=True)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+            subprocess.run([sys.executable, str(HERE / "bootstrap"), "example/demo", "--workflows", tmp,
+                            "--include-pr-reconcile"], check=True, capture_output=True, text=True)
+            self.assertIn("pr-reconcile.yml", {p.name for p in Path(tmp).iterdir()})
 
 
 class ModelsStarterTests(unittest.TestCase):

@@ -88,7 +88,7 @@ def check_workflows() -> None:
     with tempfile.TemporaryDirectory() as td:
         subprocess.run(
             [sys.executable, str(ORCH / "bootstrap"), "example/demo",
-             "--workflows", td, "--include-ceo", "--include-audit"],
+             "--workflows", td, "--include-ceo", "--include-audit", "--include-pr-reconcile"],
             check=True,
             stdout=subprocess.DEVNULL,
         )
