@@ -57,6 +57,7 @@ Optional runner `.env` variables:
 * `LANE_DIR` — persistent workspace directory for reused repo clones (defaults to `$RUNNER_TEMP/shipyard-lane`).
 * `MODELS_TOML` — path to `models.toml` (auto-discovered at `$LANE_DIR/../../cache/models.toml` or `~/.config/shipyard/models.toml`).
 * `SHIPYARD_TRUSTED_BOTS` — comma-separated list of automation bot logins (e.g. `shipyard-agents[bot]`).
+* `SHIPYARD_BRANCH_PREFIX` — optional namespace for managed branches (default `shipyard`).
 * `SHIPYARD_GIT_NAME` / `SHIPYARD_GIT_EMAIL` — commit identity for agent commits.
 * `SHIPYARD_MIRROR_BASE` — optional local LAN git mirror prefix (e.g. `git@mirror.local:`) to speed up unshallowing large repos.
 
@@ -66,6 +67,7 @@ Repositories can customize prompts, labels, and local proof checks without modif
 
 ```toml
 [repo]
+branch_prefix = "shipyard" # namespace for new working, WIP, and dropped refs
 trusted_bots = ["shipyard-agents[bot]"]
 skip_labels = []
 strip_label_prefixes = ["size:", "peer:", "verify:"]
@@ -80,6 +82,8 @@ review = ".shipyard/prompts/review.md"
 triage = ".shipyard/prompts/triage.md"
 plan = ".shipyard/prompts/plan.md"
 ```
+
+Shipyard creates `shipyard/issue-<n>` branches by default. `[repo].branch_prefix` takes precedence over `SHIPYARD_BRANCH_PREFIX`; existing `agent/` branches remain recognized during migration.
 
 If an executable `.shipyard/check-changed` exists in the repository, `run-agent` delegates local hand-in verification to it automatically.
 

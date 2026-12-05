@@ -2,7 +2,7 @@
 # run-agent: one agent job for one GitHub issue, run by .github/workflows/agent.yml on a
 # self-hosted `faber-agent` runner (a Mac Studio). Issue in, pull request out:
 #
-#   1. branch agent/issue-<n> from main (or continue it, if an earlier run left one);
+#   1. branch shipyard/issue-<n> from main (or continue it, if an earlier run left one);
 #   2. write the brief: the issue's title and body plus the standing rules;
 #   3. run the agent harness for the issue's `agent:<name>` label with a time budget;
 #   4. prove the change locally (check-changed: lean build, test build, rustfmt, message);
@@ -15,7 +15,7 @@
 # pull request or the failure). A person or an LLM reads that one comment, nothing else.
 #
 # Work cut off after the agent ran (the budget, a provider error, a failed proof) is never
-# thrown away: it is saved as one commit on its own ref, agent-wip/<issue>/<run id>, and the
+# thrown away: it is saved as one commit on its own ref, shipyard/wip/<issue>/<run id>, and the
 # next run on the issue hands its changes back to the agent uncommitted. The ref is never the
 # pull request's branch: a push there would start the checks, and auto-merge could land
 # unfinished work. A run whose work reaches its branch deletes the ref it resumed from.
@@ -31,7 +31,7 @@
 # Written for macOS /bin/bash 3.2 (no mapfile, no associative arrays).
 #
 # Env (from the workflow): ISSUE, AGENT (lane, e.g. default), REPO, GH_TOKEN, RUN_URL, ROUND,
-# FEEDBACK, BRANCH_IN (the branch to work on; default agent/issue-<n>, or a pull request's own
+# FEEDBACK, BRANCH_IN (the branch to work on; default shipyard/issue-<n>, or a pull request's own
 # branch), DISPATCH_CI (1 when the token cannot trigger workflows, so CI is started explicitly).
 set -u
 
@@ -39,11 +39,13 @@ BUDGET_FROM_ENV=${BUDGET_S:+1}   # a budget set in the job env wins over a lane'
 BUDGET_S=${BUDGET_S:-1800}
 GIT_COMMIT_NAME=${SHIPYARD_GIT_NAME:-Shipyard Agent}
 GIT_COMMIT_EMAIL=${SHIPYARD_GIT_EMAIL:-shipyard-agent@users.noreply.github.com}
-BRANCH=${BRANCH_IN:-agent/issue-$ISSUE}
-WIP_PREFIX="agent-wip/$ISSUE"
 WIP_FROM=""; WIP_SAVED=""; WIP_TREE=""; RESUMED_TREE=""; AGENT_RAN=0; START=""
 WORK=$(git rev-parse --show-toplevel) || exit 2
 cd "$WORK" || exit 2
+TOOLS=${ORG_TOOLS:-$WORK/.github}
+BRANCH_PREFIX=$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import config; print(config.branch_prefix(sys.argv[2]))' "$TOOLS/lib" "$WORK") || exit 2
+BRANCH=${BRANCH_IN:-$BRANCH_PREFIX/issue-$ISSUE}
+WIP_PREFIX="$BRANCH_PREFIX/wip/$ISSUE"
 # The job's own tools are copied aside first: continuing an older branch checks out a tree
 # that may predate them (or carry older copies). Copy `lib/` beside `agent-tools/` so
 # `Path(__file__).resolve().parents[1] / "lib"` works from the copied scripts.
@@ -156,7 +158,7 @@ rejoin_history() {
 }
 
 # Save what the agent left (including a commit the job made but could not push) as one commit
-# on a fresh agent-wip ref. A merge in progress is not saved: one commit cannot carry it back.
+# on a fresh WIP ref. A merge in progress is not saved: one commit cannot carry it back.
 # .commit-message is left out: each run writes its own, so a stale one never stands in for it.
 #
 # A branch the agent rebased is joined back first (rejoin_history). Without that, the soft reset
@@ -206,7 +208,7 @@ fail() {
 }
 
 # A run stopped at its budget, whose proof failed, or that wrote no commit message or done-when
-# ends its round, not the issue: the work is saved (agent-wip/<issue>/<run>) and the reconciler
+# ends its round, not the issue: the work is saved (shipyard/wip/<issue>/<run>) and the reconciler
 # starts the next round, which resumes it with $2 as feedback, or parks the issue after the last.
 end_round() {  # $1 = what ended this round, $2 = the outcome kind, $3 = feedback for the next round
   say "$1"
@@ -224,14 +226,14 @@ $3}"
 # them) reached pull requests as strays: a receipt from a test run, and pipeline files a
 # merge-of-main inside a round brought back after main had deleted them. Each blocked its pull
 # request at review three rounds running. A stray change is put back to its version at the
-# base; a file the base lacks is removed. On the job's own branch (agent/issue-<n>) everything
+# base; a file the base lacks is removed. On the job's own branch (shipyard/issue-<n>) everything
 # on it is the pipeline's, and the base is where the branch left main (during a merge of main,
 # the commit being merged): never main's tip, or a branch behind main would take main's newer
 # copies as its own changes. On anyone else's branch (a person's, when their issue is ready) only
 # this run is judged: the base is the commit the job started from, and a file that matches the
 # merged commit's copy (a merge bringing main's in) is left alone.
 # Nothing is thrown away: before any revert, the whole tree as the agent left it is pushed to
-# agent-dropped/<issue>/<run> (never agent-wip/, which the next run would resume). A run whose
+# shipyard/dropped/<issue>/<run> (never a WIP ref, which the next run would resume). A run whose
 # only changes were strays ends as "no change, items left for a person", never "inspected"
 # (which would close the issue). The pull request and the status comment list what was dropped.
 # Each entry: the word the issue must contain | the pathspec it guards | names left alone (ERE).
@@ -247,7 +249,7 @@ same_as() {  # $1 = a commit, $2 = a path: the working tree's copy is that commi
 }
 drop_strays() {
   local base own=1 merged="" pair word spec keep f c list="$RUNNER_TEMP/strays-$ISSUE.txt"
-  [ "$BRANCH" = "agent/issue-$ISSUE" ] || own=0
+  [ "$BRANCH" = "$BRANCH_PREFIX/issue-$ISSUE" ] || [ "$BRANCH" = "agent/issue-$ISSUE" ] || own=0
   [ -f "$(git rev-parse --git-dir)/MERGE_HEAD" ] && merged=$(git rev-parse MERGE_HEAD)
   if [ $own = 0 ]; then base=$START
   elif [ -n "$merged" ]; then base=$merged
@@ -273,8 +275,8 @@ drop_strays() {
      && c=$(git write-tree 2>/dev/null) \
      && c=$(git -c user.name="$GIT_COMMIT_NAME" -c user.email="$GIT_COMMIT_EMAIL" commit-tree "$c" -p HEAD \
             -m "agent: the tree as the agent left it, before the job dropped changes outside the issue's scope") \
-     && git push -q origin "$c:refs/heads/agent-dropped/$ISSUE/${GITHUB_RUN_ID:-$(date +%s)}"; then
-    DROPPED_REF="agent-dropped/$ISSUE/${GITHUB_RUN_ID:-$(date +%s)}"
+     && git push -q origin "$c:refs/heads/$BRANCH_PREFIX/dropped/$ISSUE/${GITHUB_RUN_ID:-$(date +%s)}"; then
+    DROPPED_REF="$BRANCH_PREFIX/dropped/$ISSUE/${GITHUB_RUN_ID:-$(date +%s)}"
   else
     [ -n "$DROPPED_REF" ] || say "could not save the agent's tree before dropping strays"
   fi
@@ -379,8 +381,13 @@ MAIN=$(git rev-parse refs/remotes/origin/main)
 # save (a push by hand) wins instead, and the ref stays for a person to look at.
 HAVE_BRANCH=0
 git fetch -q origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH" 2>/dev/null && HAVE_BRANCH=1
-WIP_REF=$(git ls-remote --heads origin "refs/heads/$WIP_PREFIX/*" 2>/dev/null | awk '{print $2}' | sed -n "s#^refs/heads/\($WIP_PREFIX/[0-9][0-9]*\)\$#\1#p" \
-  | sort -t/ -k3 -n | tail -n 1)
+find_wip() {
+  git ls-remote --heads origin "refs/heads/$1/*" 2>/dev/null | awk -v prefix="refs/heads/$1/" '
+    index($2, prefix) == 1 { id = substr($2, length(prefix)+1); if (id ~ /^[0-9]+$/) print id, substr($2, 12) }
+  ' | sort -n -k1,1 | tail -n 1 | cut -d' ' -f2-
+}
+WIP_REF=$(find_wip "$WIP_PREFIX")
+[ -n "$WIP_REF" ] || WIP_REF=$(find_wip "agent-wip/$ISSUE")
 if [ -n "$WIP_REF" ] && git fetch -q origin "+refs/heads/$WIP_REF:refs/remotes/origin/$WIP_REF" \
    && [ "$HAVE_BRANCH" = 1 ] \
    && [ "$(git rev-parse "refs/remotes/origin/$WIP_REF^")" != "$(git rev-parse "refs/remotes/origin/$BRANCH")" ]; then
@@ -682,7 +689,7 @@ $DROPPED
 Its reasoning:
 
 $REPLY"
-    [ -n "$DROPPED_REF" ] && drop_wip   # its work is in the agent-dropped ref; otherwise keep the old one
+    [ -n "$DROPPED_REF" ] && drop_wip   # its work is in the dropped ref; otherwise keep the old one
     say "only strays: dropped, items open"
     exit 0
   fi

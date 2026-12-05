@@ -152,7 +152,8 @@ def is_safe_failed_pr(cand: dict, is_public: bool) -> bool:
 
 def fetch_failed_pr_summary(raw_comments: list[dict], is_public: bool) -> str:
     owner = REPO.split("/")[0]
-    prs = gh_json("api", f"repos/{REPO}/pulls?state=closed&head={owner}:agent/issue-{ISSUE}&per_page=5", check=False) or []
+    prs = [p for prefix in shipyard_config.managed_branch_prefixes()
+           for p in (gh_json("api", f"repos/{REPO}/pulls?state=closed&head={owner}:{quote(prefix, safe='/')}/issue-{ISSUE}&per_page=5", check=False) or [])]
     closed_prs = [p for p in prs if is_safe_failed_pr(p, is_public)]
     closed_prs.sort(key=lambda p: p.get("closed_at") or p.get("updated_at") or "", reverse=True)
     fp = closed_prs[0] if closed_prs else None
