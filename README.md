@@ -144,6 +144,7 @@ counters each failure mode directly:
 | Oversized issue to split, or a PR to cut into commits | [`slicer`](skills/slicer/SKILL.md) | Ordered child issues (`Part of #<n>`) or PR commit slices |
 | Grounded issue to take through branch, PR, gate, and polish | [`factory`](skills/factory/SKILL.md) | Branch, signed-off commits, gated PR ready for review |
 | Working files that could be leaner, clearer, or better tested | [`polish`](skills/polish/SKILL.md) | Separate per-file polish commits (`Polish-Primary:` trailer) |
+| Repository security audit | [`cso`](skills/cso/SKILL.md) | Threat-model-first security review with private disclosure |
 | PR, merged PR, or commit range to verify independently | [`auditor`](skills/auditor/SKILL.md) | Pre-merge `COMMENT` review (`P0`–`P2`) or post-merge triage issues |
 | Proposed issue, PR, or migration needing blast-radius analysis | [`consequences`](skills/consequences/SKILL.md) | Read-only forward impact trace |
 | `README.md` to create, modernize, or sync after milestones | [`readme`](skills/readme/SKILL.md) | Ground-truth drift sync + modern GitHub GFM design |

@@ -140,3 +140,18 @@ description = "High-priority epic subtree prioritized by CEO cycles"
 name = "other-repo"
 color = "ededed"
 description = "Tracked here but implemented in another repository"
+
+[[labels]]
+name = "needs:cso"
+color = "5319e7"
+description = "Queued for CSO security audit"
+
+[[labels]]
+name = "cso-report"
+color = "e4e669"
+description = "Automated CSO security audit tracking issue"
+
+[[labels]]
+name = "security"
+color = "b60205"
+description = "Security finding"
