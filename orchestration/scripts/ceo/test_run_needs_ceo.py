@@ -713,6 +713,42 @@ class ScheduledCeoTests(unittest.TestCase):
         self.assertTrue(any("blocker #10282: issue is closed" in r for r in rejected), rejected)
         mock_gh.assert_not_called()
 
+    def test_execute_plan_blocks_pick_promotions_when_implement_disabled(self):
+        ready = _issue(501, ["status:ready"])
+        state = _base_state({})
+        state.update(
+            implement_enabled=False,
+            by_num={501: ready},
+            busy_issues=set(),
+            special_issue_nums={501},
+            done_parents=[],
+            audited_done_parents=set(),
+        )
+        plan = {
+            "label_ops": [
+                {"issue": 501, "add": ["status:pick"], "remove": ["status:ready"], "reason": "promote"},
+                {"issue": 501, "add": ["status:auto"], "remove": [], "reason": "indirect promote"},
+            ],
+        }
+        with mock.patch.object(ceo, "REPO", "o/r"), mock.patch.object(ceo, "ISSUE", 11062), \
+             mock.patch.object(ceo, "gh") as mock_gh:
+            executed, rejected = ceo.execute_plan(plan, state, dry_run=False)
+        self.assertEqual(executed, [])
+        self.assertEqual(len(rejected), 2)
+        self.assertTrue(all("draining (implement = false)" in r for r in rejected), rejected)
+        mock_gh.assert_not_called()
+
+    def test_draining_idle_fail_fast_skips_llm_when_no_hygiene_or_stuck_prs(self):
+        state = _base_state({"unblocked_pick": 0, "stale_claimed": 0, "stalled_triage": 0, "done_parents": 0})
+        state["implement_enabled"] = False
+        res = ceo.evaluate_fail_fast(state)
+        self.assertIsNotNone(res)
+        self.assertEqual(res[0], "draining_idle")
+
+        # Still wakes up if a stuck PR needs resolution while draining.
+        state["stuck_agent_prs"] = [{"number": 99}]
+        self.assertIsNone(ceo.evaluate_fail_fast(state))
+
 
 if __name__ == "__main__":
     unittest.main()

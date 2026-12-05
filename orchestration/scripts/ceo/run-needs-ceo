@@ -259,6 +259,25 @@ def _rule_pick_pool_healthy(state: dict) -> str | None:
     return None
 
 
+def _rule_draining_idle(state: dict) -> str | None:
+    if state.get("implement_enabled", True):
+        return None
+    m = state["metrics"]
+    if (
+        len(state["stuck_agent_prs"]) == 0
+        and m.get("stale_claimed", 0) == 0
+        and m.get("stalled_triage", 0) == 0
+        and m.get("done_parents", 0) == 0
+        and not _intake_needs_feed(state)
+    ):
+        return (
+            "Repo is draining (`implement = false`) with `0` stuck managed PRs, "
+            "`0` stale `status:claimed`, `0` stalled triage, `0` unaudited done parents, "
+            "and no idle triage intake needed."
+        )
+    return None
+
+
 PREFETCH_FAIL_FAST_RULES: list[tuple[str, Callable[[dict], str | None]]] = [
     ("flows_paused", _rule_flows_paused),
     ("providers_quota_held", _rule_providers_quota_held),
@@ -267,6 +286,7 @@ PREFETCH_FAIL_FAST_RULES: list[tuple[str, Callable[[dict], str | None]]] = [
 FAIL_FAST_RULES: list[tuple[str, Callable[[dict], str | None]]] = PREFETCH_FAIL_FAST_RULES + [
     ("pr_backlog_full", _rule_pr_backlog_full),
     ("pick_pool_healthy", _rule_pick_pool_healthy),
+    ("draining_idle", _rule_draining_idle),
 ]
 
 
@@ -1445,6 +1465,7 @@ def collect_repo_state(ceo_issue: dict, is_public: bool, flows: dict) -> dict:
 
     return {
         "is_public": is_public,
+        "implement_enabled": shipyard_config.implement_enabled(),
         "timer_triggered": is_timer_issue(body),
         "force": is_force_issue(body),
         "flows": flows,
@@ -1540,7 +1561,9 @@ def build_board_prompt(
     gcache: GraphCache | None = state.get("graph_cache")
     pr_by_issue: dict[int, int] = state.get("pr_by_issue") or {}
     audited_done_parents: set[int] = state.get("audited_done_parents") or set()
-    pick_headroom = max(0, PICK_WATERMARK - m["unblocked_pick"])
+    implement_enabled = bool(state["implement_enabled"]) if "implement_enabled" in state else shipyard_config.implement_enabled()
+    pick_headroom = 0 if not implement_enabled else max(0, PICK_WATERMARK - m["unblocked_pick"])
+    special_pick_headroom = 0 if not implement_enabled else MAX_SPECIAL_PICK_PER_CYCLE
     triage_headroom = max(0, min(MAX_TRIAGE_PER_CYCLE, MAX_ACTIVE_TRIAGE_TOTAL - m["active_triage_labels"]))
 
     special_lines = []
@@ -1680,7 +1703,7 @@ Your job is **proactive repo-wide process orchestration** — you NEVER write co
    - **Demoting human-blocked non-P0/P1 picks:** For non-`priority:p0`/non-`priority:p1` `status:pick` issues whose root blockers are all `needs:human` or unruled `language`, demote back to `status:ready` (`remove: ["status:pick", "status:auto"], add: ["status:ready"]`) with a brief comment naming the blocker; NEVER demote `priority:p0`/`priority:p1` blocked picks (because `status-ready.yml` would immediately re-promote them).
    - **Unassigning:** any open issue assigned to the operator WITHOUT `needs:human` may be unassigned so lanes can work it.
    - **Per-cycle pacing caps:**
-     - `status:pick` direct promotions headroom this cycle: **{pick_headroom}** (target watermark: `{PICK_WATERMARK}` unblocked `status:pick`). Issues inside an open `special` epic tree have a separate promotion budget of up to **{MAX_SPECIAL_PICK_PER_CYCLE}** per cycle even if general headroom is `0`.
+     - `status:pick` direct promotions headroom this cycle: **{pick_headroom}** (target watermark: `{PICK_WATERMARK}` unblocked `status:pick`). Issues inside an open `special` epic tree have a separate promotion budget of up to **{special_pick_headroom}** per cycle even if general headroom is `0`.
      - `status:triage` additions headroom this cycle: **{triage_headroom}** (keep triage lanes fed without flooding >{MAX_ACTIVE_TRIAGE_TOTAL} queued; `special` epic items have +{MAX_SPECIAL_TRIAGE_OVERFLOW} overflow).
      - Combined `needs:judge` + `needs:cto` additions cap: **{MAX_JUDGE_CTO_PER_CYCLE}**.
      - `status:plan` cap: **{MAX_PLAN_PER_CYCLE}**. `create_issue_ops` cap: **{MAX_CREATES_PER_CYCLE}**. `close_ops` cap: **{MAX_CLOSES_PER_CYCLE}**.
@@ -1691,6 +1714,7 @@ Your job is **proactive repo-wide process orchestration** — you NEVER write co
 
 # Live Repo Snapshot (`{REPO}`)
 - Total open issues: **{m['total_open_issues']}** | Stage counts: `{json.dumps(m['stage_counts'], sort_keys=True)}`
+- Implementation mode: **{'enabled' if implement_enabled else 'DRAINING (`implement = false` — do NOT promote new `status:pick` issues; focus on stuck PRs and hygiene)'}**
 - `status:pick`: **{m['unblocked_pick']} unblocked** (watermark {PICK_WATERMARK}) / **{m['blocked_pick']} blocked**
 - Special epics: **{m.get('special_epics', 0)}** open (**{m.get('special_actionable', 0)}** actionable tree items)
 - Open managed PRs: **{m['open_agent_prs']}** / {PR_BACKLOG_MAX} | `status:stuck` managed PRs: **{m['stuck_agent_prs']}**
@@ -1824,7 +1848,8 @@ def execute_plan(plan: dict, state: dict, *, dry_run: bool = False) -> tuple[lis
     special_issue_nums: set[int] = state.get("special_issue_nums") or set()
     audited_done_parents: set[int] = set(state.get("audited_done_parents") or ())
     stalled_triage_nums: set[int] = {it["number"] for it in (state.get("stalled_triage") or [])}
-    pick_headroom = max(0, PICK_WATERMARK - state["metrics"]["unblocked_pick"])
+    implement_enabled = bool(state["implement_enabled"]) if "implement_enabled" in state else shipyard_config.implement_enabled()
+    pick_headroom = 0 if not implement_enabled else max(0, PICK_WATERMARK - state["metrics"]["unblocked_pick"])
     triage_headroom = max(0, min(MAX_TRIAGE_PER_CYCLE, MAX_ACTIVE_TRIAGE_TOTAL - state["metrics"]["active_triage_labels"]))
 
     used = {
@@ -1919,6 +1944,8 @@ def execute_plan(plan: dict, state: dict, *, dry_run: bool = False) -> tuple[lis
             or (not is_pick_demotion and "status:ready" in after and bool(after & auto_prom_set) and (is_reopen or bool(add_s & auto_prom_set) or "status:ready" in add_s))
         )
         if promotes_pick:
+            if not implement_enabled:
+                return "draining (implement = false): new status:pick promotions are disabled"
             if is_special_item:
                 if used["special_pick_promote"] >= MAX_SPECIAL_PICK_PER_CYCLE:
                     return f"special status:pick cap reached ({MAX_SPECIAL_PICK_PER_CYCLE})"

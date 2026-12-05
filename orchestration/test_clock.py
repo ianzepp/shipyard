@@ -188,21 +188,71 @@ class SweepTests(unittest.TestCase):
             self.assertEqual(len(clock.pages('repos/o/r/pulls?per_page=100')), 101)
         self.assertEqual(len(calls), 2)
 
+    def test_drain_mode_keeps_pr_reconcile_and_claim_cleanup_without_dispatching_pick(self):
+        for label, imp, cfg in (
+            ('repos_file_false', False, {'repo': {'implement': True}}),
+            ('repo_config_false', True, {'repo': {'implement': False}}),
+        ):
+            with self.subTest(label=label):
+                self.setup_data()
+                with patch.object(clock, 'api', side_effect=self.api):
+                    clock.sweep('o/r', False, implement=imp, cfg=cfg)
+                writes = [(e, m, b) for e, m, b in self.calls if m != 'GET']
+                self.assertTrue(any('pr-reconcile.yml/dispatches' in e and b['inputs'] == {'pr': '13'} for e, m, b in writes))
+                self.assertTrue(any(m == 'DELETE' and '/issues/4/labels/status%3Aclaimed' in e for e, m, b in writes))
+                self.assertFalse(any('status-pick.yml/dispatches' in e for e, m, b in writes))
+
+    def test_main_config_error_and_invalid_implement_still_reconcile_prs_fail_closed_on_pick(self):
+        # 1. Invalid [repo].implement = "no" -> exit 1, still sweeps PRs, blocks status-pick dispatch.
+        self.setup_data()
+        with patch.object(clock, 'read_repo_config', return_value={'repo': {'implement': 'no'}}), \
+             patch.object(clock, 'api', side_effect=self.api), \
+             patch.object(sys, 'argv', ['clock', '--repo', 'o/r', '--no-cadence']):
+            rc = clock.main()
+        self.assertEqual(rc, 1)
+        writes = [(e, m, b) for e, m, b in self.calls if m != 'GET']
+        self.assertTrue(any('pr-reconcile.yml/dispatches' in e for e, m, b in writes))
+        self.assertFalse(any('status-pick.yml/dispatches' in e for e, m, b in writes))
+
+        # 2. Config API error -> exit 1, still sweeps PRs, fails closed on status-pick dispatch.
+        self.setup_data()
+        with patch.object(clock, 'read_repo_config', side_effect=clock.APIError('HTTP 500')), \
+             patch.object(clock, 'api', side_effect=self.api), \
+             patch.object(sys, 'argv', ['clock', '--repo', 'o/r', '--no-cadence']):
+            rc = clock.main()
+        self.assertEqual(rc, 1)
+        writes = [(e, m, b) for e, m, b in self.calls if m != 'GET']
+        self.assertTrue(any('pr-reconcile.yml/dispatches' in e for e, m, b in writes))
+        self.assertFalse(any('status-pick.yml/dispatches' in e for e, m, b in writes))
+
+        # 3. Missing config.toml ({}) -> exit 0, allows normal status-pick recovery dispatch.
+        self.setup_data()
+        with patch.object(clock, 'read_repo_config', return_value={}), \
+             patch.object(clock, 'api', side_effect=self.api), \
+             patch.object(sys, 'argv', ['clock', '--repo', 'o/r', '--no-cadence']):
+            rc = clock.main()
+        self.assertEqual(rc, 0)
+        writes = [(e, m, b) for e, m, b in self.calls if m != 'GET']
+        self.assertTrue(any('status-pick.yml/dispatches' in e for e, m, b in writes))
+
 
 class DiscoveryTests(unittest.TestCase):
     def test_sources_flags_validation_and_deduplication(self):
         from argparse import Namespace
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / 'repos.toml'
-            path.write_text('[repos."o/a"]\nclock=false\nreconciler=true\n[repos."o/b"]\nenabled=false\n[repos."o/c"]\nreconciler=false\n')
+            path.write_text('[repos."o/a"]\nclock=false\nreconciler=true\nimplement=false\n[repos."o/b"]\nenabled=false\n[repos."o/c"]\nreconciler=false\n')
             args = Namespace(repo=['o/a'], repos_file=str(path))
             with patch.dict(os.environ, {'SHIPYARD_REPOS': 'o/d, o/a'}):
-                self.assertEqual(clock.repositories(args), {'o/a': (True, True), 'o/c': (True, False), 'o/d': (True, True)})
+                self.assertEqual(clock.repositories(args), {'o/a': (True, True, False), 'o/c': (True, False, True), 'o/d': (True, True, True)})
             path.write_text('repos=["o/e", "o/f"]')
             args.repo = []
             with patch.dict(os.environ, {'SHIPYARD_REPOS': ''}):
                 self.assertEqual(set(clock.repositories(args)), {'o/e', 'o/f'})
                 path.write_text('[repos."o/e"]\nclock="yes"')
+                with self.assertRaises(ValueError):
+                    clock.repositories(args)
+                path.write_text('[repos."o/e"]\nimplement="no"')
                 with self.assertRaises(ValueError):
                     clock.repositories(args)
                 path.write_text('repos=["../bad"]')

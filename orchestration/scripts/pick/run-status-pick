@@ -190,6 +190,9 @@ def main():
         raise ValueError("invalid ISSUE")
 
     cfg = read_config()
+    if not config.implement_enabled(cfg=cfg):
+        print(f"status-pick: {REPO} is draining (implement = false); skipping new picks")
+        return
     global TRUSTED_BOTS
     TRUSTED_BOTS = config.trusted_bots(cfg=cfg)
     limit = config.max_concurrent_prs(cfg=cfg)

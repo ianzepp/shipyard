@@ -441,3 +441,11 @@ def default_pick_tier(repo_root: str | Path | None = None, *, cfg: dict | None =
     if value not in ("t0", "t1", "t2"):
         raise ValueError("default_tier must be one of t0, t1, or t2")
     return value
+
+
+def implement_enabled(repo_root: str | Path | None = None, *, cfg: dict | None = None) -> bool:
+    """Whether new implementation picks may be claimed (default True; set False to drain)."""
+    value = _reconcile_repo(repo_root, cfg).get("implement", True)
+    if not isinstance(value, bool):
+        raise ValueError("implement must be a boolean")
+    return value

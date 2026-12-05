@@ -203,6 +203,19 @@ class StatusPickTest(unittest.TestCase):
         runner.main()
         self.assertEqual(self.claimed_writes(), [])
 
+    def test_implement_false_drains_without_claiming_new_picks(self):
+        self.toml = b'[repo]\nimplement = false\n'
+        self.pick = [issue(80, ['status:pick', 'priority:p0'])]
+        runner.main()
+        self.assertEqual(self.claimed_writes(), [])
+
+    def test_invalid_implement_flag_raises_without_claiming(self):
+        self.toml = b'[repo]\nimplement = "no"\n'
+        self.pick = [issue(81, ['status:pick', 'priority:p0'])]
+        with self.assertRaises(ValueError):
+            runner.main()
+        self.assertEqual(self.claimed_writes(), [])
+
 
 if __name__ == '__main__':
     unittest.main()

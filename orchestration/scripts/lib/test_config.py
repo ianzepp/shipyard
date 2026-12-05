@@ -391,6 +391,14 @@ note = "ignored"
                 with self.subTest(name=name), self.assertRaises(ValueError):
                     config.scheduled_workflows(td)
 
+    def test_implement_enabled_flag(self):
+        self.assertTrue(config.implement_enabled(cfg={}))
+        self.assertTrue(config.implement_enabled(cfg={"repo": {"implement": True}}))
+        self.assertFalse(config.implement_enabled(cfg={"repo": {"implement": False}}))
+        for bad in ("false", 0, 1, None):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                config.implement_enabled(cfg={"repo": {"implement": bad}})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -75,11 +75,18 @@ def dispatch(repo, wf, inputs, dry):
             {'ref': 'main', 'inputs': inputs})
 
 
-def cadence(repo, dry, force):
+def read_repo_config(repo):
     content = api(f'repos/{repo}/contents/.github/shipyard/config.toml?ref=main', missing=True)
     if content is None:
+        return {}
+    return tomllib.loads(base64.b64decode(content['content']).decode('utf-8'))
+
+
+def cadence(repo, dry, force, *, cfg=None):
+    if cfg is None:
+        cfg = read_repo_config(repo)
+    if not cfg:
         return
-    cfg = tomllib.loads(base64.b64decode(content['content']).decode('utf-8'))
     workflows = cfg.get('workflows', {})
     if not isinstance(workflows, dict):
         raise ValueError('workflows must be a table')
@@ -112,7 +119,7 @@ def managed(pr, repo):
     return int(match.group(1)) if match else None
 
 
-def sweep(repo, dry):
+def sweep(repo, dry, *, implement=True, cfg=None):
     prs = pages(f'repos/{repo}/pulls?state=open&per_page=100')
     issues = pages(f'repos/{repo}/issues?state=open&labels=status%3Aclaimed%2Cstatus%3Apick&per_page=100')
     managed_prs = [(p, managed(p, repo)) for p in prs]
@@ -136,11 +143,13 @@ def sweep(repo, dry):
     if claimed_busy:
         return
     open_numbers = {number for _, number in managed_prs if number is not None}
+    repo_implement = config.implement_enabled(cfg=cfg) if cfg is not None else True
+    allow_pick = implement and repo_implement
     for issue in issues:
         if 'pull_request' in issue or not {'status:claimed', 'status:pick'} <= labels(issue) or issue['number'] in open_numbers or age(issue['updated_at']) <= 900:
             continue
         try:
-            pick_exists = exists(repo, 'status-pick.yml')
+            pick_exists = allow_pick and exists(repo, 'status-pick.yml')
             print(f'{repo}: recover issue #{issue["number"]}')
             if not dry:
                 api(f'repos/{repo}/issues/{issue["number"]}/labels/{quote("status:claimed", safe="")}', 'DELETE')
@@ -151,27 +160,30 @@ def sweep(repo, dry):
 
 
 def repositories(args):
-    repos = [(r, True, True) for r in args.repo]
-    repos += [(r.strip(), True, True) for r in os.environ.get('SHIPYARD_REPOS', '').split(',') if r.strip()]
+    repos = [(r, True, True, True) for r in args.repo]
+    repos += [(r.strip(), True, True, True) for r in os.environ.get('SHIPYARD_REPOS', '').split(',') if r.strip()]
     if args.repos_file:
         with open(args.repos_file, 'rb') as f:
             entries = tomllib.load(f).get('repos', [])
         if isinstance(entries, list):
-            repos += [(r, True, True) for r in entries]
+            repos += [(r, True, True, True) for r in entries]
         elif isinstance(entries, dict):
             for r, opts in entries.items():
-                if not isinstance(opts, dict) or any(type(opts.get(k, True)) is not bool for k in ('enabled', 'clock', 'reconciler')):
+                if not isinstance(opts, dict) or any(type(opts.get(k, True)) is not bool for k in ('enabled', 'clock', 'reconciler', 'implement')):
                     raise ValueError(f'invalid repository options: {r}')
                 if opts.get('enabled', True):
-                    repos.append((r, opts.get('clock', True), opts.get('reconciler', True)))
+                    repos.append((r, opts.get('clock', True), opts.get('reconciler', True), opts.get('implement', True)))
         else:
             raise ValueError('repos must be a list or table')
     merged = {}
-    for repo, clock, reconciler in repos:
+    for repo, clock, reconciler, implement in repos:
         if not isinstance(repo, str) or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repo) or any(x in ('.', '..') for x in repo.split('/')):
             raise ValueError(f'invalid repository: {repo!r}')
-        old = merged.get(repo, (False, False))
-        merged[repo] = (old[0] or clock, old[1] or reconciler)
+        old = merged.get(repo)
+        if old is None:
+            merged[repo] = (clock, reconciler, implement)
+        else:
+            merged[repo] = (old[0] or clock, old[1] or reconciler, old[2] and implement)
     if not merged:
         raise ValueError('no repositories configured')
     return merged
@@ -191,15 +203,38 @@ def main():
     except (ValueError, OSError, tomllib.TOMLDecodeError) as exc:
         p.error(str(exc))
     failed = False
-    for repo, (clock, reconciler) in repos.items():
-        for enabled, func in ((clock and not args.no_cadence, lambda: cadence(repo, args.dry_run, args.force)),
-                              (reconciler and not args.no_sweep, lambda: sweep(repo, args.dry_run))):
-            if enabled:
+    for repo, (clock, reconciler, implement) in repos.items():
+        do_cadence = clock and not args.no_cadence
+        do_sweep = reconciler and not args.no_sweep
+        if not do_cadence and not do_sweep:
+            continue
+        cfg = None
+        try:
+            cfg = read_repo_config(repo)
+        except (APIError, ValueError, KeyError, TypeError) as exc:
+            print(f'{repo}: {exc}', file=sys.stderr)
+            failed = True
+            if do_cadence and not do_sweep:
+                continue
+        if do_cadence and cfg is not None:
+            try:
+                cadence(repo, args.dry_run, args.force, cfg=cfg)
+            except (APIError, ValueError, KeyError, TypeError) as exc:
+                print(f'{repo}: {exc}', file=sys.stderr)
+                failed = True
+        if do_sweep:
+            repo_implement = False
+            if cfg is not None:
                 try:
-                    func()
-                except (APIError, ValueError, KeyError, TypeError) as exc:
+                    repo_implement = config.implement_enabled(cfg=cfg)
+                except ValueError as exc:
                     print(f'{repo}: {exc}', file=sys.stderr)
                     failed = True
+            try:
+                sweep(repo, args.dry_run, implement=implement and repo_implement)
+            except (APIError, ValueError, KeyError, TypeError) as exc:
+                print(f'{repo}: {exc}', file=sys.stderr)
+                failed = True
     return int(failed)
 
 
