@@ -2,6 +2,8 @@
 import copy
 import importlib.machinery
 import importlib.util
+import io
+import subprocess
 import json
 import os
 from pathlib import Path
@@ -314,7 +316,8 @@ class ModelTests(unittest.TestCase):
             self.assertIn('untrusted-context', prompt)
             self.assertIn('overlay from main', prompt)
             self.assertEqual(Path(cmd[-2]), HERE / 'schema.json')
-            Path(cmd[-1]).write_text(json.dumps({'verdict': 'merge', 'summary': 'OK', 'rationale': ['proof']}))
+            Path(cmd[-1]).write_text(json.dumps({'structured_output': {'verdict': 'merge', 'summary': 'OK', 'rationale': ['proof']},
+                                               'model': 'test-model', 'thinking': 'test-thinking'}))
         with patch.object(runner.subprocess, 'run', side_effect=invoke), \
                 patch.object(runner, 'role', return_value='pr-review'), \
                 patch.object(runner.prompts, 'compose_role_overlay', return_value='overlay from main') as overlay:
@@ -331,10 +334,48 @@ class ModelTests(unittest.TestCase):
     def test_model_scrubs_tokens_and_rejects_malformed(self):
         def invoke(cmd, **kwargs):
             self.assertNotIn('GH_TOKEN', kwargs['env'])
-            Path(cmd[-1]).write_text(json.dumps({'verdict': 'merge'}))
+            Path(cmd[-1]).write_text(json.dumps({'structured_output': {'verdict': 'merge'},
+                                               'model': 'test-model', 'thinking': 'test-thinking'}))
         with patch.dict(os.environ, {'GH_TOKEN': 'secret'}), patch.object(runner.subprocess, 'run', side_effect=invoke), \
                 patch.object(runner.prompts, 'compose_role_overlay', return_value=''):
             self.assertEqual(runner.model('{}')['verdict'], 'needs-human')
+
+    def test_model_failure_diagnostics_are_safe(self):
+        cases = [
+            (subprocess.CalledProcessError(7, ['secret']), 'model execution exited with status 7'),
+            (subprocess.TimeoutExpired(['secret'], 1), 'model execution timed out'),
+            (OSError('secret'), 'model execution failed'),
+        ]
+        for error, reason in cases:
+            with self.subTest(reason=reason), patch.object(runner.subprocess, 'run', side_effect=error), \
+                    patch.object(runner.prompts, 'compose_role_overlay', return_value=''), \
+                    patch('sys.stderr', new_callable=io.StringIO) as stderr:
+                self.assertEqual(runner.model('{}')['verdict'], 'needs-human')
+                self.assertIn(reason, stderr.getvalue())
+                self.assertNotIn('secret', stderr.getvalue())
+
+    def test_malformed_envelope_diagnostics(self):
+        verdicts = [None, {'verdict': 'merge'},
+                    {'verdict': 'merge', 'summary': 'OK', 'rationale': [], 'extra': 'secret'}]
+        for verdict, reason in zip(verdicts, ['verdict is not an object', 'invalid summary field', 'unexpected verdict fields']):
+            def invoke(cmd, **kwargs):
+                Path(cmd[-1]).write_text(json.dumps({'structured_output': verdict, 'model': 'test', 'thinking': 'secret'}))
+            with self.subTest(verdict=verdict), patch.object(runner.subprocess, 'run', side_effect=invoke), \
+                    patch.object(runner.prompts, 'compose_role_overlay', return_value=''), \
+                    patch('sys.stderr', new_callable=io.StringIO) as stderr:
+                self.assertEqual(runner.model('{}')['verdict'], 'needs-human')
+                self.assertIn(reason, stderr.getvalue())
+                self.assertNotIn('secret', stderr.getvalue())
+
+    def test_invalid_json_diagnostic(self):
+        def invoke(cmd, **kwargs):
+            Path(cmd[-1]).write_text('secret invalid json')
+        with patch.object(runner.subprocess, 'run', side_effect=invoke), \
+                patch.object(runner.prompts, 'compose_role_overlay', return_value=''), \
+                patch('sys.stderr', new_callable=io.StringIO) as stderr:
+            self.assertEqual(runner.model('{}')['verdict'], 'needs-human')
+            self.assertIn('invalid JSON output', stderr.getvalue())
+            self.assertNotIn('secret', stderr.getvalue())
 
 
 if __name__ == '__main__': unittest.main()
