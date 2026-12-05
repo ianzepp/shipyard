@@ -117,6 +117,44 @@ class SweepTests(unittest.TestCase):
         self.assertTrue(any(m == 'DELETE' and '/issues/4/labels/status%3Aclaimed' in e for e, m, b in writes))
         self.assertTrue(any('status-pick.yml/dispatches' in e and b['inputs'] == {'issue': '4'} for e, m, b in writes))
 
+    def test_failed_pick_dispatch_restores_claim_and_retries(self):
+        self.setup_data()
+        original = self.api
+        failures = {'remaining': 1}
+
+        def failing_dispatch(endpoint, method='GET', body=None, **kw):
+            issue = self.issues[0]
+            if method == 'GET' and '/issues?' in endpoint:
+                self.calls.append((endpoint, method, body))
+                return [issue] if {'status:pick', 'status:claimed'} <= clock.labels(issue) else []
+            if method == 'DELETE' and endpoint.endswith('/issues/4/labels/status%3Aclaimed'):
+                issue['labels'] = [label for label in issue['labels'] if label['name'] != 'status:claimed']
+            if method == 'POST' and endpoint.endswith('/issues/4/labels'):
+                issue['labels'].extend({'name': label} for label in body['labels'])
+                issue['updated_at'] = timestamp(0)
+            if '/status-pick.yml/dispatches' in endpoint and method == 'POST' and failures['remaining']:
+                failures['remaining'] -= 1
+                self.calls.append((endpoint, method, body))
+                self.assertNotIn('status:claimed', clock.labels(issue))
+                raise clock.APIError('HTTP 500')
+            return original(endpoint, method=method, body=body, **kw)
+
+        with patch.object(clock, 'api', side_effect=failing_dispatch):
+            clock.sweep('o/r', False)
+            writes = [(e, m, b) for e, m, b in self.calls if m != 'GET']
+            self.assertTrue(any(m == 'DELETE' and '/issues/4/labels/status%3Aclaimed' in e for e, m, b in writes))
+            self.assertTrue(any(m == 'POST' and e.endswith('/issues/4/labels') and b == {'labels': ['status:claimed']} for e, m, b in writes))
+            self.assertIn('status:claimed', clock.labels(self.issues[0]))
+
+            # The restored label makes the issue eligible again once it becomes stale.
+            self.issues[0]['updated_at'] = timestamp(1000)
+            self.calls.clear()
+            clock.sweep('o/r', False)
+        writes = [(e, m, b) for e, m, b in self.calls if m != 'GET']
+        self.assertTrue(any(m == 'DELETE' and '/issues/4/labels/status%3Aclaimed' in e for e, m, b in writes))
+        self.assertTrue(any('status-pick.yml/dispatches' in e and b['inputs'] == {'issue': '4'} for e, m, b in writes))
+        self.assertNotIn('status:claimed', clock.labels(self.issues[0]))
+
     def test_absent_workflows_and_dry_run(self):
         self.setup_data()
         self.available.clear()
