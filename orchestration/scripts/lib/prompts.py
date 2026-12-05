@@ -95,7 +95,10 @@ def compose_role_overlay(role: str, repo_root: str | Path | None = None, *, from
         else:
             layer4.append(value)
     else:
-        text = (read(f".github/shipyard/prompts/{role}.md") or "").strip()
+        text = read(f".github/shipyard/prompts/{role}.md")
+        if text is None:
+            text = read(f".shipyard/prompts/{role}.md")
+        text = (text or "").strip()
         if text:
             layer4.append(text)
     section = cfg.get(role, {})
