@@ -214,6 +214,24 @@ class RecoveryTests(unittest.TestCase):
                 runner.main(); self.assert_human(reason)
                 self.pr, self.checks, self.statuses = old_pr, old_checks, old_statuses
 
+    def test_latest_status_per_context(self):
+        self.checks.clear()
+        self.statuses = [{'context': 'CI', 'state': 'success'},
+                         {'context': 'lint', 'state': 'success'},
+                         {'context': 'ci', 'state': 'pending'},
+                         {'context': 'CI', 'state': 'failure'}]
+        runner.main()
+        self.assertTrue(any(p.endswith('/merge') for p, _, _ in self.writes()))
+
+    def test_latest_status_failure_blocks_even_after_old_success(self):
+        for state in ('failure', 'pending'):
+            with self.subTest(state=state):
+                self.calls.clear(); self.pr_reads = 0
+                self.statuses = [{'context': 'ci', 'state': 'success'},
+                                 {'context': 'lint', 'state': state},
+                                 {'context': 'LINT', 'state': 'success'}]
+                runner.main(); self.assert_human('status lint is ' + state)
+
     def test_dispatch_can_run_without_stuck_label(self):
         self.pr['labels'] = []
         with patch.dict(os.environ, {'EVENT_NAME': 'workflow_dispatch'}): runner.main()
