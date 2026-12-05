@@ -41,7 +41,7 @@ compute_tree_hash() {
       [ -f "$uf" ] && printf '%s\t%s\n' "$uf" "$(git hash-object -- "$uf" 2>/dev/null || echo err)"
     done
     [ -f .commit-message ] && cat .commit-message
-  } | shasum -a 256 | awk '{print $1}'
+  } | { if command -v shasum >/dev/null 2>&1; then shasum -a 256; else sha256sum; fi; } | awk '{print $1}'
 }
 
 stamp_file="${RUNNER_TEMP:-}/check-changed-ok.hash"
