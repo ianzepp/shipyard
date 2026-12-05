@@ -36,6 +36,7 @@ TRUSTED_ASSOC = {"OWNER", "MEMBER", "COLLABORATOR"}
 TRUSTED_BOTS = shipyard_config.trusted_bots()
 SKIP_LABELS = shipyard_config.skip_labels()
 HOLD_LABELS = {
+    "needs:auditor",
     "status:parked",
     "status:reject",
     "status:bundled",

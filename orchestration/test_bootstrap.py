@@ -21,7 +21,7 @@ bootstrap = importlib.util.module_from_spec(spec)
 loader.exec_module(bootstrap)
 
 CORE = {
-    "agent.yml", "needs-compact.yml", "needs-cto.yml", "needs-judge.yml",
+    "agent.yml", "needs-auditor.yml", "needs-compact.yml", "needs-cto.yml", "needs-judge.yml",
     "pr-review.yml", "status-claimed.yml", "status-plan.yml", "status-ready.yml",
     "status-reject.yml", "status-triage.yml", "status-stuck.yml",
 }
@@ -49,6 +49,13 @@ class RenderCallersTests(unittest.TestCase):
                         self.assertIsNotNone(permissions)
                         self.assertRegex(permissions.group(1), r"(?m)^  issues: write$")
                         self.assertRegex(permissions.group(1), r"(?m)^  pull-requests: (?:read|write)$")
+
+    def test_auditor_matches_caller_and_ref(self):
+        source = (HERE.parent / ".github/workflows/needs-auditor.yml").read_text()
+        rendered = bootstrap.render_callers('["self-hosted", "shipyard"]', "main", include_ceo=False, include_audit=False)
+        self.assertEqual(rendered["needs-auditor.yml"], source)
+        rendered = bootstrap.render_callers('["runner"]', "release", include_ceo=False, include_audit=False)
+        self.assertIn("shipyard_ref: release", rendered["needs-auditor.yml"])
 
     def test_stuck_caller_matches_checked_in_workflow(self):
         files = bootstrap.render_callers('["self-hosted", "shipyard"]', "main", include_ceo=False, include_audit=False)
@@ -102,6 +109,14 @@ class WriteWorkflowsTests(unittest.TestCase):
 
 
 class LabelsTests(unittest.TestCase):
+    def test_auditor_label(self):
+        with (HERE / "labels.toml").open("rb") as source:
+            labels = tomllib.load(source)["labels"]
+        self.assertEqual([label for label in labels if label["name"] == "needs:auditor"], [{
+            "name": "needs:auditor", "color": "5319e7",
+            "description": "Queued for read-only audit research and report",
+        }])
+
     def test_catalog_fields(self):
         with (HERE / "labels.toml").open("rb") as source:
             labels = tomllib.load(source)["labels"]

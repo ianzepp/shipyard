@@ -1,0 +1,11 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["summary", "audited_scope", "findings_count", "report_markdown"],
+  "properties": {
+    "summary": {"type": "string", "minLength": 1, "description": "One to three sentences summarizing the audit and result."},
+    "audited_scope": {"type": "string", "minLength": 1, "description": "What was inspected."},
+    "findings_count": {"type": "integer", "minimum": 0},
+    "report_markdown": {"type": "string", "minLength": 1, "description": "Evidence-backed report with precise citations, severity and read-only recommendations."}
+  }
+}

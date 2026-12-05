@@ -142,6 +142,11 @@ color = "ededed"
 description = "Tracked here but implemented in another repository"
 
 [[labels]]
+name = "needs:auditor"
+color = "5319e7"
+description = "Queued for read-only audit research and report"
+
+[[labels]]
 name = "needs:cso"
 color = "5319e7"
 description = "Queued for CSO security audit"
