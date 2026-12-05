@@ -217,7 +217,12 @@ def merge_guard(pr, repo, issue, checks, statuses, reviews, comments):
             return f"check {c.get('name')} is {c.get('status')}/{c.get('conclusion')}"
         if c.get('name', '').lower() == 'pr-review' and c.get('conclusion') != 'success':
             return 'pr-review check did not succeed'
+    # The statuses endpoint returns newest first, including across pages.
+    seen_contexts = set()
     for s in statuses:
+        context = (s.get('context') or '').lower()
+        if context in seen_contexts: continue
+        seen_contexts.add(context)
         if s.get('state') != 'success': return f"status {s.get('context')} is {s.get('state')}"
     if not (any(c.get('conclusion') == 'success' for c in relevant) or statuses
             or any(r.get('state') == 'APPROVED' and r.get('commit_id') == sha for r in reviews)):
