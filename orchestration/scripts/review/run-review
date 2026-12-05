@@ -5,6 +5,8 @@
 set -u
 WORK=$(git rev-parse --show-toplevel) || exit 2
 cd "$WORK" || exit 2
+PR_HEAD_SHA=$(git rev-parse -q --verify HEAD^2 || git rev-parse HEAD) || exit 2
+export PR_HEAD_SHA
 TOOLS=${ORG_TOOLS:-$WORK/.github}
 HERE=${REVIEW_TOOLS:-$TOOLS/review}   # main's copy in CI (see the workflow)
 OUT=$RUNNER_TEMP/review-$PR

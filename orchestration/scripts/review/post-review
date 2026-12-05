@@ -15,6 +15,7 @@ no verdict.
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -22,7 +23,8 @@ SEVERITIES = ("blocking", "follow-up")
 
 
 def answer(path):
-    raw = json.load(open(path))
+    with open(path) as inp:
+        raw = json.load(inp)
     data = raw.get("structured_output")
     if data is None:
         text = raw.get("result", "")
@@ -118,6 +120,38 @@ def main():
             else:
                 print(f"::warning::could not file follow-up issue '{f['title']}': {(cr.stderr or cr.stdout).strip()[:200]}")
     if not blocking:
+        head_sha = os.environ.get("PR_HEAD_SHA")
+        if not head_sha:
+            try:
+                result = subprocess.run(["git", "rev-parse", "-q", "--verify", "HEAD^2"], capture_output=True, text=True)
+                if result.returncode != 0 or not result.stdout.strip():
+                    result = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True)
+                head_sha = result.stdout.strip() if result.returncode == 0 else ""
+            except OSError as exc:
+                print(f"::warning::could not resolve reviewed commit: {exc}")
+                head_sha = ""
+        cost = raw.get("total_cost_usd")
+        model = raw.get("model")
+        thinking = raw.get("thinking") or "default"
+        lines = []
+        if model:
+            lines.extend([f"_Reviewer: `{model}` (`{thinking}`)_", ""])
+        lines.extend([f"**PR review: approved at `{head_sha[:10]}`** — no blocking findings.",
+                      "", data["summary"].strip(), "",
+                      f"<sub>PR review (read-only) · [run]({run_url})"
+                      + (f" · ${cost:.2f}" if isinstance(cost, (int, float)) else "") + "</sub>"])
+        review = {"event": "COMMENT", "body": "\n".join(lines)}
+        if re.fullmatch(r"[0-9a-fA-F]{40}", head_sha):
+            review["commit_id"] = head_sha
+        try:
+            r = gh_api(f"repos/{repo}/pulls/{pr}/reviews", review)
+            if r.returncode != 0 and "commit_id" in review and "422" in (r.stderr + r.stdout):
+                review = {k: v for k, v in review.items() if k != "commit_id"}
+                r = gh_api(f"repos/{repo}/pulls/{pr}/reviews", review)
+            if r.returncode != 0:
+                print(f"::warning::could not post clean review: {(r.stderr or r.stdout).strip()[:800]}")
+        except OSError as exc:
+            print(f"::warning::could not post clean review: {exc}")
         print(verdict)
         print(data["summary"].strip())
     else:
