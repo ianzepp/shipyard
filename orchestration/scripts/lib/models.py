@@ -80,6 +80,8 @@ _LEGACY = {
     "deepseek-flash": ("deepseek", "deepseek", "deepseek-flash", "high", 30, "t2"),
     "glm-5.3": ("zai", "zai", "glm-5.3", "high", 45, "t1"),
     "glm-5.3-flash": ("zai", "zai", "glm-5.3-flash", "max", 30, "t2"),
+    "qwen4-35b-a3b": ("pepper", "pepper", "qwen4-35b-a3b", "low", 30, "t3"),
+    "sol": ("codex", "codex", "gpt-6.2-sol", "medium", 40, "t0"),
     "terra": ("codex", "codex", "gpt-6.1-terra", "medium", 30, "t1"),
     "luna": ("codex", "codex", "gpt-6-luna", "xhigh", 30, "t2"),
     "luna-go": ("opencode-go", "opencode-go-luna", "gpt-6-luna", "xhigh", 30, "t2"),

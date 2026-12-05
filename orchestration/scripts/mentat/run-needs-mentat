@@ -1,0 +1,360 @@
+#!/usr/bin/env python3
+"""run-needs-mentat: event-driven T0++ Mentat deep technical analysis runner.
+
+Triggered when `needs:mentat` is applied to an open issue (or via workflow_dispatch).
+Reserved for genuinely hard architectural, algorithmic, soundness, or cross-subsystem problems
+warranting a frontier T0++ model (e.g. `codex/gpt-6.2-astra`).
+
+Reads the issue, trusted comments (paginated), up to 5 trusted referenced `#N` issues, and the
+checked-out repository at `main` via `pi-json --role mentat --raw`, posts a structured
+`<!-- mentat-analysis -->` comment, clears `needs:mentat`, and applies the
+`<!-- mentat-outcome: ... -->` transition:
+  - `memo` (default): leave stage labels untouched (safe for epics, language specs, research issues)
+  - `ready`: route to `status:ready` (preserving `status:auto`)
+  - `plan`: route to `status:plan` (triggers spec planning/splitting)
+  - `triage`: route to `status:triage`
+  - `needs-human`: park with `status:parked` + `needs:human` (dropping `status:auto`)
+
+On `epic`, `mentat-report`, `other-repo`, or unruled gate-label (e.g. `language`) issues,
+work-routing outcomes (`ready`/`plan`/`triage`) safely fall back to `memo`.
+
+Env: REPO, ISSUE, GH_TOKEN, RUN_ID, RUN_URL, ORG_TOOLS, optional ACTOR, MODELS_TOML.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+from urllib.parse import quote
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import config as shipyard_config
+import gh_tokens
+import prompts
+
+GATE_LABEL, GATE_RULED_LABEL = shipyard_config.gate_labels()
+GATE_LABEL = GATE_LABEL or "language"
+GATE_RULED_LABEL = GATE_RULED_LABEL or f"{GATE_LABEL}:ruled"
+
+REPO = os.environ.get("REPO", "")
+ISSUE = int(os.environ.get("ISSUE") or "0")
+ACTOR = os.environ.get("ACTOR", "")
+EVENT_NAME = os.environ.get("EVENT_NAME", "issues")
+RUN_ID = os.environ.get("RUN_ID", "0")
+RUN_URL = os.environ.get("RUN_URL", "")
+ORG_TOOLS = Path(os.environ.get("ORG_TOOLS") or Path(__file__).resolve().parents[1])
+MODELS_TOML = shipyard_config.resolve_models_toml()
+LABEL = "needs:mentat"
+TRUSTED_ASSOC = {"OWNER", "MEMBER", "COLLABORATOR"}
+TRUSTED_BOTS = shipyard_config.trusted_bots()
+# Mentat intentionally allows running on `epic`, `language`, and `mentat-report` issues,
+# while still skipping automated tracking/release report issues from other subsystems.
+NON_MENTAT_SKIP_LABELS = shipyard_config.skip_labels() - {
+    LABEL, "mentat-report", "epic", "other-repo", GATE_LABEL,
+}
+VALID_OUTCOMES = {"memo", "ready", "plan", "triage", "needs-human"}
+_PERM_CACHE: dict[str, bool] = {}
+_REPO_PUBLIC_CACHE: bool | None = None
+
+
+def gh(*args: str, check: bool = True) -> str:
+    return gh_tokens.run_gh(args, timeout=90, check=check)
+
+
+def gh_json(*args: str, check: bool = True):
+    out = gh(*args, check=check)
+    if not out.strip():
+        return None
+    return json.loads(out)
+
+
+def repo_is_public() -> bool:
+    global _REPO_PUBLIC_CACHE
+    if _REPO_PUBLIC_CACHE is None:
+        info = gh_json("api", f"repos/{REPO}", check=False)
+        _REPO_PUBLIC_CACHE = not bool(info.get("private")) if isinstance(info, dict) else True
+    return _REPO_PUBLIC_CACHE
+
+
+def has_write_access(login: str) -> bool:
+    if not login:
+        return False
+    if login in TRUSTED_BOTS:
+        return True
+    if login not in _PERM_CACHE:
+        resp = gh_json("api", f"repos/{REPO}/collaborators/{quote(login, safe='')}/permission", check=False) or {}
+        _PERM_CACHE[login] = resp.get("permission", "") in ("admin", "maintain", "write")
+    return _PERM_CACHE[login]
+
+
+def is_trusted(item: dict) -> bool:
+    if item.get("author_association") in TRUSTED_ASSOC:
+        return True
+    login = (item.get("user") or {}).get("login") or ""
+    return has_write_access(login)
+
+
+def flow_enabled(name: str = "needs_mentat") -> bool:
+    try:
+        cfg = tomllib.loads(MODELS_TOML.read_text(encoding="utf-8"))
+        return bool((cfg.get("flows") or {}).get(name, True))
+    except OSError:
+        return True
+
+
+def add_labels(names: list[str], existing: set[str]) -> None:
+    to_add = [lb for lb in names if lb not in existing]
+    if not to_add:
+        return
+    cmd = ["api", f"repos/{REPO}/issues/{ISSUE}/labels"]
+    for lb in to_add:
+        cmd.extend(["-f", f"labels[]={lb}"])
+    gh(*cmd)
+
+
+def delete_label(lb: str) -> None:
+    proc = subprocess.run(
+        [gh_tokens.shipyard_cli(), "api", "-X", "DELETE", f"repos/{REPO}/issues/{ISSUE}/labels/{quote(lb, safe='')}"],
+        capture_output=True, text=True, timeout=90,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout).strip()
+        if "404" in err or "Not Found" in err:
+            return
+        raise RuntimeError(f"DELETE label {lb}: {err[:300]}")
+
+
+def trigger_label(lb: str, existing: set[str]) -> None:
+    """Apply a workflow-triggering label, re-applying it if already present so GitHub emits `labeled`."""
+    if lb in existing:
+        delete_label(lb)
+    for attempt in (1, 2):
+        try:
+            gh("api", f"repos/{REPO}/issues/{ISSUE}/labels", "-f", f"labels[]={lb}")
+            return
+        except RuntimeError:
+            if attempt == 2:
+                raise
+
+
+def remove_labels(names: tuple[str, ...], existing: set[str]) -> None:
+    for lb in names:
+        if lb in existing:
+            delete_label(lb)
+
+
+def parse_mentat_outcome(text: str) -> str:
+    """Extract the final `<!-- mentat-outcome: <outcome> -->` tag, defaulting to `memo`."""
+    matches = re.findall(r"<!--\s*mentat-outcome:\s*([a-z-]+)\s*-->", text or "", flags=re.I)
+    for m in reversed(matches):
+        val = m.lower()
+        if val in VALID_OUTCOMES:
+            return val
+    return "memo"
+
+
+def is_work_gated(labels: set[str]) -> bool:
+    """True when an issue should stay memo-only (epics, reports, unruled gate-label specs, other-repo)."""
+    if labels & {"epic", "other-repo", "mentat-report"}:
+        return True
+    if GATE_LABEL in labels and GATE_RULED_LABEL not in labels:
+        return True
+    return False
+
+
+def effective_outcome(outcome: str, existing_labels: set[str]) -> str:
+    if outcome in ("ready", "plan", "triage") and is_work_gated(existing_labels):
+        return "memo"
+    return outcome
+
+
+def fetch_referenced_issues(text: str, self_issue: int, *, public_repo: bool, limit: int = 5) -> str:
+    refs: list[int] = []
+    for m in re.finditer(r"(?<![A-Za-z0-9/])#(\d{1,6})\b", text or ""):
+        num = int(m.group(1))
+        if num != self_issue and num not in refs:
+            refs.append(num)
+            if len(refs) >= limit:
+                break
+    chunks: list[str] = []
+    for num in refs:
+        data = gh_json("api", f"repos/{REPO}/issues/{num}", check=False)
+        if not isinstance(data, dict) or not data.get("number"):
+            continue
+        if public_repo and not is_trusted(data):
+            continue
+        kind = "PR" if data.get("pull_request") else "Issue"
+        lbls = ", ".join(l["name"] for l in (data.get("labels") or []))
+        body_excerpt = (data.get("body") or "").strip()[:1200]
+        chunks.append(
+            f"### {kind} #{num} [{data.get('state', '?')}] ({lbls})\n"
+            f"**{data.get('title', '')}**\n\n{body_excerpt}"
+        )
+    return "\n\n".join(chunks)
+
+
+def apply_labels(outcome: str, existing: set[str]) -> str:
+    final = effective_outcome(outcome, existing)
+    if final == "memo":
+        remove_labels((LABEL,), existing)
+        return "memo"
+    if final == "ready":
+        remove_labels(
+            (LABEL, "status:pick", "status:claimed", "status:reject", "status:parked",
+             "status:triage", "status:plan", "status:plan-review", "needs:human", "needs-human", "blocked-on"),
+            existing,
+        )
+        trigger_label("status:ready", existing)
+        return "status:ready"
+    if final == "plan":
+        remove_labels(
+            (LABEL, "status:pick", "status:claimed", "status:reject", "status:parked",
+             "status:triage", "status:ready", "status:plan-review", "needs:human", "needs-human", "blocked-on"),
+            existing,
+        )
+        trigger_label("status:plan", existing)
+        return "status:plan"
+    if final == "triage":
+        remove_labels(
+            (LABEL, "status:pick", "status:claimed", "status:reject", "status:parked",
+             "status:ready", "status:plan", "status:plan-review", "needs:human", "needs-human"),
+            existing,
+        )
+        trigger_label("status:triage", existing)
+        return "status:triage"
+    # needs-human
+    remove_labels(
+        (LABEL, "status:auto", "status:ready", "status:pick", "status:claimed", "status:reject",
+         "status:triage", "status:plan", "status:plan-review"),
+        existing,
+    )
+    add_labels(["status:parked", "needs:human"], existing)
+    return "status:parked+needs:human"
+
+
+def main() -> int:
+    if not ISSUE:
+        print("skip: ISSUE not provided")
+        return 0
+    if EVENT_NAME == "issues" and not flow_enabled("needs_mentat"):
+        print("skip: flows.needs_mentat is paused in models.toml")
+        return 0
+    if ACTOR and not has_write_access(ACTOR):
+        print(f"skip: untrusted actor {ACTOR!r}")
+        return 0
+
+    iss = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
+    if not iss or iss.get("state") != "open" or iss.get("pull_request"):
+        print(f"skip: {REPO}#{ISSUE} is closed or a PR")
+        return 0
+    public_repo = repo_is_public()
+    if public_repo and not is_trusted(iss):
+        print(f"skip: {REPO}#{ISSUE} author is untrusted on public repo")
+        return 0
+    labels = {lb["name"] for lb in (iss.get("labels") or [])}
+    if EVENT_NAME == "issues" and LABEL not in labels:
+        print(f"skip: {LABEL} no longer present on {REPO}#{ISSUE}")
+        return 0
+    if labels & NON_MENTAT_SKIP_LABELS:
+        print(f"skip: {REPO}#{ISSUE} carries non-mentat tracking label ({sorted(labels & NON_MENTAT_SKIP_LABELS)})")
+        return 0
+
+    pages_raw = gh_json("api", "--paginate", "--slurp", f"repos/{REPO}/issues/{ISSUE}/comments?per_page=100") or []
+    comments_raw = [c for pg in pages_raw for c in (pg if isinstance(pg, list) else [pg]) if isinstance(c, dict)]
+    trusted_comments = [c for c in comments_raw if is_trusted(c)]
+    comments_text = "\n\n---\n\n".join(
+        f"**{(c.get('user') or {}).get('login', '?')}** ({c.get('created_at', '')}):\n{(c.get('body') or '')[:3000]}"
+        for c in trusted_comments[-15:]
+    )
+    ref_context = fetch_referenced_issues(
+        (iss.get("body") or "") + "\n" + comments_text, ISSUE, public_repo=public_repo, limit=5
+    )
+
+    sha_main = subprocess.check_output(["git", "rev-parse", "--short=10", "HEAD"], text=True).strip()
+    labels_s = ", ".join(sorted(labels)) or "(none)"
+
+    with tempfile.TemporaryDirectory(prefix="mentat-", dir=os.environ.get("RUNNER_TEMP") or None) as td:
+        tdir = Path(td)
+        prompt = f"""You are the **T0++ Mentat** — a deep, first-principles systems and compiler architect invoked specifically for the hardest technical problems on `{REPO}` issue #{ISSUE}: **{iss.get('title', '')}**.
+
+# Read-only workspace (your current working directory)
+You have read-only tools (`read`, `grep`, `find`, `ls`) in `{REPO}` checked out at `main` (`{sha_main}`).
+Current issue labels: `{labels_s}`.
+
+**CRITICAL:** Verify every assumption directly in the real source files and tests (`path:line`). Do NOT speculate when you can inspect the code. Prioritize depth, exact invariants, and crisp decomposition over length.
+
+# Your mandate
+Provide a binding, first-principles technical analysis with these sections:
+1. **## Root Cause & First-Principles Analysis** — Exact mechanism, invariants, and code paths (`path:line`).
+2. **## Recommended Design & Tradeoffs** — One clear recommended approach, why it beats alternatives, and what NOT to do.
+3. **## Execution & Decomposition Plan** — Concrete step-by-step plan. Explicitly state whether this is small enough for a single `t1`/`t0` PR or should be split into smaller independent leaf issues (and list the exact leaf slices if splitting is better).
+4. **## Risks & Invariants to Preserve** — Failure modes, subtle edge cases, and required verification tests.
+
+End on the final line with EXACTLY ONE machine-readable tag:
+- `<!-- mentat-outcome: memo -->` — Default: post this analysis without changing the issue's workflow stage (use for epics, unruled `{GATE_LABEL}` specs, or operator consultations).
+- `<!-- mentat-outcome: ready -->` — Issue is now concrete, bounded, and ready for implementation with your analysis above.
+- `<!-- mentat-outcome: plan -->` — Issue should go through `status:plan` (e.g., to split into the leaf slices you specified).
+- `<!-- mentat-outcome: triage -->` — Issue should be re-routed by triage with your findings.
+- `<!-- mentat-outcome: needs-human -->` — Irreducible product/language/policy tradeoff requiring an operator ruling.
+
+# Issue #{ISSUE} Description
+{(iss.get('body') or '')[:8000]}
+
+# Trusted Issue Comments (latest 15)
+{comments_text[:18000] or '(none)'}
+
+# Referenced Issues / PRs
+{ref_context[:8000] or '(none)'}
+"""
+        prompt_path = tdir / "prompt.md"
+        out_path = tdir / "analysis.md"
+        prompt_path.write_text(prompt + "\n\n" + prompts.compose_role_overlay("mentat"), encoding="utf-8")
+
+        pi_json = ORG_TOOLS / "agent" / "pi-json"
+        llm_env = gh_tokens.scrub_env()
+        proc = subprocess.run(
+            ["python3", str(pi_json), "--max-seconds", "1800", "--role", "mentat", "--raw", str(prompt_path), str(out_path)],
+            capture_output=True, text=True, env=llm_env,
+        )
+        if proc.stderr:
+            print(proc.stderr[-1000:], file=sys.stderr)
+        if proc.returncode != 0 or not out_path.exists() or len(out_path.read_text(encoding="utf-8").strip()) < 100:
+            err = (proc.stderr or proc.stdout or "").strip()[-800:]
+            print(f"::error title=Needs Mentat failed::{err}", file=sys.stderr)
+            return 2
+
+        fresh_iss = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
+        fresh_labels = {lb["name"] for lb in (fresh_iss.get("labels") or [])}
+        if fresh_iss.get("state") != "open":
+            print(f"skipping post-mentat mutation on {REPO}#{ISSUE}: issue is now {fresh_iss.get('state')}")
+            return 0
+        if EVENT_NAME == "issues" and LABEL not in fresh_labels:
+            print(f"skipping post-mentat mutation on {REPO}#{ISSUE}: {LABEL} was removed while running")
+            return 0
+
+        analysis = out_path.read_text(encoding="utf-8").strip()
+        outcome = parse_mentat_outcome(analysis)
+        if len(analysis) > 60000:
+            analysis = analysis[:59800] + f"\n\n[...truncated]\n<!-- mentat-outcome: {outcome} -->"
+        body = (
+            f"<!-- mentat-analysis issue:{ISSUE} sha:{sha_main} -->\n"
+            f"_Mentat (`main` `{sha_main}` · [run]({RUN_URL}))_\n\n"
+            f"{analysis}\n"
+        )
+        gh("api", f"repos/{REPO}/issues/{ISSUE}/comments", "-f", f"body={body}")
+        applied = apply_labels(outcome, fresh_labels)
+        summary = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary:
+            with open(summary, "a", encoding="utf-8") as sf:
+                sf.write(f"**Needs Mentat #{ISSUE}:** `{applied}`\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -107,6 +107,16 @@ color = "5319e7"
 description = "Queued for CTO technical ruling"
 
 [[labels]]
+name = "needs:mentat"
+color = "3b1e8c"
+description = "Queued for T0++ Mentat deep architectural or hardest-problem analysis"
+
+[[labels]]
+name = "mentat-report"
+color = "c5def5"
+description = "Mentat deep technical analysis report or memo"
+
+[[labels]]
 name = "needs:judge"
 color = "5319e7"
 description = "Queued for T0 Judge review-dispute adjudication"

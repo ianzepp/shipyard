@@ -68,13 +68,14 @@ ACTIVE_WORKFLOW_LABELS = {
     "status:plan",
     "needs:cto",
     "needs:judge",
+    "needs:mentat",
     "needs:cuda",
     "needs:metal",
 }
 CLOSE_DROP_LABELS = (
     LABEL, "status:pick", "status:ready", "status:auto", "status:claimed", "status:triage",
     "status:plan", "status:plan-review", "status:parked", "status:reject",
-    "needs:cto", "needs:judge", "needs:metal", "needs:cuda", "needs:human", "needs-human",
+    "needs:cto", "needs:judge", "needs:mentat", "needs:metal", "needs:cuda", "needs:human", "needs-human",
 )
 _PERM_CACHE: dict[str, bool] = {}
 
