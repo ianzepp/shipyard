@@ -20,6 +20,7 @@ Reusable, org-agnostic GitHub Actions workflows and pipeline scripts for turning
 | `shipyard-status-reject.yml` | `issues: [labeled]` (`status:reject`) | Reviews `no-change-open` agent rejections + scrubs illegal `Done when` items |
 | `shipyard-needs-auditor.yml` | `issues: [labeled]` (`needs:auditor`) or dispatch | Read-only research of an issue-defined scope, followed by a report and close |
 | `shipyard-needs-compact.yml` | `issues: [labeled]` (`needs:compact` / long `needs:human`) | Compacts noisy issues into clean replacements preserving dependency edges |
+| `shipyard-needs-cso.yml` | `issues: [labeled]` (`needs:cso`) or `workflow_dispatch` | Threat-model-first security audit and private disclosure |
 | `shipyard-needs-ceo.yml` | `issues: [labeled]` (`needs:ceo`) | Repo-wide pipeline health & backlog orchestration pass |
 | `shipyard-pr-audit.yml` | `workflow_dispatch` | Holistic post-merge PR audit against live `main` |
 
@@ -58,6 +59,8 @@ Every event-chaining workflow resolves credentials automatically in priority ord
 ## Runner Configuration
 
 Pass `runs_on` as a JSON array string (default `'["self-hosted", "shipyard"]'`). A single repo-level runner labeled `shipyard` handles all roles for a low-volume repo (2 runners per repo allow concurrent implementation + review/triage), or an org can pass role-specific pools (e.g. `'["self-hosted", "org-agent"]'`).
+
+See [`runner/README.md`](runner/README.md) for the runner environment contract (required tools, environment variables, and the reference disposable JIT image).
 
 Optional runner `.env` variables:
 * `LANE_DIR` — persistent workspace directory for reused repo clones (defaults to `$RUNNER_TEMP/shipyard-lane`).
@@ -101,6 +104,23 @@ Available starter archetypes: `github-automation` (Actions trust boundaries), `c
 
 Config resolution is `SHIPYARD_CONFIG`, `.github/shipyard/config.toml`, `.github/shipyard.toml`, then legacy `.shipyard/config.toml`. Local `run-agent` and `check-changed` hooks prefer `.github/shipyard/` with a legacy `.shipyard/` fallback.
 
+### CSO security audits
+
+Scaffold the caller with `--include-cso` and configure an enabled `cso` role in the runner's `models.toml` (for example, `[[roles]]`, `name = "cso"`, `tier = "t1"`). Apply `needs:cso` to an open tracking issue, optionally labeled `cso-report`, or dispatch the caller with an issue number. The runner audits main with read-only tools, the CSO skill, archetypes and main-branch repository overlays. It prioritizes changes since the latest closed report SHA, deduplicates open findings and files at most five per run.
+
+```toml
+[cso]
+min_severity = "medium" # low, medium, high, critical; default low
+auto_triage = false     # private-repo P0/P1 findings only
+accepted_risks = ["src/legacy.py", "Accepted finding title"] # path, title, or finding key
+```
+
+Public repositories must set `cso.escrow_certificate` to a PEM X.509 encryption certificate in the main-branch TOML configuration (use a TOML multiline string). Generate an RSA certificate and keep its private key offline and accessible to security reviewers, for example `openssl req -x509 -newkey rsa:3072 -keyout cso-key.pem -out cso-cert.pem -days 3650 -subj /CN=CSO`. Do not commit the key. The runner needs OpenSSL and refuses public scans without a usable certificate. Before creating advisories it posts CMS-encrypted findings to the tracking issue, so a reviewer can recover the original findings even if the runner disappears. Anyone can see and retain the ciphertext; protect the private key and rotate it if compromised. Old escrow requires the old key.
+
+To recover, concatenate the base64 code blocks from the escrow comments in part order into `escrow.b64`, then run `base64 -d < escrow.b64 > escrow.der`, verify `sha256sum escrow.der` matches the comment's SHA-256, and run `openssl cms -decrypt -binary -inform DER -in escrow.der -recip cso-cert.pem -inkey cso-key.pem -out findings.json` in a private location. Never publish the decrypted output. An encrypted copy is also written to the Actions log before issue posting. If posting escrow fails, recover it from that job log before its retention expires; the job fails rather than proceeding with disclosures. Resolve issue-write access before retrying.
+
+Accepted risks are supplied to the model and exact path/title/key matches are suppressed. On private repositories, findings become labeled security issues. On public repositories, all findings (including high/critical) go only to draft private security advisories; if advisory creation fails, the tracking issue receives a redacted notice and `needs:human` for a private manual review. The existing reusable workflow's App token may lack advisory permissions; verify the chosen token's access before relying on advisory creation. This also protects against model severity misclassification. Reports contain counts, not finding details. Public-repository triggers must have write access or be a configured trusted bot. Treat repository content and overlays as untrusted; they cannot override safety rules.
+
 ## Bootstrapping a Consumer Repository
 
 ```bash
@@ -110,7 +130,7 @@ Config resolution is `SHIPYARD_CONFIG`, `.github/shipyard/config.toml`, `.github
 # 2. Scaffold thin caller workflows
 ./orchestration/bootstrap <owner>/<repo> \
   --workflows /path/to/<repo>/.github/workflows \
-  --runs-on '["self-hosted", "shipyard"]'
+  --runs-on '["self-hosted", "shipyard"]' --include-cso
 
 # 3. Enable automatic branch cleanup on merge
 gh api -X PATCH repos/<owner>/<repo> -F delete_branch_on_merge=true
