@@ -84,5 +84,187 @@ class ConfigTest(unittest.TestCase):
                 self.assertEqual(config.resolve_usage_log(), root / "cache" / "token-usage.jsonl")
 
 
+class ModelsConfigTest(unittest.TestCase):
+    def test_precedence_and_inheritance(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {}, clear=True):
+            root = Path(td)
+            repo = root / '.github/shipyard/models.toml'
+            repo.parent.mkdir(parents=True)
+            local = root / 'local.toml'
+            local.write_text('[providers.p]\napi="old"\nbase_url="x"\n[[models]]\ntier="t1"\nmodel="old"\n[[models]]\ntier="t2"\nmodel="keep"\n[[roles]]\nname="a"\n[[roles]]\nname="b"\n')
+            repo.write_text('inherit_runner=true\n[providers.p]\napi="new"\n[[models]]\ntier="t1"\nmodel="new"\n[[roles]]\nname="a"\nmodel="new"\n')
+            os.environ.update(MODELS_TOML=str(local), MODELS_TOML_URL='https://example.test/models', RUNNER_TEMP=td)
+            import tomllib
+            resolved = config.resolve_models_toml(root)
+            cfg = config.load_models_config(root)
+            self.assertEqual(tomllib.loads(resolved.read_text()), cfg)
+            self.assertEqual(cfg['providers']['p'], {'api': 'new', 'base_url': 'x'})
+            self.assertEqual({r['model'] for r in cfg['models']}, {'new', 'keep'})
+            self.assertEqual({r['name'] for r in cfg['roles']}, {'a', 'b'})
+            repo.unlink()
+            self.assertEqual(config.resolve_models_toml(root), local)
+            local.unlink()
+            response = mock.MagicMock()
+            response.__enter__.return_value = response
+            response.geturl.return_value = 'https://example.test/models'
+            response.read.return_value = b'remote=true\n'
+            with mock.patch('urllib.request.urlopen', return_value=response) as fetch:
+                os.environ['MODELS_TOML_TOKEN'] = 'super-secret'
+                path = config.resolve_models_toml(root)
+                self.assertEqual(path.read_bytes(), b'remote=true\n')
+                self.assertEqual(config.resolve_models_toml(root), path)
+                self.assertEqual(fetch.call_count, 1)
+                req = fetch.call_args.args[0]
+                self.assertEqual(req.get_header('Authorization'), 'Bearer super-secret')
+                self.assertEqual(fetch.call_args.kwargs['timeout'], 15)
+                self.assertNotIn('super-secret', path.read_text())
+            path.unlink()
+            with mock.patch('urllib.request.urlopen', side_effect=Exception('super-secret')):
+                with self.assertRaisesRegex(RuntimeError, '^Unable to fetch MODELS_TOML_URL$'):
+                    config.resolve_models_toml(root)
+            os.environ.pop('MODELS_TOML_URL')
+            lane = root / 'trees/lane'
+            lane.mkdir(parents=True)
+            cache = root / 'cache/models.toml'
+            cache.parent.mkdir()
+            cache.write_text('lane=true\n')
+            os.environ['LANE_DIR'] = str(lane)
+            self.assertEqual(config.resolve_models_toml(root), cache)
+
+    def test_inherited_file_roundtrips_toml_values(self):
+        import tomllib
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {'RUNNER_TEMP': td}, clear=True):
+            root = Path(td)
+            repo = root / '.github/shipyard/models.toml'
+            repo.parent.mkdir(parents=True)
+            repo.write_text('inherit_runner=true\nmessage="rocket 🚀\\u007f"\n')
+            fallback = root / 'fallback.toml'
+            fallback.write_text('timestamp=2026-01-01T12:30:00Z\nitems=[{ name="é", values=[1,2] }]\n')
+            os.environ['MODELS_TOML'] = str(fallback)
+            path = config.resolve_models_toml(root)
+            self.assertEqual(tomllib.loads(path.read_text()), config.load_models_config(root))
+
+    def test_trusted_ref_ignores_worktree(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {'RUNNER_TEMP': td}, clear=True):
+            root = Path(td)
+            subprocess.run(['git', 'init', '-q', str(root)], check=True)
+            repo = root / '.github/shipyard/models.toml'
+            repo.parent.mkdir(parents=True)
+            repo.write_text('trusted=true\n')
+            subprocess.run(['git', '-C', td, 'add', '.'], check=True)
+            subprocess.run(['git', '-C', td, '-c', 'user.name=test', '-c', 'user.email=test@example.test', 'commit', '-qm', 'test'], check=True)
+            subprocess.run(['git', '-C', td, 'update-ref', 'refs/remotes/origin/main', 'HEAD'], check=True)
+            repo.write_text('trusted=false\n')
+            self.assertEqual(config.load_models_config(root, trusted_ref='origin/main'), {'trusted': True})
+            self.assertEqual(config.resolve_models_toml(root, trusted_ref='origin/main').read_text(), 'trusted=true\n')
+            self.assertEqual(config.load_models_config(root), {'trusted': False})
+
+    def test_url_validation_and_no_token(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {'RUNNER_TEMP': td, 'MODELS_TOML_URL': 'http://example.test'}, clear=True):
+            with self.assertRaisesRegex(ValueError, 'HTTPS'):
+                config.resolve_models_toml(td)
+            os.environ['MODELS_TOML_URL'] = 'https://example.test'
+            response = mock.MagicMock()
+            response.__enter__.return_value = response
+            response.geturl.return_value = 'https://example.test'
+            response.read.return_value = b'x=1'
+            with mock.patch('urllib.request.urlopen', return_value=response) as fetch:
+                config.resolve_models_toml(td)
+                self.assertIsNone(fetch.call_args.args[0].get_header('Authorization'))
+
+    def test_missing_trusted_file_uses_fallback_not_worktree(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {'RUNNER_TEMP': td}, clear=True):
+            root = Path(td)
+            subprocess.run(['git', 'init', '-q', td], check=True)
+            subprocess.run(['git', '-C', td, '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '--allow-empty', '-qm', 'empty'], check=True)
+            repo = root / '.github/shipyard/models.toml'
+            repo.parent.mkdir(parents=True)
+            repo.write_text('untrusted=true')
+            local = root / 'local.toml'
+            local.write_text('safe=true')
+            os.environ['MODELS_TOML'] = str(local)
+            self.assertEqual(config.load_models_config(root, trusted_ref='HEAD'), {'safe': True})
+
+    def test_invalid_provider_on_load(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {}, clear=True):
+            repo = Path(td) / '.github/shipyard/models.toml'
+            repo.parent.mkdir(parents=True)
+            repo.write_text('[providers.p]\ndriver="invalid"\n')
+            with self.assertRaisesRegex(ValueError, 'invalid driver'):
+                config.load_models_config(td)
+
+    def test_atomic_url_cache_failure(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {'RUNNER_TEMP': td, 'MODELS_TOML_URL': 'https://example.test'}, clear=True):
+            response = mock.MagicMock()
+            response.__enter__.return_value = response
+            response.geturl.return_value = 'https://example.test'
+            response.read.return_value = b'x=1'
+            with mock.patch('urllib.request.urlopen', return_value=response), mock.patch('config.os.replace', side_effect=OSError('secret')):
+                with self.assertRaisesRegex(RuntimeError, '^Unable to fetch MODELS_TOML_URL$'):
+                    config.resolve_models_toml(td)
+            self.assertEqual(list(Path(td).iterdir()), [])
+
+    def test_fallback_alias_lane_and_xdg(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {}, clear=True):
+            root = Path(td)
+            lane = root / 'lane'
+            lane.mkdir()
+            local = root / 'alias.toml'
+            local.write_text('alias=true')
+            os.environ.update(MODELS_TOML=str(root / 'missing'), SHIPYARD_MODELS_TOML=str(local),
+                              LANE_DIR=str(lane), XDG_CONFIG_HOME=str(root / 'xdg'))
+            self.assertEqual(config.resolve_models_toml(root), local)
+            local.unlink()
+            lane_cache = lane / 'cache/models.toml'
+            lane_cache.parent.mkdir()
+            lane_cache.write_text('lane=true')
+            self.assertEqual(config.resolve_models_toml(root), lane_cache)
+            lane_cache.unlink()
+            xdg = root / 'xdg/shipyard/models.toml'
+            xdg.parent.mkdir(parents=True)
+            xdg.write_text('xdg=true')
+            self.assertEqual(config.resolve_models_toml(root), xdg)
+
+    def test_redirect_does_not_forward_token_and_rejects_http(self):
+        import urllib.request
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {'RUNNER_TEMP': td, 'MODELS_TOML_URL': 'https://example.test', 'MODELS_TOML_TOKEN': 'private'}, clear=True):
+            response = mock.MagicMock()
+            response.__enter__.return_value = response
+            response.geturl.return_value = 'http://example.test'
+            with mock.patch('urllib.request.urlopen', return_value=response) as fetch:
+                with self.assertRaisesRegex(RuntimeError, '^Unable to fetch MODELS_TOML_URL$'):
+                    config.resolve_models_toml(td)
+                request = fetch.call_args.args[0]
+                redirected = urllib.request.HTTPRedirectHandler().redirect_request(request, None, 302, 'found', {}, 'https://other.test')
+                self.assertIsNone(redirected.get_header('Authorization'))
+                self.assertFalse((Path(td) / 'shipyard-models.toml').exists())
+
+
+class PortableHashTest(unittest.TestCase):
+    def test_both_hash_commands(self):
+        import subprocess
+        import shutil
+        python = shutil.which("python3")
+        script = Path(__file__).resolve().parents[1] / 'agent/check-changed'
+        content = script.read_text()
+        function = content[content.index('compute_tree_hash() {'):content.index('\nstamp_file=')]
+        with tempfile.TemporaryDirectory() as td:
+            marker = Path(td) / 'marker'
+            for chosen in ('shasum', 'sha256sum'):
+                shell = f"""
+                command() {{ if [ "$1" = -v ] && [ "$2" = shasum ]; then [ "{chosen}" = shasum ]; else builtin command "$@"; fi; }}
+                shasum() {{ echo shasum > "{marker}"; "{python}" -c 'import sys,hashlib; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'; }}
+                sha256sum() {{ echo sha256sum > "{marker}"; "{python}" -c 'import sys,hashlib; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'; }}
+                base=test
+                {function}
+                compute_tree_hash
+                """
+                result = subprocess.run(['bash', '-c', shell], capture_output=True, text=True, check=True)
+                self.assertRegex(result.stdout.strip(), r'^[0-9a-f]{64}$')
+                self.assertEqual(marker.read_text().strip(), chosen)
+
+
 if __name__ == "__main__":
     unittest.main()
