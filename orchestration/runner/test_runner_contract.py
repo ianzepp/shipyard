@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -58,6 +59,21 @@ class ImageContractTest(unittest.TestCase):
         self.assertIn("actions-runner-linux-", text)
         self.assertRegex(text, r"(?m)^USER runner$")
         self.assertIn('ENTRYPOINT ["/usr/local/bin/shipyard-runner-entrypoint"]', text)
+
+    def test_documented_lane_initialization_precedes_runner(self) -> None:
+        text = README.read_text(encoding="utf-8")
+        section = text.split("## Disposable JIT mode", 1)[1].split("## Required environment", 1)[0]
+        blocks = re.findall(r"```bash\n(.*?)\n```", section, re.DOTALL)
+        init = [shlex.split(line.replace("\\\n", " ")) for line in blocks[0].splitlines()
+                if line.startswith("docker volume create")]
+        self.assertEqual(init, [["docker", "volume", "create", "shipyard-lane"]])
+        command = shlex.split(blocks[0].split("\n", 1)[1].replace("\\\n", " "))
+        self.assertEqual(command, ["docker", "run", "--rm", "--user", "0", "--entrypoint", "chown",
+                                   "-v", "shipyard-lane:/lane", "shipyard-runner:local",
+                                   "1000:1000", "/lane"])
+        self.assertIn("-v shipyard-lane:/lane", blocks[1])
+        self.assertIn("-e LANE_DIR=/lane", blocks[1])
+        self.assertRegex(DOCKERFILE.read_text(encoding="utf-8"), r"useradd .*--uid 1000 .* runner")
 
     def test_documentation_names_the_contract(self) -> None:
         text = README.read_text(encoding="utf-8")
