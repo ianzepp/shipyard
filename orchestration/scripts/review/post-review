@@ -23,7 +23,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import gh_tokens
 
-SEVERITIES = ("blocking", "follow-up")
+SEVERITIES = ("blocking", "follow-up", "suggestion")
+MAX_SUGGESTIONS = 3
 
 
 def answer(path):
@@ -70,7 +71,34 @@ def main():
         return 2
     findings = [f for f in data["findings"] if f["severity"] == "blocking"]
     follow_ups = [f for f in data["findings"] if f["severity"] == "follow-up"]
+    suggestions = [f for f in data["findings"] if f["severity"] == "suggestion"][:MAX_SUGGESTIONS]
     blocking = findings
+
+    def resolve_head_sha():
+        sha = os.environ.get("PR_HEAD_SHA")
+        if sha:
+            return sha
+        try:
+            res = subprocess.run(["git", "rev-parse", "-q", "--verify", "HEAD^2"], capture_output=True, text=True)
+            if res.returncode != 0 or not res.stdout.strip():
+                res = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True)
+            return res.stdout.strip() if res.returncode == 0 else ""
+        except OSError as exc:
+            print(f"::warning::could not resolve reviewed commit: {exc}")
+            return ""
+
+    def fmt_suggestion(f):
+        loc = f"`{f['path']}:{f['line']}`" if f.get("path") and f.get("line") else (f"`{f['path']}`" if f.get("path") else "")
+        detail = (f.get("detail") or "").strip().replace("\n\n", " — ").replace("\n", " ")
+        item = f"**Suggestion**: **{f['title'].strip()}**" + (f" — {detail}" if detail else "")
+        return f"- {item}" + (f" ({loc})" if loc else "")
+
+    def suggestions_section():
+        if not suggestions:
+            return []
+        return ["", "### Non-binding simplification notes", "", *(fmt_suggestion(f) for f in suggestions)]
+
+    head_sha = resolve_head_sha()
     verdict = (f"**PR review: {len(blocking)} blocking** — this holds the merge."
                if blocking else "**PR review: no blocking findings.**")
     if follow_ups:
@@ -124,16 +152,6 @@ def main():
             else:
                 print(f"::warning::could not file follow-up issue '{f['title']}': {(cr.stderr or cr.stdout).strip()[:200]}")
     if not blocking:
-        head_sha = os.environ.get("PR_HEAD_SHA")
-        if not head_sha:
-            try:
-                result = subprocess.run(["git", "rev-parse", "-q", "--verify", "HEAD^2"], capture_output=True, text=True)
-                if result.returncode != 0 or not result.stdout.strip():
-                    result = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True)
-                head_sha = result.stdout.strip() if result.returncode == 0 else ""
-            except OSError as exc:
-                print(f"::warning::could not resolve reviewed commit: {exc}")
-                head_sha = ""
         cost = raw.get("total_cost_usd")
         model = raw.get("model")
         thinking = raw.get("thinking") or "default"
@@ -141,7 +159,7 @@ def main():
         if model:
             lines.extend([f"_Reviewer: `{model}` (`{thinking}`)_", ""])
         lines.extend([f"**PR review: approved at `{head_sha[:10]}`** — no blocking findings.",
-                      "", data["summary"].strip(), "",
+                      "", data["summary"].strip(), *suggestions_section(), "",
                       f"<sub>PR review (read-only) · [run]({run_url})"
                       + (f" · ${cost:.2f}" if isinstance(cost, (int, float)) else "") + "</sub>"])
         review = {"event": "COMMENT", "body": "\n".join(lines)}
@@ -176,20 +194,33 @@ def main():
 
         def fmt_finding(f):
             loc = f"`{f['path']}:{f['line']}`" if f.get("path") and f.get("line") else (f"`{f['path']}`" if f.get("path") else "")
-            item = text(f).replace("\n\n", " — ")
+            detail = (f.get("detail") or "").strip().replace("\n\n", " — ").replace("\n", " ")
+            item = f"**Blocking**: **{f['title']}**" + (f" — {detail}" if detail else "")
             return f"- {item}" + (f" ({loc})" if loc else "")
 
         def body(extra):
             listed = "\n".join(fmt_finding(f) for f in extra)
-            return "\n".join(lines) + ("\n\n" + listed if listed else "") + "\n" + footer
+            sugg = suggestions_section()
+            sugg_block = ("\n" + "\n".join(sugg)) if sugg else ""
+            return "\n".join(lines) + ("\n\n" + listed if listed else "") + sugg_block + "\n" + footer
 
         # Always include all blocking findings in the top-level review body (in addition to inline
         # comments) so readers see every blocker without hunting through Files Changed.
         review = {"event": "COMMENT", "body": body(findings), "comments": comments}
+        if re.fullmatch(r"[0-9a-fA-F]{40}", head_sha):
+            review["commit_id"] = head_sha
         r = gh_api(f"repos/{repo}/pulls/{pr}/reviews", review)
-        if r.returncode != 0:
-            # A line outside the pull request's diff is refused; post everything in the body instead.
-            r = gh_api(f"repos/{repo}/pulls/{pr}/reviews", {"event": "COMMENT", "body": body(findings)})
+        if r.returncode != 0 and comments:
+            # An inline line outside the diff is refused with 422; drop inline comments first
+            # while preserving commit_id so round 2+ keeps an accurate last_reviewed_sha.
+            fallback = {"event": "COMMENT", "body": body(findings)}
+            if "commit_id" in review:
+                fallback["commit_id"] = review["commit_id"]
+            r = gh_api(f"repos/{repo}/pulls/{pr}/reviews", fallback)
+            review = fallback
+        if r.returncode != 0 and "commit_id" in review and "422" in (r.stderr + r.stdout):
+            review = {k: v for k, v in review.items() if k != "commit_id"}
+            r = gh_api(f"repos/{repo}/pulls/{pr}/reviews", review)
         if r.returncode != 0:
             print("could not post the review:", r.stderr[-800:])
             return 1

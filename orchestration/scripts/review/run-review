@@ -138,11 +138,70 @@ step wrong. Departing from it with a stated reason is not a finding; departing s
 $PLAN
 "
 done
-# The earlier review rounds on this pull request, each with its findings. Without them every
-# round judged afresh, and one round could block what the round before had accepted (11-22: PR 727
-# reverted a boundedness test its issue prescribed, on a round-2 finding against round 1's
-# judgment, and ran out of rounds).
-HISTORY=$(python3 "$HERE/review-history.py" "$PR" "$REPO") || { echo "review-history.py failed" >&2; exit 2; }
+# The earlier review rounds on this pull request, each with its findings, plus the latest reviewed
+# commit SHA so round 2+ can show the exact incremental diff since the last review.
+python3 "$HERE/review-history.py" --json "$PR" "$REPO" > "$OUT/history.json" || { echo "review-history.py failed" >&2; exit 2; }
+HISTORY=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("history",""))' "$OUT/history.json")
+LAST_REVIEWED_SHA=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("last_sha",""))' "$OUT/history.json")
+DELTA_STAT=""
+DELTA_INLINE=""
+DELTA_TRUNC_NOTE=""
+if [ -n "$LAST_REVIEWED_SHA" ] && [ "$LAST_REVIEWED_SHA" != "$PR_HEAD_SHA" ] \
+   && git cat-file -e "${LAST_REVIEWED_SHA}^{commit}" 2>/dev/null \
+   && git merge-base --is-ancestor "$LAST_REVIEWED_SHA" "$PR_HEAD_SHA" 2>/dev/null; then
+  # Scope the incremental diff to paths touched by this PR (HEAD^1..HEAD) when available so
+  # merging main between review rounds does not flood the delta with unrelated main commits.
+  if git rev-parse -q --verify HEAD^1 >/dev/null 2>&1; then
+    python3 - "$LAST_REVIEWED_SHA" "$PR_HEAD_SHA" "$WORK/.review/since-last-review.diff" "$OUT/delta-stat.txt" <<'PYDELTA'
+import subprocess, sys
+base_sha, head_sha, out_diff, out_stat = sys.argv[1:5]
+r_paths = subprocess.run(["git", "diff", "--name-only", "-z", "HEAD^1", "HEAD"], capture_output=True)
+paths = [p.decode("utf-8", "surrogateescape") for p in r_paths.stdout.split(b"\0") if p] if r_paths.returncode == 0 else []
+cmd_base = ["git", "diff", base_sha, head_sha]
+if paths:
+    cmd_stat = ["git", "diff", "--stat", base_sha, head_sha, "--", *paths]
+    cmd_diff = [*cmd_base, "--", *paths]
+else:
+    cmd_stat = ["git", "diff", "--stat", base_sha, head_sha]
+    cmd_diff = cmd_base
+rs = subprocess.run(cmd_stat, capture_output=True)
+open(out_stat, "wb").write(rs.stdout if rs.returncode == 0 else b"")
+rd = subprocess.run(cmd_diff, capture_output=True)
+open(out_diff, "wb").write(rd.stdout if rd.returncode == 0 else b"")
+PYDELTA
+    DELTA_STAT=$(cat "$OUT/delta-stat.txt" 2>/dev/null || true)
+  else
+    DELTA_STAT=$(git diff --stat "$LAST_REVIEWED_SHA" "$PR_HEAD_SHA" 2>/dev/null || true)
+    git diff "$LAST_REVIEWED_SHA" "$PR_HEAD_SHA" > "$WORK/.review/since-last-review.diff" 2>/dev/null || :
+  fi
+  if [ -s "$WORK/.review/since-last-review.diff" ]; then
+    python3 - "$WORK/.review/since-last-review.diff" "$OUT/delta-inline.diff" <<'PYLOCK'
+import sys
+src, dst = sys.argv[1], sys.argv[2]
+out, skip = [], False
+for line in open(src, errors="replace"):
+    if line.startswith("diff --git "):
+        skip = line.startswith("diff --git a/Cargo.lock ")
+    if not skip:
+        out.append(line)
+open(dst, "w").write("".join(out))
+PYLOCK
+    DELTA_CAP=25000
+    DELTA_INLINE=$(python3 -c 'import sys; sys.stdout.write(sys.stdin.buffer.read(int(sys.argv[1])).decode("utf-8", "ignore"))' "$DELTA_CAP" < "$OUT/delta-inline.diff")
+    if [ "$(wc -c < "$OUT/delta-inline.diff" | tr -d ' ')" -gt "$DELTA_CAP" ]; then
+      DELTA_TRUNC_NOTE="
+[TRUNCATED at ~25 KB (Cargo.lock hunks omitted inline) — full incremental diff is in .review/since-last-review.diff]"
+    fi
+  fi
+fi
+DELTA_REF=""
+if [ -n "$DELTA_INLINE" ]; then
+  DELTA_REF=" (\`${LAST_REVIEWED_SHA:0:10}\`, shown below in \`# Changes since the last review\`)"
+elif [ -n "$LAST_REVIEWED_SHA" ] && [ "$LAST_REVIEWED_SHA" = "$PR_HEAD_SHA" ]; then
+  DELTA_REF=" (\`${LAST_REVIEWED_SHA:0:10}\`; no new commits since that review)"
+elif [ -n "$LAST_REVIEWED_SHA" ]; then
+  DELTA_REF=" (\`${LAST_REVIEWED_SHA:0:10}\`; incremental diff unavailable after rebase/force-push)"
+fi
 
 # Latest trusted T0 multi-repo judge adjudication comment on this PR or its linked issue (if any).
 # Fail as infrastructure (exit 2) if the GitHub lookup fails, so binding rulings are never silently skipped.
@@ -288,7 +347,9 @@ The issue(s) below, whole: judge the pull request against all of each, the comme
 **CTO rulings (\`_CTO:\` / \`<!-- cto-opinion -->\` / \`<!-- cto-outcome: -->\`) are binding technical authority:** never override a CTO decision, never re-open a settled design choice, and never block a PR for following a CTO ruling unless a newer commit on \`main\` demonstrably invalidates its factual premise (cite the exact conflicting SHA).
 
 $ISSUE_TEXT
-$( [ -n "$HISTORY" ] && printf '\n# Earlier review rounds on this pull request\n\nEach round below was already given to the agent, which changed the code to follow it. Your review continues them; it does not start over:\n- Do not block what an earlier round accepted, and do not ask for the opposite of a fix an earlier round asked for.\n- Check every earlier blocking finding: one still unfixed stays blocking; a fixed one is not repeated.\n- A new blocking finding is ONLY allowed if it is a concrete bug introduced in code changed since the last reviewed commit — NEVER raise new findings on code that already existed in an earlier round.\n\n%s\n' "$HISTORY" )
+$( [ -n "$HISTORY" ] && printf '\n# Earlier review rounds on this pull request\n\nEach round below was already given to the author, who updated the PR to address it. Your review continues them; it does **not** start over:\n- **Verify prior blockers first:** Check every earlier blocking finding. If fixed, drop it. If still unfixed, keep it blocking.\n- **Do not move goalposts or overreach on follow-up rounds:** Do not block what an earlier round accepted, and do not ask for the opposite of a fix an earlier round asked for.\n- **Strict incremental scope for new blockers:** A new `blocking` finding is ONLY allowed for a concrete defect introduced in code changed since the last reviewed commit%s. NEVER raise new `blocking` findings on code that was already present and unchanged in an earlier round — if you spot a real non-catastrophic defect on unchanged code that Round 1 missed, file it as `follow-up` (or note it as a non-binding `suggestion`) instead of blocking the merge.\n\n%s\n' "$DELTA_REF" "$HISTORY" )
+$( [ -z "$HISTORY" ] && printf '\n# Round-1 completeness (important)\n\nReview rounds are strictly limited. Do **one complete, honest pass** over the diff now and surface **every** genuine blocking defect in this first review so the author can fix them all in a single round — do not hold blockers back for later rounds.\n' )
+$( [ -n "$DELTA_INLINE" ] && printf '\n# Changes since the last review (%s..%s)\n\nFull incremental copy in `.review/since-last-review.diff`.\n```\n%s\n```\n```diff\n%s\n```%s\n' "${LAST_REVIEWED_SHA:0:10}" "${PR_HEAD_SHA:0:10}" "$DELTA_STAT" "$DELTA_INLINE" "$DELTA_TRUNC_NOTE" )
 $( [ "$JUDGE_MODE" = BINDING ] && printf '\n# T0 Judge Ruling (binding)\n\nA T0 Judge has inspected this PR and issued the adjudication below:\n- Any finding the Judge ruled **`OVERRULE REVIEWER`** is **binding** for all files not listed in "Files changed since ruling" above — do NOT re-raise it as blocking.\n- Any finding the Judge ruled **`UPHOLD REVIEWER`** remains blocking until fixed (check whether the current diff fixes it).\n- Do not second-guess cross-repo coverage the Judge verified in sibling repos you cannot see.\n\n%s\n' "$JUDGE_BODY" )
 $( [ "$JUDGE_MODE" = NONBINDING ] && printf '\n# T0 Multi-Repo Judge Ruling (OVERRULE non-binding — commit not a verified ancestor)\n\nThe judge comment below could not be verified as an ancestor of the reviewed tree:\n- Its `OVERRULE REVIEWER` rulings are NOT binding; review those normally.\n- Any finding the Judge ruled **`UPHOLD REVIEWER`** STILL remains blocking until fixed (verify against the current diff).\n\n%s\n' "$JUDGE_BODY" )
 
@@ -325,10 +386,10 @@ rather than micromanaging verbatim checklist wording:
 - **Do NOT block on fork-PR self-hosted runner guards:** Public repos must gate self-hosted runner jobs with \`github.event.pull_request.head.repo.full_name == github.repository\` so external fork PRs never execute on self-hosted lanes.
 - **Do NOT block on over-specified, lane-prohibited, or ignored verification commands:** Never block on overly prescriptive "done when" items asking for workspace-wide test suites, ignored external-toolchain tests, timing/speedup gates, or pre-existing unrelated failures on \`main\`. Focused tests covering the changed behavior and green CI satisfy those expectations.
 
-Classify findings strictly into two severities (omit minor nits, style opinions, or formatting — return \`findings: []\` on clean PRs):
+Classify findings strictly into three severities (omit minor nits, style opinions, or formatting — return \`findings: []\` on clean, simple PRs):
 - **\`blocking\`** (holds the merge — reserve strictly for critical showstoppers that **must not** land on \`main\`):
   - breaks compilation, CI, or an existing test;
-  - corrupts data/memory or leaves a reachable path panicking/broken in normal usage;
+  - corrupts data/memory, introduces a security/trust-boundary flaw, or leaves a reachable path panicking/broken in normal usage;
   - misses or violates an explicit requirement or \`Ruling\` of the issue;
   - deletes, skips, or weakens a test without justification;
   - hands in a zero-progress, busywork, or premature micro-slice \`Refs\` (partial) PR:
@@ -344,18 +405,19 @@ Classify findings strictly into two severities (omit minor nits, style opinions,
       rounds, \`· resumed\` runs, \`Refs\` PRs that spent most of their budget on substantial
       progress, or \`Refs\` PRs whose only remaining items are blocked outside the lane
       (unavailable hardware, another repo, or an operator ruling).
-  - raises a frozen file-size/hygiene ceiling or strips localization templates without justification.
-- **\`follow-up\`** (does **not** hold the merge — automatically filed as a new \`status:triage\` issue referencing this PR):
-  - real bugs, edge cases, missing secondary target parity/tests, or residual technical debt that should be tracked and fixed later, but are **not** critical enough to block landing this PR.
+- **\`follow-up\`** (does **not** hold the merge — automatically filed as a new unlabeled issue referencing this PR):
+  - strictly for concrete deferred bugs or real missing secondary-target/edge-case test coverage worth its own dedicated issue, **not** critical enough to block landing this PR. Never use \`follow-up\` for minor nits, style preferences, or small simplification ideas.
+- **\`suggestion\`** (non-binding — does **not** hold the merge and does **not** file an issue; max 3 per review):
+  - use ONLY when the diff introduces genuinely **excessive complexity or overly defensive code** where a noticeably simpler implementation would keep the codebase healthier long-term: e.g., redundant defensive checks/fallbacks for impossible or already-guaranteed states, single-use wrapper layers or indirection that obscure control flow, duplicated branches that collapse cleanly, or verbose boilerplate with a direct stdlib/existing-helper alternative.
+  - name the exact location and in 1–2 lines state what can be deleted or collapsed. Omit \`suggestion\` completely when the implementation is already direct and proportionate.
 Report only what you verified. Do not report formatting. Empty findings is expected for clean PRs. Never block on code you did not read.
 
-**Stop multi-round nitpicking & goalpost-moving:**
-- **Proportionality:** Speculative "what if" edge cases or minor heuristic imperfections in
-  non-gating developer/reporting scripts are never blocking — omit them (\`findings: []\`).
+**Anti-overreach & multi-round discipline (strict):**
+- **NEVER block on:** valid alternative designs or naming/style preferences; speculative "what if" edge cases or extra defensive checks for unreachable/impossible states; refactoring untouched code outside the diff; minor heuristic imperfections in non-gating developer/reporting scripts; or optional simplification opportunities (use \`suggestion\` for real complexity reduction, never \`blocking\`).
 - **On round 2+:** verify ONLY that the prior blocking findings were resolved and that the commits
   since the last reviewed SHA did not introduce a real new bug. Do **not** invent new blockers on
-  code that was already present in an earlier round, never demand extra runtime/toolchain test runs
-  beyond Studio CI, and never ping-pong on style/ordering when the author reasonably implemented
+  code that was already present and unchanged in an earlier round, never demand extra runtime/toolchain
+  test runs beyond CI, and never ping-pong on style/ordering when the author reasonably implemented
   what an earlier review asked for.
 
 The issue decides the approach: following its prescribed design or ruling is not blocking.
