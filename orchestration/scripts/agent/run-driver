@@ -25,7 +25,7 @@ USAGE_LIMIT_RE = re.compile(
 def resolve(lane):
     ref = os.environ.get('SHIPYARD_TRUSTED_REF') or ('origin/main' if os.environ.get('GITHUB_EVENT_NAME') == 'pull_request' else None)
     cfg = drivers.load_config(trusted_ref=ref)
-    kw = {'tier': lane} if lane in ('t0', 't1', 't2') else {'legacy_name': lane}
+    kw = {'tier': lane} if lane in models.configured_tiers(cfg) else {'legacy_name': lane}
     return models.resolve_candidates(cfg, **kw), ref
 
 

@@ -41,14 +41,14 @@ class RunNeedsCompactTests(unittest.TestCase):
         # strips concrete agent model pins and transient/retired labels.
         orig = [
             "needs:compact", "status:claimed", "status:split", "status:plan-review", "status:releasing",
-            "status:pick", "status:auto", "needs:cto", "agent:t1", "agent:terra", "agent:default",
+            "status:pick", "status:auto", "needs:cto", "agent:t1", "agent:t3", "agent:terra", "agent:default",
             "size:l", "legacy-semantic", "peer", "peer:codex", "verify:cuda", "blocked-on", "audited",
             "priority:p1", "language", "language:ruled", "faber", "lib",
         ]
         got = self.mod.select_replacement_labels(orig)
         self.assertEqual(
             got,
-            ["status:pick", "status:auto", "needs:cto", "agent:t1", "priority:p1", "language", "language:ruled", "faber", "lib"],
+            ["status:pick", "status:auto", "needs:cto", "agent:t1", "agent:t3", "priority:p1", "language", "language:ruled", "faber", "lib"],
         )
         self.assertNotIn("needs:human", got)
 

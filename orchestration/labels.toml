@@ -92,6 +92,11 @@ color = "0e8a16"
 description = "Fast tier-2 implementer model"
 
 [[labels]]
+name = "agent:t3"
+color = "6f42c1"
+description = "Economy tier-3 implementer model"
+
+[[labels]]
 name = "needs:human"
 color = "b60205"
 description = "Requires operator decision or intervention"

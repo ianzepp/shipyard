@@ -66,6 +66,11 @@ tier = "t2"
 provider = "gateway"
 model = "your-t2-model"
 
+[[models]]
+tier = "t3"
+provider = "gateway"
+model = "your-t3-model"
+
 [[roles]]
 name = "triage"
 tier = "t2"

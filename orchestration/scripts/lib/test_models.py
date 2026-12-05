@@ -1,6 +1,6 @@
 import unittest
 
-from models import ProviderConfig, build_provider_env, parse_llm_env, resolve_candidates
+from models import ProviderConfig, build_provider_env, configured_tiers, legacy_model, legacy_tier, parse_llm_env, resolve_candidates
 
 
 class ModelsTest(unittest.TestCase):
@@ -43,6 +43,9 @@ class ModelsTest(unittest.TestCase):
         self.assertEqual(candidates[0].budget_s, 240)
         self.assertEqual([c.budget_s for c in resolve_candidates(cfg, role='review')], [180, 180])
         self.assertEqual(resolve_candidates(cfg, role='plan')[0].route, 'custom')
+        self.assertEqual(configured_tiers(cfg), ['t1'])
+        self.assertEqual(legacy_model('luna-go'), ('opencode-go', 'gpt-6-luna'))
+        self.assertEqual(legacy_tier('luna-go'), 't2')
         self.assertEqual(resolve_candidates({}, legacy_name='luna-go')[0].route, 'opencode-go-luna')
         with self.assertRaisesRegex(ValueError, 'invalid driver'):
             resolve_candidates({'providers': {'p': {'driver': 'wrong'}}}, tier='t1')
@@ -78,6 +81,19 @@ class ModelsTest(unittest.TestCase):
             resolve_candidates(cfg, tier='t0')
         with self.assertRaisesRegex(ValueError, 'unknown legacy lane'):
             resolve_candidates(cfg, legacy_name='missing')
+
+    def test_legacy_model_matches_enabled_rows_across_tiers_in_order(self):
+        cfg = {'models': [
+            {'tier': 't1', 'provider': 'codex', 'model': 'gpt-6.1-terra',
+             'route': 'disabled', 'order': 0, 'enabled': False},
+            {'tier': 't2', 'provider': 'codex', 'model': 'gpt-6.1-terra',
+             'route': 'later', 'order': 3},
+            {'tier': 't3', 'provider': 'codex', 'model': 'gpt-6.1-terra',
+             'route': 'chosen', 'order': 1},
+        ]}
+        self.assertEqual(resolve_candidates(cfg, legacy_name='terra')[0].route, 'chosen')
+        cfg['models'][1]['enabled'] = cfg['models'][2]['enabled'] = False
+        self.assertEqual(resolve_candidates(cfg, legacy_name='terra')[0].route, 'codex')
 
     def test_provider_schema(self):
         cfg = ProviderConfig('p', driver='command', command=['tool', '--arg'], usage_limit=['429'], extra_args=['-x'])

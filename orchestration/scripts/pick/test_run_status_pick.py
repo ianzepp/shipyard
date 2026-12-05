@@ -142,6 +142,12 @@ class StatusPickTest(unittest.TestCase):
         runner.main()
         self.assertEqual(self.claimed_writes(), [(40, ['agent:t0', 'status:claimed'])])
 
+    def test_remote_config_can_claim_t3(self):
+        self.toml = b'[repo]\nmax_concurrent_prs = 1\ndefault_tier = "t3"\n'
+        self.pick = [issue(42, ['status:pick', 'priority:p0'])]
+        runner.main()
+        self.assertEqual(self.claimed_writes(), [(42, ['agent:t3', 'status:claimed'])])
+
     def test_missing_remote_config_uses_defaults(self):
         self.toml = None
         self.pick = [issue(40, ['status:pick', 'priority:p0'])]

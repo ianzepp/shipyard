@@ -32,6 +32,7 @@ DEFAULT_SKIP_LABELS = frozenset({
     "needs:auditor",
 })
 DEFAULT_STRIP_PREFIXES = ("size:", "peer:", "verify:")
+DEFAULT_TIERS = ("t0", "t1", "t2", "t3")
 
 _CONFIG_CACHE: dict[str, dict[str, Any]] = {}
 _MODELS_TEMP: tempfile.TemporaryDirectory | None = None
@@ -438,8 +439,16 @@ def max_concurrent_prs(repo_root: str | Path | None = None, *, cfg: dict | None 
 def default_pick_tier(repo_root: str | Path | None = None, *, cfg: dict | None = None) -> str:
     """Agent tier applied to newly claimed issues (default t2)."""
     value = _reconcile_repo(repo_root, cfg).get("default_tier", "t2")
-    if value not in ("t0", "t1", "t2"):
-        raise ValueError("default_tier must be one of t0, t1, or t2")
+    try:
+        from .models import configured_tiers
+    except ImportError:
+        from models import configured_tiers
+    valid = list(DEFAULT_TIERS)
+    for tier in configured_tiers(load_models_config(repo_root)):
+        if tier not in valid:
+            valid.append(tier)
+    if value not in valid:
+        raise ValueError("default_tier must be one of " + ", ".join(valid))
     return value
 
 

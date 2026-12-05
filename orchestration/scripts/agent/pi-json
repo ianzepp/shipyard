@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""pi-json --role <role> | --tier <t0|t1|t2> [--max-seconds <positive-seconds>] <prompt-file> <schema-file> <out-json>
+"""pi-json --role <role> | --tier <tier> [--max-seconds <positive-seconds>] <prompt-file> <schema-file> <out-json>
   (also supports --raw <prompt-file> <out-md> for plain Markdown output like planner)
 
 Resolves the model, provider route, reasoning level, and budget from `models.toml`
