@@ -1,4 +1,5 @@
 # Shipyard self-hosting configuration for ianzepp/shipyard.
 
 [repo]
+archetypes = ["github-automation"]
 trusted_bots = ["shipyard-agents[bot]"]
