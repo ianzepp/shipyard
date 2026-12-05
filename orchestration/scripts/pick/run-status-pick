@@ -39,7 +39,6 @@ HOLD_LABELS = {
     "needs:judge",
     "needs:cto",
 }
-TRUSTED_ASSOC = {"OWNER", "MEMBER", "COLLABORATOR"}
 TRUSTED_BOTS = set(config.DEFAULT_TRUSTED_BOTS)
 _PERM_CACHE: dict[str, bool] = {}
 
@@ -84,8 +83,6 @@ def has_write_access(login):
 
 
 def is_trusted(item):
-    if item.get("author_association") in TRUSTED_ASSOC:
-        return True
     login = (item.get("user") or {}).get("login") or ""
     return has_write_access(login)
 
@@ -117,9 +114,9 @@ def blocked_by(issue):
         detail = api(f"repos/{REPO}/issues/{issue['number']}")
         summary = detail.get("issue_dependencies_summary") if isinstance(detail, dict) else None
     if not isinstance(summary, dict):
-        return 0
-    value = summary.get("blocked_by", 0)
-    return value if type(value) is int and value > 0 else 0
+        return None
+    value = summary.get("blocked_by")
+    return value if type(value) is int and value >= 0 else None
 
 
 def active_prs(prefixes):
@@ -173,7 +170,7 @@ def eligible(issue, names, *, public, issues_with_pr, skips, gate, ruled):
         skip.discard(gate)
     if skip & names:
         return False
-    if blocked_by(issue) > 0:
+    if blocked_by(issue) != 0:
         return False
     return not public or is_trusted(issue)
 

@@ -163,6 +163,37 @@ class StatusPickTest(unittest.TestCase):
         runner.main()
         self.assertEqual(self.claimed_writes(), [(61, ['agent:t2', 'status:claimed'])])
 
+    def test_associated_authors_need_write_permission_unless_trusted_bot(self):
+        member = issue(62, ['status:pick'], user='reader')
+        member['author_association'] = 'MEMBER'
+        collaborator = issue(63, ['status:pick'], user='reader')
+        collaborator['author_association'] = 'COLLABORATOR'
+        bot = issue(64, ['status:pick'], user='github-actions[bot]')
+        self.pick = [member, collaborator, bot, issue(65, ['status:pick'])]
+        runner.main()
+        self.assertEqual([number for number, _ in self.claimed_writes()], [64, 65])
+
+    def test_missing_or_invalid_dependency_summary_fails_closed(self):
+        for value in (None, {}, {'blocked_by': None}, {'blocked_by': -1},
+                      {'blocked_by': False}, {'blocked_by': '0'}):
+            with self.subTest(value=value):
+                candidate = issue(70, ['status:pick'])
+                candidate.pop('issue_dependencies_summary')
+                self.pick = [candidate]
+                self.details[70] = dict(candidate)
+                if value is not None:
+                    self.details[70]['issue_dependencies_summary'] = value
+                runner.main()
+                self.assertEqual(self.claimed_writes(), [])
+
+    def test_missing_list_summary_uses_valid_detail(self):
+        candidate = issue(71, ['status:pick'])
+        candidate.pop('issue_dependencies_summary')
+        self.pick = [candidate]
+        self.details[71] = issue(71, ['status:pick'])
+        runner.main()
+        self.assertEqual(self.claimed_writes(), [(71, ['agent:t2', 'status:claimed'])])
+
     def test_public_repo_unresolved_dependency_detail_is_filtered(self):
         self.private = False
         candidate = issue(70, ['status:pick', 'priority:p0'])
