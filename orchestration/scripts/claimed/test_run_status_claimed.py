@@ -1,5 +1,7 @@
 import importlib.machinery
 import importlib.util
+import json
+import shlex
 import os
 import tempfile
 import unittest
@@ -89,6 +91,43 @@ class ClaimedTierTests(unittest.TestCase):
                  mock.patch.object(claimed.subprocess, 'run', return_value=mock.Mock(returncode=0)) as run:
                 self.assertEqual(claimed.main(), 0)
                 self.assertEqual(run.call_args.kwargs['env']['AGENT'], 't3')
+
+    def test_t3_issue_executes_and_records_tier_and_model(self):
+        claimed = self.load()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            stub = root / 'provider'
+            stub.write_text("#!/usr/bin/env python3\nimport json, os\nassert os.environ['SHIPYARD_MODE'] == 'implement'\nassert os.environ['SHIPYARD_MODEL'] == 'm3'\nprint(json.dumps({'type':'message_end','message':{'role':'assistant','provider':'p','model':'m3','usage':{'input':1,'output':1}}}))\nprint(json.dumps({'type':'agent_end','messages':[{'role':'assistant','content':[{'type':'text','text':'done'}]}]}))\n")
+            stub.chmod(0o755)
+            cfg = root / 'models.toml'
+            cfg.write_text('[providers.p]\ndriver="command"\ncommand=[' + json.dumps(str(stub)) + ']\n' +
+                           ''.join(f'[[models]]\ntier="t{i}"\nprovider="p"\nmodel="m{i}"\norder=1\n' for i in range(4)) +
+                           '[[models]]\ntier="t3"\nprovider="p"\nmodel="backup"\norder=2\n')
+            driver = HERE.parent / 'agent/run-driver'
+            events = HERE.parent / 'agent/pi-events'
+            agent = root / 'agent'
+            agent.write_text('#!/bin/bash\nset -e\n' +
+                f'python3 {shlex.quote(str(driver))} --resolve "$AGENT" "$RUNNER_TEMP/snapshot"\n' +
+                'echo brief > "$RUNNER_TEMP/prompt"\n' +
+                f'PI_TIER="$AGENT" python3 {shlex.quote(str(driver))} "$RUNNER_TEMP/snapshot" "$RUNNER_TEMP/prompt" "$RUNNER_TEMP/actions" "$RUNNER_TEMP/final" "$RUNNER_TEMP/usage"\n' +
+                f'python3 {shlex.quote(str(events))} --commit-usage "$RUNNER_TEMP/usage" 0\n')
+            issue = {'state': 'open', 'labels': [{'name': 'status:claimed'}, {'name': 'agent:t3'}]}
+            env = {'GH_TOKEN': 'token', 'RUNNER_TEMP': td, 'MODELS_TOML': str(cfg),
+                   'REPO_DIR': td, 'TOKEN_USAGE_LOG': str(root / 'usage.jsonl'), 'PATH': os.environ['PATH']}
+            with mock.patch.dict(os.environ, env, clear=True), \
+                 mock.patch.object(claimed, 'MODELS_TOML', cfg), \
+                 mock.patch.object(claimed, 'AGENT_SCRIPT', agent), \
+                 mock.patch.object(claimed, 'gh_json', side_effect=[{'private': True}, issue]), \
+                 mock.patch.object(claimed, 'has_open_pr', return_value=False), \
+                 mock.patch.object(claimed, 'active_runs_in_repo', return_value=(set(), {}, {})), \
+                 mock.patch.object(claimed, 'maybe_route_rejection'):
+                self.assertEqual(claimed.main(), 0)
+            rec = json.loads((root / 'usage.jsonl').read_text())
+            self.assertEqual((rec['issue'], rec['tier'], rec['provider'], rec['model']), ('123', 't3', 'p', 'm3'))
+            self.assertEqual(rec['candidate'], 'p/m3')
+            self.assertFalse(rec['fallback_used'])
+            self.assertFalse(rec['error'])
+            self.assertEqual((root / 'final').read_text(), 'done')
 
 
 if __name__ == '__main__':

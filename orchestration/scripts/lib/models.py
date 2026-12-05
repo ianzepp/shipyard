@@ -145,9 +145,9 @@ def resolve_candidates(cfg: dict, *, role: str | None = None, tier: str | None =
     if legacy_name:
         if legacy_name not in _LEGACY:
             raise ValueError(f"unknown legacy lane {legacy_name!r}")
-        name, route, model, reasoning, budget, lane_tier = _LEGACY[legacy_name]
-        matches = [r for r in rows("models", "tier", lane_tier)
-                   if r.get("provider") == name and r.get("model") == model]
+        name, route, model, reasoning, budget, _ = _LEGACY[legacy_name]
+        matches = [r for r in rows("models", "provider", name)
+                   if r.get("model") == model]
         row = {"provider": name, "route": route, "model": model,
                "reasoning": reasoning, "budget_min": budget}
         if matches:

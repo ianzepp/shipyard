@@ -82,6 +82,19 @@ class ModelsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'unknown legacy lane'):
             resolve_candidates(cfg, legacy_name='missing')
 
+    def test_legacy_model_matches_enabled_rows_across_tiers_in_order(self):
+        cfg = {'models': [
+            {'tier': 't1', 'provider': 'codex', 'model': 'gpt-6.1-terra',
+             'route': 'disabled', 'order': 0, 'enabled': False},
+            {'tier': 't2', 'provider': 'codex', 'model': 'gpt-6.1-terra',
+             'route': 'later', 'order': 3},
+            {'tier': 't3', 'provider': 'codex', 'model': 'gpt-6.1-terra',
+             'route': 'chosen', 'order': 1},
+        ]}
+        self.assertEqual(resolve_candidates(cfg, legacy_name='terra')[0].route, 'chosen')
+        cfg['models'][1]['enabled'] = cfg['models'][2]['enabled'] = False
+        self.assertEqual(resolve_candidates(cfg, legacy_name='terra')[0].route, 'codex')
+
     def test_provider_schema(self):
         cfg = ProviderConfig('p', driver='command', command=['tool', '--arg'], usage_limit=['429'], extra_args=['-x'])
         self.assertEqual(cfg.command[0], 'tool')
