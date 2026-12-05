@@ -369,10 +369,10 @@ def gate_labels(repo_root: str | Path | None = None, *, cfg: dict | None = None)
     return gate, ruled
 
 
-def skip_labels(repo_root: str | Path | None = None) -> set[str]:
+def skip_labels(repo_root: str | Path | None = None, *, cfg: dict | None = None) -> set[str]:
     """Labels that mark an issue as never auto-worked (unless ruled via `gate_ruled_label`)."""
     out = set(DEFAULT_SKIP_LABELS)
-    gate, _ = gate_labels(repo_root)
+    gate, _ = gate_labels(repo_root, cfg=cfg)
     if gate:
         out.add(gate)
     env_raw = os.environ.get("SHIPYARD_SKIP_LABELS") or ""
@@ -380,8 +380,8 @@ def skip_labels(repo_root: str | Path | None = None) -> set[str]:
         s = item.strip()
         if s:
             out.add(s)
-    cfg = load_repo_config(repo_root).get("repo") or {}
-    for item in cfg.get("skip_labels") or []:
+    repo = _reconcile_repo(repo_root, cfg)
+    for item in repo.get("skip_labels") or []:
         if isinstance(item, str) and item.strip():
             out.add(item.strip())
     return out
@@ -420,7 +420,23 @@ def prompt_addendum(stage: str, repo_root: str | Path | None = None) -> str:
     return ""
 
 
-def low_priority_labels(repo_root: str | Path | None = None) -> set[str]:
+def low_priority_labels(repo_root: str | Path | None = None, *, cfg: dict | None = None) -> set[str]:
     """Optional repo-specific low-priority labels (deprioritized during slot selection)."""
-    cfg = load_repo_config(repo_root).get("repo") or {}
-    return {str(x).strip() for x in (cfg.get("low_priority_labels") or []) if str(x).strip()}
+    repo = _reconcile_repo(repo_root, cfg)
+    return {str(x).strip() for x in (repo.get("low_priority_labels") or []) if str(x).strip()}
+
+
+def max_concurrent_prs(repo_root: str | Path | None = None, *, cfg: dict | None = None) -> int:
+    """Maximum number of concurrently active managed PRs (default 4)."""
+    value = _reconcile_repo(repo_root, cfg).get("max_concurrent_prs", 4)
+    if type(value) is not int or value <= 0:
+        raise ValueError("max_concurrent_prs must be a positive integer")
+    return value
+
+
+def default_pick_tier(repo_root: str | Path | None = None, *, cfg: dict | None = None) -> str:
+    """Agent tier applied to newly claimed issues (default t2)."""
+    value = _reconcile_repo(repo_root, cfg).get("default_tier", "t2")
+    if value not in ("t0", "t1", "t2"):
+        raise ValueError("default_tier must be one of t0, t1, or t2")
+    return value

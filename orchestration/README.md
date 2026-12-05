@@ -22,6 +22,7 @@ permission errors. Treat these tokens as secrets. The redirect supports the
 | `shipyard-status-triage.yml` | `issues: [labeled]` (`status:triage`) | Triage against `main` + open issues; routes to `status:ready`, `status:plan`, `needs:judge`, `needs:cto`, `status:parked` + `needs:human`, or closed |
 | `shipyard-status-plan.yml` | `issues: [labeled]` (`status:plan`) | Single-pass spec clarification delta in `<!-- plan -->` body block → `status:ready` |
 | `shipyard-status-ready.yml` | `issues: [labeled]` (`status:ready` + `status:auto`/`p0`/`p1`) | Deterministic zero-LLM promotion to `status:pick` |
+| `shipyard-status-pick.yml` | `issues: [labeled, closed]`, `pull_request: [closed]`, dispatch | Event-driven slot allocation from `status:pick` to `status:claimed`, waking newly unblocked work |
 | `shipyard-status-stuck.yml` | `pull_request: [labeled]` (`status:stuck`) / dispatch | Guarded, read-only model diagnosis and one-shot managed PR recovery |
 | `shipyard-status-claimed.yml` | `issues: [labeled]` (`status:claimed`) | Event-driven round-1 implementation on an agent lane |
 | `shipyard-agent.yml` | `workflow_dispatch` | Follow-up implement / fix / merge / part rounds |
@@ -261,6 +262,8 @@ strip_label_prefixes = ["size:", "peer:", "verify:"]
 gate_label = ""            # e.g. "rfc" or "language" for operator-gated design changes
 gate_ruled_label = ""      # defaults to "<gate_label>:ruled"
 low_priority_labels = []
+max_concurrent_prs = 4     # active managed PRs + claimed issues without a PR
+default_tier = "t2"        # agent:<tier> applied to newly claimed issues
 
 [prompts]
 # Inline text or repo-relative path (also auto-loads .github/shipyard/prompts/<stage>.md)
@@ -330,8 +333,14 @@ Accepted risks are supplied to the model and exact path/title/key matches are su
 # 2. Scaffold thin caller workflows
 ./orchestration/bootstrap <owner>/<repo> \
   --workflows /path/to/<repo>/.github/workflows \
-  --runs-on '["self-hosted", "shipyard"]' --include-cso
+  --runs-on '["self-hosted", "shipyard"]' --include-cso --include-status-pick
 
 # 3. Enable automatic branch cleanup on merge
 gh api -X PATCH repos/<owner>/<repo> -F delete_branch_on_merge=true
 ```
+
+`--include-status-pick` scaffolds an event-driven allocator caller: it runs when
+`status:pick` is applied, any issue closes (waking newly unblocked work), or a PR
+closes (filling the freed slot). It claims up to `[repo].max_concurrent_prs` by
+adding `agent:<default_tier>` and `status:claimed`, so no separate hub polling
+loop is required for a standalone repository.

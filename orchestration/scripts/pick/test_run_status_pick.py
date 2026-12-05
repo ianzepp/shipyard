@@ -1,0 +1,177 @@
+import base64
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import unittest
+from unittest import mock
+
+with mock.patch.dict(os.environ, {"REPO": "org/repo"}, clear=False):
+    loader = importlib.machinery.SourceFileLoader(
+        'run_status_pick', str(Path(__file__).with_name('run-status-pick')))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    runner = importlib.util.module_from_spec(spec)
+    loader.exec_module(runner)
+
+
+def issue(number, labels=(), *, user='writer', assignees=(), blocked=0, state='open'):
+    return {
+        'number': number,
+        'state': state,
+        'labels': [{'name': name} for name in labels],
+        'assignees': list(assignees),
+        'user': {'login': user},
+        'author_association': 'MEMBER' if user == 'writer' else 'NONE',
+        'issue_dependencies_summary': {'blocked_by': blocked},
+    }
+
+
+def pr(number, linked, *, draft=False, stuck=False, repo='org/repo'):
+    labels = ['status:stuck'] if stuck else []
+    return {
+        'number': number,
+        'draft': draft,
+        'labels': [{'name': name} for name in labels],
+        'head': {'ref': f'shipyard/issue-{linked}', 'repo': {'full_name': repo}},
+    }
+
+
+class StatusPickTest(unittest.TestCase):
+    def setUp(self):
+        runner.REPO = 'org/repo'
+        runner.ISSUE = ''
+        runner.ACTOR = 'writer'
+        runner.EVENT_NAME = 'issues'
+        runner.TRUSTED_BOTS = {'github-actions[bot]'}
+        runner._PERM_CACHE.clear()
+        self.private = False
+        self.toml = b'[repo]\n'
+        self.prs = []
+        self.claimed = []
+        self.pick = []
+        self.details = {}
+        self.permissions = {'writer': 'write', 'reader': 'read', 'outsider': 'none'}
+        self.writes = []
+        self.patch = mock.patch.object(runner.gh_tokens, 'run_gh', side_effect=self.gh)
+        self.patch.start()
+        self.addCleanup(self.patch.stop)
+
+    def gh(self, args, **kwargs):
+        self.assertEqual(args[0], 'api')
+        path = args[1]
+        method = args[args.index('-X') + 1] if '-X' in args else 'GET'
+        data = json.loads(kwargs['inp']) if kwargs.get('inp') else None
+        prefix = 'repos/org/repo'
+        suffix = path[len(prefix):]
+        if suffix == '/contents/.github/shipyard/config.toml?ref=main':
+            if self.toml is None:
+                raise RuntimeError('HTTP 404 not found')
+            return json.dumps({'content': base64.b64encode(self.toml).decode()})
+        if suffix == '':
+            return json.dumps({'private': self.private})
+        if suffix.startswith('/collaborators/'):
+            login = suffix.removeprefix('/collaborators/').split('/')[0]
+            return json.dumps({'permission': self.permissions.get(login, 'none')})
+        if suffix.startswith('/pulls?'):
+            return json.dumps([self.prs])
+        if suffix.startswith('/issues?state=open&labels=status%3Aclaimed'):
+            return json.dumps([self.claimed])
+        if suffix.startswith('/issues?state=open&labels=status%3Apick'):
+            return json.dumps([self.pick])
+        if method == 'POST' and suffix.endswith('/labels'):
+            self.writes.append((int(suffix.split('/')[2]), data['labels']))
+            return '{}'
+        if method == 'GET' and suffix.startswith('/issues/'):
+            number = int(suffix.rsplit('/', 1)[-1])
+            return json.dumps(self.details[number])
+        raise AssertionError((path, method))
+
+    def claimed_writes(self):
+        return self.writes
+
+    def test_counts_active_prs_and_claimed_issues_without_double_counting(self):
+        self.toml = b'[repo]\nmax_concurrent_prs = 4\n'
+        self.prs = [
+            pr(1, 1),
+            pr(2, 2, draft=True),
+            pr(3, 3, stuck=True),
+            pr(4, 4, repo='other/repo'),
+        ]
+        self.claimed = [issue(3, ['status:claimed']), issue(5, ['status:claimed']),
+                        issue(6, ['status:claimed'])]
+        self.pick = [issue(10, ['status:pick', 'priority:p0']),
+                     issue(11, ['status:pick', 'priority:p0'])]
+        runner.main()
+        # One active PR plus two claimed issues without PRs leaves one slot.
+        # A stuck PR and its claimed issue are not counted twice.
+        self.assertEqual(self.claimed_writes(), [(10, ['agent:t2', 'status:claimed'])])
+
+    def test_cap_reached_claims_nothing(self):
+        self.toml = b'[repo]\nmax_concurrent_prs = 2\n'
+        self.prs = [pr(1, 1)]
+        self.claimed = [issue(2, ['status:claimed'])]
+        self.pick = [issue(10, ['status:pick', 'priority:p0'])]
+        runner.main()
+        self.assertEqual(self.claimed_writes(), [])
+
+    def test_blocked_candidates_and_priority_order(self):
+        self.toml = b'[repo]\nmax_concurrent_prs = 6\nlow_priority_labels = ["size:small"]\n'
+        self.pick = [
+            issue(20, ['status:pick']),
+            issue(21, ['status:pick', 'priority:p0'], blocked=1),
+            issue(22, ['status:pick', 'priority:p1']),
+            issue(23, ['status:pick', 'priority:p2']),
+            issue(24, ['status:pick', 'priority:p3']),
+            issue(25, ['status:pick', 'size:small']),
+            issue(19, ['status:pick', 'priority:p0']),
+        ]
+        runner.main()
+        self.assertEqual([number for number, _ in self.claimed_writes()], [19, 22, 23, 20, 24, 25])
+
+    def test_existing_agent_label_is_preserved(self):
+        self.toml = b'[repo]\nmax_concurrent_prs = 1\n'
+        self.pick = [issue(30, ['status:pick', 'priority:p0', 'agent:t1'])]
+        runner.main()
+        self.assertEqual(self.claimed_writes(), [(30, ['status:claimed'])])
+
+    def test_remote_config_sets_limit_and_tier(self):
+        self.toml = b'[repo]\nmax_concurrent_prs = 1\ndefault_tier = "t0"\n'
+        self.pick = [issue(40, ['status:pick', 'priority:p0']),
+                     issue(41, ['status:pick', 'priority:p0'])]
+        runner.main()
+        self.assertEqual(self.claimed_writes(), [(40, ['agent:t0', 'status:claimed'])])
+
+    def test_missing_remote_config_uses_defaults(self):
+        self.toml = None
+        self.pick = [issue(40, ['status:pick', 'priority:p0'])]
+        runner.main()
+        self.assertEqual(self.claimed_writes(), [(40, ['agent:t2', 'status:claimed'])])
+
+    def test_public_dispatch_requires_trusted_actor(self):
+        self.private = False
+        runner.EVENT_NAME = 'workflow_dispatch'
+        runner.ACTOR = 'outsider'
+        self.pick = [issue(50, ['status:pick', 'priority:p0'])]
+        runner.main()
+        self.assertEqual(self.claimed_writes(), [])
+
+    def test_public_repo_filters_untrusted_candidate_authors(self):
+        self.private = False
+        self.pick = [issue(60, ['status:pick', 'priority:p0'], user='outsider'),
+                     issue(61, ['status:pick', 'priority:p0'], user='writer')]
+        runner.main()
+        self.assertEqual(self.claimed_writes(), [(61, ['agent:t2', 'status:claimed'])])
+
+    def test_public_repo_unresolved_dependency_detail_is_filtered(self):
+        self.private = False
+        candidate = issue(70, ['status:pick', 'priority:p0'])
+        candidate.pop('issue_dependencies_summary')
+        self.pick = [candidate]
+        self.details[70] = issue(70, ['status:pick', 'priority:p0'], blocked=2)
+        runner.main()
+        self.assertEqual(self.claimed_writes(), [])
+
+
+if __name__ == '__main__':
+    unittest.main()
