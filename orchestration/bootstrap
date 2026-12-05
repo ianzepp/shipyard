@@ -508,18 +508,23 @@ jobs:
       runs_on: '{ro}'
       shipyard_ref: {ref}
 """
+    return {name: add_secret_guidance(name, content) for name, content in files.items()}
+
+
+def add_secret_guidance(name: str, content: str) -> str:
+    # Keep the auditor caller identical to its checked-in workflow.
+    if name == "needs-auditor.yml":
+        return content
     # Only use the commented mapping once the reusable workflow declares LLM_ENV.
-    for name in files:
-        mapping = ("    secrets: inherit\n"
-                   "    # If the reusable workflow declares LLM_ENV, replace inherit with:\n"
-                   "    # secrets:\n"
-                   "    #   APP_ID: ${{ secrets.APP_ID }}\n"
-                   "    #   APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}\n")
-        if name != "pr-review.yml":
-            mapping += "    #   AGENT_TOKEN: ${{ secrets.AGENT_TOKEN }}\n"
-        mapping += "    #   LLM_ENV: ${{ secrets.SHIPYARD_LLM_ENV }}\n"
-        files[name] = files[name].replace("    secrets: inherit\n", mapping)
-    return files
+    mapping = ("    secrets: inherit\n"
+               "    # If the reusable workflow declares LLM_ENV, replace inherit with:\n"
+               "    # secrets:\n"
+               "    #   APP_ID: ${{ secrets.APP_ID }}\n"
+               "    #   APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}\n")
+    if name != "pr-review.yml":
+        mapping += "    #   AGENT_TOKEN: ${{ secrets.AGENT_TOKEN }}\n"
+    mapping += "    #   LLM_ENV: ${{ secrets.SHIPYARD_LLM_ENV }}\n"
+    return content.replace("    secrets: inherit\n", mapping)
 
 
 def sync_labels(repo: str, *, dry: bool) -> None:

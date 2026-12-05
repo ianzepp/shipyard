@@ -63,6 +63,11 @@ class RenderCallersTests(unittest.TestCase):
                    "    #   LLM_ENV: ${{ secrets.SHIPYARD_LLM_ENV }}\n")
         self.assertEqual(files["status-stuck.yml"], checked_in.replace("    secrets: inherit\n", mapping))
 
+    def test_auditor_caller_keeps_checked_in_content(self):
+        source = (HERE.parent / ".github/workflows/needs-auditor.yml").read_text()
+        self.assertIn("    secrets: inherit\n", source)
+        self.assertEqual(bootstrap.add_secret_guidance("needs-auditor.yml", source), source)
+
     def test_include_cso(self):
         files = bootstrap.render_callers('["runner"]', 'v1', include_ceo=False, include_audit=False, include_cso=True)
         caller = files['needs-cso.yml']
@@ -157,6 +162,9 @@ class ModelsStarterTests(unittest.TestCase):
     def test_secret_mapping_is_commented_and_conditional(self):
         files = bootstrap.render_callers('["runner"]', 'main', include_ceo=True, include_audit=True, include_cso=True)
         for name, content in files.items():
+            if name == 'needs-auditor.yml':
+                self.assertNotIn('If the reusable workflow declares LLM_ENV', content)
+                continue
             self.assertIn('#   LLM_ENV: ${{ secrets.SHIPYARD_LLM_ENV }}', content)
             self.assertIn('If the reusable workflow declares LLM_ENV', content)
             self.assertEqual('#   AGENT_TOKEN:' in content, name != 'pr-review.yml')
