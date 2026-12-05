@@ -8,7 +8,7 @@ description: Onboard a GitHub organization or repository onto Shipyard's automat
 Onboard a new GitHub organization or repository so it runs Shipyard's event-driven issue-to-PR automation (`triage → plan → ready → pick → claimed → PR → pr-review → merge`) cleanly, securely, and with zero cross-org coupling.
 
 ```text
-check access → install GitHub App (selected repos) → provision runners → bootstrap labels & workflows → configure .shipyard/config.toml → smoke test
+check access → install GitHub App (selected repos) → provision runners → bootstrap labels & workflows → configure .github/shipyard/config.toml → smoke test
 ```
 
 ## 1. Check Access & Repo Posture
@@ -88,8 +88,8 @@ gh api -X PATCH repos/<owner>/<repo> -F delete_branch_on_merge=true
 
 Pass `--include-ceo` and/or `--include-audit` if you also want `needs-ceo.yml` or `pr-audit.yml`.
 
-### Optional `.shipyard/config.toml`
-Commit `.shipyard/config.toml` in the target repo to declare trusted bot logins, custom skip/gate labels, or repo-specific prompt addenda:
+### Optional `.github/shipyard/config.toml`
+Commit `.github/shipyard/config.toml` in the target repo to declare trusted bot logins, custom skip/gate labels, or repo-specific prompt addenda:
 
 ```toml
 [repo]
@@ -100,13 +100,19 @@ gate_label = ""            # e.g. "rfc" or "language" for operator-gated design 
 gate_ruled_label = ""      # defaults to "<gate_label>:ruled"
 
 [prompts]
-agent = ".shipyard/prompts/agent.md"
-review = ".shipyard/prompts/review.md"
-triage = ".shipyard/prompts/triage.md"
-plan = ".shipyard/prompts/plan.md"
+agent = ".github/shipyard/prompts/agent.md"
+review = ".github/shipyard/prompts/review.md"
+triage = ".github/shipyard/prompts/triage.md"
+plan = ".github/shipyard/prompts/plan.md"
 ```
 
-If an executable `.shipyard/check-changed` script exists in the repo, `run-agent` delegates local hand-in verification to it automatically (otherwise it validates `.commit-message` and runs `cargo fmt` + `cargo check --locked --all-targets` on touched Rust crates if `Cargo.toml` is present).
+If an executable `.github/shipyard/check-changed` script exists in the repo, `run-agent` delegates local hand-in verification to it automatically (otherwise it validates `.commit-message` and runs `cargo fmt` + `cargo check --locked --all-targets` on touched Rust crates if `Cargo.toml` is present).
+
+### Prompt overlays
+
+Layer 1 is the built-in role prompt and its safety rules. Layer 2 loads `context.md` and `<role>.md` from each `orchestration/archetypes/<name>/` listed in `[repo].archetypes`. Layer 3 loads `.github/shipyard/context.md` and `[context]` fields (`environment`, `trust_boundaries`, `sensitive_paths`, `invariants`). Layer 4 loads `.github/shipyard/prompts/<role>.md`, or the inline text or repo-relative file in `[prompts].<role>`, and the `[<role>]` section. Each overlay layer is capped at 4096 bytes. Overlays cannot override safety rules, schemas, read-only boundaries, or rulings. Review reads repository overlays and config from `origin/main`, not the pull request.
+
+Config resolution is `SHIPYARD_CONFIG`, `.github/shipyard/config.toml`, `.github/shipyard.toml`, then legacy `.shipyard/config.toml`. Local `run-agent` and `check-changed` hooks prefer `.github/shipyard/` with a legacy `.shipyard/` fallback.
 
 ## 5. Wire Control Plane & Smoke-Test
 
@@ -115,7 +121,7 @@ If an executable `.shipyard/check-changed` script exists in the repo, `run-agent
 3. Open one small, genuinely useful issue on `<owner>/<repo>` labeled `status:auto` + `status:triage` and verify the full end-to-end chain:
    - `Status Triage` runs as `<app-slug>[bot]` and transitions to `status:ready`
    - `Status Ready` chains immediately and promotes to `status:pick`
-   - Slot allocator claims (`status:claimed`) → `Status Claimed` opens `shipyard/issue-<n>` PR (customize the namespace with `[repo].branch_prefix` in `.shipyard/config.toml`)
+   - Slot allocator claims (`status:claimed`) → `Status Claimed` opens `shipyard/issue-<n>` PR (customize the namespace with `[repo].branch_prefix` in `.github/shipyard/config.toml`)
    - `PR review` runs and passes → reconciler squash-merges and deletes the branch
 
 ## Troubleshooting
@@ -124,5 +130,5 @@ If an executable `.shipyard/check-changed` script exists in the repo, `run-agent
 | --- | --- | --- |
 | Label transition does not trigger downstream workflow | Job wrote with `GITHUB_TOKEN` (GitHub suppresses Actions recursion) | Verify `APP_ID` + `APP_PRIVATE_KEY` (or `AGENT_TOKEN`) secrets exist on the repo/org |
 | `403 Resource not accessible by integration` on reads | Caller workflow missing `issues` / `pull-requests` permissions | Re-run `./orchestration/bootstrap` so callers declare `issues: write` and `pull-requests: read` |
-| Public repo skips automation on bot-labeled issue | Bot login not in `trusted_bots` | Add `<app-slug>[bot]` to `.shipyard/config.toml` and `SHIPYARD_TRUSTED_BOTS` in runner `.env` |
+| Public repo skips automation on bot-labeled issue | Bot login not in `trusted_bots` | Add `<app-slug>[bot]` to `.github/shipyard/config.toml` and `SHIPYARD_TRUSTED_BOTS` in runner `.env` |
 | `Status Claimed` / `Agent` fails to find `models.toml` | `MODELS_TOML` not set and not in `$LANE_DIR/../../cache/models.toml` | Export `MODELS_TOML` in the runner's `.env` |

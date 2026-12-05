@@ -34,6 +34,7 @@ from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import config as shipyard_config
+import prompts
 
 REPO = os.environ.get("REPO", "")
 ISSUE = int(os.environ.get("ISSUE", "0") or "0")
@@ -2519,7 +2520,7 @@ def main() -> int:
         prompt_path = tdir / "prompt.md"
         out_path = tdir / "plan.json"
         schema_path = ORG_TOOLS / "ceo" / "schema.json"
-        prompt_path.write_text(build_board_prompt(ceo_issue, state, root_blockers, sha_main, human_blocked_picks))
+        prompt_path.write_text(build_board_prompt(ceo_issue, state, root_blockers, sha_main, human_blocked_picks) + "\n\n" + prompts.compose_role_overlay("ceo"))
 
         pi_json = ORG_TOOLS / "agent" / "pi-json"
         llm_env = gh_tokens.scrub_env()

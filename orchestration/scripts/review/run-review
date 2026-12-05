@@ -251,8 +251,8 @@ fi
 REVIEW_ADDENDUM=$(python3 - "$TOOLS/lib" "$WORK" <<'PY'
 import sys
 sys.path.insert(0, sys.argv[1])
-import config as shipyard_config
-print(shipyard_config.prompt_addendum("review", sys.argv[2]))
+import prompts
+print(prompts.compose_role_overlay("review", sys.argv[2], from_ref="origin/main"))
 PY
 )
 cat > "$OUT/prompt.md" <<EOF

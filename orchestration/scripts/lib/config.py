@@ -1,7 +1,7 @@
 """Shared org-agnostic configuration loader for Shipyard orchestration scripts.
 
 Resolves runtime settings from environment variables and an optional repo-level
-`.shipyard/config.toml` (or `.github/shipyard.toml`) so Shipyard stays completely
+`.github/shipyard/config.toml` (or `.github/shipyard.toml`) so Shipyard stays completely
 free of org-, host-, or language-specific hardcoding.
 """
 
@@ -46,9 +46,9 @@ def find_repo_root(start: str | Path | None = None) -> Path | None:
 
 
 def load_repo_config(repo_root: str | Path | None = None) -> dict[str, Any]:
-    """Load optional `.shipyard/config.toml` or `.github/shipyard.toml` from `repo_root`."""
+    """Load the first available configured, canonical, single-file, or legacy config."""
     root = Path(repo_root) if repo_root is not None else find_repo_root()
-    key = str(root.resolve()) if root is not None else ""
+    key = (str(root.resolve()) if root is not None else "") + "|" + os.environ.get("SHIPYARD_CONFIG", "")
     if key in _CONFIG_CACHE:
         return _CONFIG_CACHE[key]
 
@@ -58,8 +58,9 @@ def load_repo_config(repo_root: str | Path | None = None) -> dict[str, Any]:
         candidates.append(Path(os.environ["SHIPYARD_CONFIG"]))
     if root is not None:
         candidates.extend([
-            root / ".shipyard" / "config.toml",
+            root / ".github" / "shipyard" / "config.toml",
             root / ".github" / "shipyard.toml",
+            root / ".shipyard" / "config.toml",
         ])
     for cand in candidates:
         if cand.is_file():

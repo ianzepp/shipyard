@@ -21,6 +21,7 @@ PI_JSON = os.path.join(os.environ.get("ORG_TOOLS", os.path.join(ROOT, ".github")
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "lib"))
 import config as shipyard_config
+import prompts
 import gh_tokens
 
 
@@ -249,7 +250,7 @@ def main():
             prompt_path = os.path.join(out_dir, f"prompt-{num}.md")
             verdict_path = os.path.join(out_dir, f"verdict-{num}.json")
             with open(prompt_path, "w") as f:
-                f.write(build_prompt(pr, diff_clean, diff_path, issues_md, reviews_md, open_issues_path, sha))
+                f.write(build_prompt(pr, diff_clean, diff_path, issues_md, reviews_md, open_issues_path, sha) + "\n\n" + prompts.compose_role_overlay("audit", ROOT))
 
             r = subprocess.run(["python3", PI_JSON, "--role", "pr-audit", prompt_path, SCHEMA, verdict_path],
                                capture_output=True, text=True, env=gh_tokens.scrub_env())
