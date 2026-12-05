@@ -22,7 +22,7 @@
 # The job is a worker: it never changes labels, parks, starts rounds or merges. It ends by writing
 # an outcome marker into the status comment (`<!-- agent-outcome: <kind> run:<id> -->`), and the
 # reconciler (the writer of labels, rounds, parks and merges) decides what comes next from it.
-# decides what comes next from it. Kinds: pr, inspected, no-change-open, cut-off, proof-failed,
+# decides what comes next from it. Kinds: pr, no-change-open, cut-off, proof-failed,
 # no-message, bad-done-when, provider-error, failed.
 #
 # The brief is a plan with clock times (first edit by a quarter of the budget, hand-in by three
@@ -647,9 +647,10 @@ fi
 rebase_in_progress && fail "the agent left a rebase in progress (the job owns the branch's history)"
 rejoin_history || fail "join the rebased branch back to its tip"
 
-# An agent that finished cleanly and changed nothing reached a valid outcome (a polish pass on
-# a file that is already in good shape, say): close the issue as inspected with its reasoning,
-# never park it.
+# An implementer that finished cleanly and changed nothing NEVER auto-closes the issue directly:
+# zero-change runs always emit `no-change-open` so `status:reject` (CTO review) verifies on main
+# whether the work is genuinely already complete, blocked on an unexecutable lane check, or a
+# premature punt needing a higher tier.
 # Measured against main, never the branch: a continued branch already carries an earlier run's
 # commit, which may sit in an unmerged pull request; "nothing to change" there is not "done".
 # Unstaging below uses the path form (`git reset -- .`): a bare `git reset` also drops MERGE_HEAD,
@@ -694,17 +695,25 @@ $REPLY"
     exit 0
   fi
   # A .done-when the checker refuses (malformed, or an after-merge command hub cannot run) ends the
-  # round: read as "inspected" it would close the issue on an account nobody can check.
+  # round so review does not read an account nobody can check.
   CHECK=""
   if [ -f .done-when ]; then
     CHECK=$(python3 "$HERE/done-when" .done-when 2>"$RUNNER_TEMP/done-when.err") \
       || end_round "the agent wrote no valid .done-when ($(cat "$RUNNER_TEMP/done-when.err"))" bad-done-when
   fi
-  # Nothing to change is "done" only when nothing is left: an issue whose open items need a
-  # person (a ruling, a hardware receipt) waits for that person instead of closing.
+  OUTCOME=no-change-open
+  if [ ! -f .done-when ]; then
+    status "no changes and no .done-when; awaiting review" "The agent finished without changing anything and did not write a \`.done-when\` account proving the issue is already complete on \`main\`.
+
+Its reasoning:
+
+$REPLY"
+    drop_wip
+    say "no change without .done-when: routed to review"
+    exit 0
+  fi
   if [ "$(printf '%s\n' "$CHECK" | head -n 1)" = partial ]; then
-    OUTCOME=no-change-open
-    status "nothing to change; items left for a person" "The agent changed nothing, and these \"done when\" items are not met:
+    status "nothing to change; items left for review" "The agent changed nothing, and these \"done when\" items are not met:
 
 $(printf '%s\n' "$CHECK" | tail -n +2 | grep -F -- '- [ ]' | grep -vF -- ' — after merge: ')
 
@@ -715,22 +724,20 @@ $REPLY"
     say "no change, items open"
     exit 0
   fi
-  OUTCOME=inspected
-  # Its account is recorded too: an after-merge item here is run by hub's verify-merged on the current
-  # build once the reconciler closes the issue as inspected (main already holds the code it judged).
-  INSPECTED=""
-  [ -n "$CHECK" ] && INSPECTED="Done when:
+  # Even when the agent wrote a complete .done-when claiming everything is already on main,
+  # route through no-change-open -> status:reject so a second check verifies on main before closing.
+  INSPECTED="Done when:
 
 $(printf '%s\n' "$CHECK" | tail -n +2)
 
 "
-  status "inspected, no change needed" "The agent finished without changing anything.
+  status "no changes; claiming already satisfied (awaiting review)" "The agent finished without changing anything and claimed every \"done when\" item is already satisfied on \`main\` (pending verification by \`status:reject\`).
 
 ${INSPECTED}Its reasoning:
 
 $REPLY"
   drop_wip
-  say "no change: inspected"
+  say "no change (claimed satisfied): routed to review"
   exit 0
 fi
 git reset -q -- .

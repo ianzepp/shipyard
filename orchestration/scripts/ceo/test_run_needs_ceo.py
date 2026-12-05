@@ -569,6 +569,150 @@ class ScheduledCeoTests(unittest.TestCase):
                 self.assertNotIn('ianzepp', prompt)
                 self.assertEqual(prompt.count('CEO repository guidance'), int(bool(addendum)))
 
+    def test_annotate_note_refs_resolves_open_closed_and_pr_states(self):
+        by_num = {
+            9507: _issue(9507, ["status:ready"]),
+            10647: _issue(10647, ["status:parked", "needs:human"]),
+        }
+        gcache = ceo.GraphCache(by_num, is_public=False)
+
+        calls: list[tuple] = []
+
+        def fake_gh_json(*args, **kwargs):
+            calls.append(args)
+            if args == ("api", "repos/o/r/issues/10282"):
+                return {"number": 10282, "state": "closed", "repository_url": "https://api.github.com/repos/o/r"}
+            if args == ("api", "repos/o/r/issues/11050"):
+                return {
+                    "number": 11050,
+                    "state": "closed",
+                    "pull_request": {"merged_at": "2026-12-05T15:00:00Z"},
+                    "repository_url": "https://api.github.com/repos/o/r",
+                }
+            return None
+
+        with mock.patch.object(ceo, "REPO", "o/r"), mock.patch.object(ceo, "gh_json", side_effect=fake_gh_json):
+            note = (
+                "2026-12-05T13:18 Returning #9507 to ready while #10282 and #10647 are held "
+                "(see #11050 and other/repo#999)."
+            )
+            annotated = ceo.annotate_note_refs(note, owner_num=9507, by_num=by_num, gcache=gcache)
+            # Repeat call hits cache for #10282 and #11050.
+            annotated2 = ceo.annotate_note_refs(note, owner_num=9507, by_num=by_num, gcache=gcache)
+
+        self.assertEqual(annotated, annotated2)
+        self.assertIn("[live refs: #10282=closed, #10647=open(needs:human), #11050=PR merged]", annotated)
+        self.assertNotIn("#9507=", annotated)
+        self.assertNotIn("#999=", annotated)
+        # Only #10282 and #11050 required API calls; #10647 came from by_num.
+        self.assertEqual(len(calls), 2)
+
+    def test_build_board_prompt_annotates_stale_hold_notes_and_includes_rule(self):
+        by_num = {
+            3970: _issue(3970, ["status:split"]),
+            9507: _issue(9507, ["status:ready"]),
+        }
+        gcache = ceo.GraphCache(by_num, is_public=False)
+        state = _base_state({})
+        state.update(
+            by_num=by_num,
+            graph_cache=gcache,
+            special_epics=[],
+            stuck_agent_prs=[],
+            unpicked_p0=[],
+            stale_claimed=[],
+            stalled_triage=[],
+            done_parents=[],
+            audited_done_parents=set(),
+            assigned_no_human=[],
+            actionable_ready=[by_num[9507]],
+            legacy_parked_no_human=[],
+            unlabeled_leaf=[],
+        )
+        root_blockers = [{
+            "number": 3970,
+            "title": "Expose dot4",
+            "unblocks_pick_count": 1,
+            "blocked_picks": [9999],
+            "unblocks_ready_count": 0,
+            "blocked_ready": [],
+            "labels": ["status:split"],
+            "assignees": [],
+            "notes": [],
+            "open_sub_issues": [{
+                "number": 9507,
+                "title": "Lower dot4",
+                "labels": ["status:ready"],
+                "assignees": [],
+                "notes": ["2026-12-05T13:18 Returning to ready while prerequisite #10282 is operator-held."],
+            }],
+        }]
+
+        def fake_gh_json(*args, **kwargs):
+            if args == ("api", "repos/o/r/issues/10282"):
+                return {"number": 10282, "state": "closed", "repository_url": "https://api.github.com/repos/o/r"}
+            return None
+
+        with mock.patch.object(ceo, "REPO", "o/r"), mock.patch.object(ceo, "ISSUE", 11062), \
+             mock.patch.object(ceo, "gh_json", side_effect=fake_gh_json):
+            prompt = ceo.build_board_prompt(_issue(11062, ["ceo-report"]), state, root_blockers, "deadbeef")
+
+        self.assertIn("Verify holds against live state (never trust stale hold comments)", prompt)
+        self.assertIn("prerequisite #10282 is operator-held. [live refs: #10282=closed]", prompt)
+
+    def test_execute_plan_rejects_wiring_closed_blockers_and_closed_targets(self):
+        open_ready = _issue(9507, ["status:ready"])
+        closed_blk = _issue(10282, ["language:ruled"], state="closed")
+        closed_tgt = _issue(9001, ["status:ready"], state="closed")
+        open_blk = _issue(10647, ["status:parked", "needs:human"])
+        issues_by_num = {
+            9507: open_ready,
+            10282: closed_blk,
+            9001: closed_tgt,
+            10647: open_blk,
+        }
+        state = _base_state({})
+        state.update(
+            by_num={9507: open_ready, 10647: open_blk},
+            busy_issues=set(),
+            special_issue_nums=set(),
+            done_parents=[],
+            audited_done_parents=set(),
+        )
+        plan = {
+            "wire_blocked_by_ops": [
+                {"issue": 9507, "blocker": 10282, "reason": "stale hold note"},
+                {"issue": 9001, "blocker": 10647, "reason": "closed target"},
+            ],
+            "create_issue_ops": [
+                {
+                    "title": "Follow-up",
+                    "body": "Work",
+                    "labels": ["status:ready"],
+                    "blocked_by": [10282],
+                    "reason": "closed blocker on create",
+                },
+            ],
+        }
+
+        def fake_gh_json(*args, **kwargs):
+            if len(args) == 2 and args[0] == "api" and args[1].startswith("repos/o/r/issues/"):
+                num = int(args[1].rsplit("/", 1)[-1])
+                return issues_by_num.get(num)
+            return None
+
+        with mock.patch.object(ceo, "REPO", "o/r"), mock.patch.object(ceo, "ISSUE", 11062), \
+             mock.patch.object(ceo, "gh_json", side_effect=fake_gh_json), \
+             mock.patch.object(ceo, "gh") as mock_gh:
+            executed, rejected = ceo.execute_plan(plan, state, dry_run=False)
+
+        self.assertEqual(executed, [])
+        self.assertEqual(len(rejected), 3)
+        self.assertTrue(any("blocker #10282 is closed" in r for r in rejected), rejected)
+        self.assertTrue(any("target issue #9001 is closed" in r for r in rejected), rejected)
+        self.assertTrue(any("blocker #10282: issue is closed" in r for r in rejected), rejected)
+        mock_gh.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -608,6 +608,8 @@ class GraphCache:
         self._closed_sub_max_ts: dict[int, float | None] = {}
         self._blockers: dict[int, list[dict]] = {}
         self._comments: dict[int, list[dict]] = {}
+        self._ref_status: dict[int, str | None] = {}
+        self._ref_lookups = 0
 
     def _get_node(self, num: int) -> dict | None:
         with self._lock:
@@ -785,6 +787,69 @@ class GraphCache:
         if m:
             return f"body hint: {m.group(1).strip()[:200]}"
         return ""
+
+    @staticmethod
+    def _format_ref_status(item: dict) -> str:
+        if "pull_request" in item:
+            pr = item.get("pull_request") or {}
+            if isinstance(pr, dict) and pr.get("merged_at"):
+                return "PR merged"
+            return f"PR {item.get('state') or 'unknown'}"
+        state = (item.get("state") or "").lower()
+        if state == "closed":
+            reason = (item.get("state_reason") or "").lower()
+            return "closed(not_planned)" if reason == "not_planned" else "closed"
+        if state == "open":
+            lbls = label_set(item)
+            if lbls & {"needs:human", "needs-human"}:
+                return "open(needs:human)"
+            if is_unruled_language(lbls):
+                return "open(language)"
+            for stage in (
+                "status:claimed",
+                "status:pick",
+                "status:reject",
+                "needs:cto",
+                "needs:judge",
+                "status:ready",
+                "status:triage",
+                "status:plan",
+                "status:parked",
+                "status:split",
+            ):
+                if stage in lbls:
+                    return f"open({stage})"
+            return "open"
+        return state or "unknown"
+
+    def get_issue_ref_status(self, num: int, *, max_lookups: int = 40) -> str | None:
+        """Return live state string (`closed`, `open(needs:human)`, `PR merged`, ...) for `#num`.
+
+        Uses the already-fetched open issues map first (zero API calls), falling back to a bounded
+        cached `repos/{REPO}/issues/{num}` fetch so stale hold comments citing closed blockers are
+        explicitly annotated as `closed`.
+        """
+        if num <= 0:
+            return None
+        existing = self.by_num.get(num) or self._get_node(num)
+        if isinstance(existing, dict) and existing.get("state"):
+            return self._format_ref_status(existing)
+        with self._lock:
+            if num in self._ref_status:
+                return self._ref_status[num]
+            if self._ref_lookups >= max_lookups:
+                return None
+            self._ref_lookups += 1
+        try:
+            data = gh_json("api", f"repos/{REPO}/issues/{num}", check=False)
+        except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired):
+            data = None
+        status: str | None = None
+        if isinstance(data, dict) and data.get("number") == num and self._is_same_repo(data):
+            status = self._format_ref_status(data)
+        with self._lock:
+            self._ref_status[num] = status
+        return status
 
 
 SPECIAL_ACTIONABLE_CLASSES = frozenset({
@@ -1427,6 +1492,42 @@ def fmt_issue_line(it: dict, *, audited_done_parents: set[int] | None = None) ->
     return f"- #{it['number']} [{', '.join(lbls) or 'unlabeled'}]{ex_s}: {(it.get('title') or '')[:95]}"
 
 
+_ISSUE_REF_RE = re.compile(r"(?<![A-Za-z0-9_/.-])#(\d+)\b")
+
+
+def annotate_note_refs(
+    note: str,
+    *,
+    owner_num: int,
+    by_num: dict[int, dict],
+    gcache: GraphCache | None,
+) -> str:
+    """Append live state of `#N` issue references mentioned in a historical note."""
+    refs: list[int] = []
+    seen: set[int] = {owner_num}
+    for m in _ISSUE_REF_RE.finditer(note):
+        n = int(m.group(1))
+        if n > 0 and n not in seen:
+            seen.add(n)
+            refs.append(n)
+            if len(refs) >= 5:
+                break
+    if not refs:
+        return note
+    tags: list[str] = []
+    for n in refs:
+        st: str | None = None
+        if gcache is not None:
+            st = gcache.get_issue_ref_status(n)
+        elif n in by_num and by_num[n].get("state"):
+            st = GraphCache._format_ref_status(by_num[n])
+        if st:
+            tags.append(f"#{n}={st}")
+    if not tags:
+        return note
+    return f"{note} [live refs: {', '.join(tags)}]"
+
+
 def build_board_prompt(
     ceo_issue: dict,
     state: dict,
@@ -1497,7 +1598,9 @@ def build_board_prompt(
                 f"- #{num} [{', '.join(lbls) or 'unlabeled'}] ({'; '.join(extras)}): {(it.get('title') or '')[:90]}"
             )
             for note in nd.get("notes") or []:
-                special_lines.append(f"    note: {note}")
+                special_lines.append(
+                    f"    note: {annotate_note_refs(note, owner_num=num, by_num=by_num, gcache=gcache)}"
+                )
 
     stuck_lines = []
     for p in state["stuck_agent_prs"]:
@@ -1507,7 +1610,9 @@ def build_board_prompt(
             f"labels={p['pr_labels']} checks={p['checks']} linked=#{p['linked_issue']}({p['linked_state']}, {p['linked_labels']}): {p['title'][:85]}"
         )
         for note in p.get("notes") or []:
-            stuck_lines.append(f"    note: {note}")
+            stuck_lines.append(
+                f"    note: {annotate_note_refs(note, owner_num=p['number'], by_num=by_num, gcache=gcache)}"
+            )
 
     blocker_lines = []
     for rb in root_blockers[:25]:
@@ -1523,14 +1628,18 @@ def build_board_prompt(
             f"[{', '.join(rb['labels']) or 'unlabeled'}]{asg}: {rb['title']}"
         )
         for note in rb["notes"]:
-            blocker_lines.append(f"    note: {note}")
+            blocker_lines.append(
+                f"    note: {annotate_note_refs(note, owner_num=rb['number'], by_num=by_num, gcache=gcache)}"
+            )
         for sub in rb["open_sub_issues"][:5]:
             sasg = f" assigned={sub['assignees']}" if sub["assignees"] else ""
             blocker_lines.append(
                 f"    sub-issue #{sub['number']} [{', '.join(sub['labels']) or 'unlabeled'}]{sasg}: {sub['title']}"
             )
             for sn in sub["notes"]:
-                blocker_lines.append(f"      note: {sn}")
+                blocker_lines.append(
+                    f"      note: {annotate_note_refs(sn, owner_num=sub['number'], by_num=by_num, gcache=gcache)}"
+                )
 
     human_blocked_lines = []
     for hb in (human_blocked_picks or [])[:25]:
@@ -1547,6 +1656,7 @@ Your job is **proactive repo-wide process orchestration** — you NEVER write co
 # Bias Toward Process Action (Never Just Complain)
 - **Fix process problems directly using your structured ops instead of writing complaints about them.** Do NOT note a solvable process problem in `diagnosis` or `next_focus` (a stuck managed PR, a stalled `status:triage` issue, an already-audited parent, a falsely closed prerequisite cited by a CTO/compaction note, a duplicate follow-up, a stale claim, an unassigned/misrouted blocker, or a non-P0/P1 pick permanently blocked behind `needs:human`) and leave it untouched.
 - If a hard guardrail prevents acting (e.g., `needs:human` or unruled `language`), name the exact 1–5 root blocker issue numbers in `diagnosis` so the operator immediately sees which decisions unlock the largest fan-out.
+- **Verify holds against live state (never trust stale hold comments):** Earlier comments such as *"Returning to ready while prerequisite #N is operator-held"* are point-in-time snapshots that go stale as soon as `#N` closes. Always check live GitHub state (`blocked_by`, Section 2 open root blockers, and inline `[live refs: #N=...]` annotations). If a previously cited blocker `#N` is now **`closed`** and the issue has no remaining open `blocked_by` (e.g., it appears in Section 5 `Top Actionable status:ready`), the earlier hold is **obsolete**: NEVER report `#N` as an active operator hold, NEVER emit `wire_blocked_by_ops` for a closed blocker, and DO promote or advance the unblocked issue normally. Only treat a blocker as an active operator hold when it is **currently open** with `needs:human` or unruled `language`.
 - **Stop parent-audit ping-pong:** Issues in Section 5 tagged `(audited-parent-ready)` already had `status-triage` verify after their children closed that remaining work still exists on `main`. **NEVER send `(audited-parent-ready)` issues back to `status:triage`** — promote them to `status:pick` (or route to `status:plan` if they need a fresh split). Only send *unaudited* parents in Section 4 (`Open parents with 100% closed sub-issues`) to `status:triage` (or close them via `close_ops` if notes prove 100% of acceptance criteria landed).
 
 # Hub Orchestration Mechanics (Live Architecture)
@@ -1987,6 +2097,12 @@ def execute_plan(plan: dict, state: dict, *, dry_run: bool = False) -> tuple[lis
             if not it or not bit or "pull_request" in it or "pull_request" in bit:
                 rejected.append(f"{tag}: target or blocker is not a trusted issue")
                 continue
+            if it.get("state") != "open":
+                rejected.append(f"{tag}: target issue #{num} is {it.get('state') or 'not open'}")
+                continue
+            if bit.get("state") != "open":
+                rejected.append(f"{tag}: blocker #{blk} is {bit.get('state') or 'not open'} (do not wire closed blockers)")
+                continue
             if (label_set(it) | label_set(bit)) & PROTECTED_LABELS:
                 rejected.append(f"{tag}: protected CEO issue")
                 continue
@@ -2155,6 +2271,9 @@ def execute_plan(plan: dict, state: dict, *, dry_run: bool = False) -> tuple[lis
                 bit = fetch_target(blk_num)
                 if not bit or not bit.get("id") or "pull_request" in bit:
                     blocker_err = f"blocker #{blk_num}: not found or untrusted"
+                    break
+                if bit.get("state") != "open":
+                    blocker_err = f"blocker #{blk_num}: issue is {bit.get('state') or 'not open'} (cannot block on closed issue)"
                     break
                 blocker_ids.append((blk_num, bit["id"]))
             if blocker_err:
