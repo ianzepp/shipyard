@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""run-status-ready: deterministic event-driven status:ready + status:auto -> status:pick promoter.
+
+Triggered immediately when an open non-PR issue carries both `status:ready` and `status:auto`
+(whether `status:ready` or `status:auto` was applied second, or via workflow_dispatch).
+Zero LLM, zero checkout: verifies eligibility guards and flips `status:ready` + `status:auto`
+to `status:pick` using a repo-scoped, least-privilege App token or PAT.
+
+Env: REPO, ISSUE, GH_TOKEN, optional ACTOR, EVENT_NAME.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from urllib.parse import quote
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import config as shipyard_config
+import gh_tokens
+
+REPO = os.environ["REPO"]
+ISSUE = int(os.environ["ISSUE"])
+ACTOR = os.environ.get("ACTOR", "")
+EVENT_NAME = os.environ.get("EVENT_NAME", "issues")
+READY = "status:ready"
+AUTO = "status:auto"
+PICK = "status:pick"
+AUTO_PRIORITIES = {"priority:p0", "priority:p1"}
+TRUSTED_ASSOC = {"OWNER", "MEMBER", "COLLABORATOR"}
+TRUSTED_BOTS = shipyard_config.trusted_bots()
+SKIP_LABELS = shipyard_config.skip_labels()
+HOLD_LABELS = {
+    "status:parked",
+    "status:reject",
+    "status:bundled",
+    "needs:human",
+    "needs-human",
+    "needs:judge",
+    "needs:cto",
+    "needs:metal",
+    "needs:cuda",
+    "status:plan",
+    "status:plan-review",
+    "status:triage",
+}
+_PERM_CACHE: dict[str, bool] = {}
+
+
+def gh(*args: str, check: bool = True) -> str:
+    return gh_tokens.run_gh(args, timeout=60, check=check)
+
+
+def gh_json(*args: str, check: bool = True):
+    out = gh(*args, check=check)
+    if not out.strip():
+        return None
+    return json.loads(out)
+
+
+def has_write_access(login: str) -> bool:
+    if not login:
+        return False
+    if login in TRUSTED_BOTS:
+        return True
+    if login not in _PERM_CACHE:
+        resp = gh_json("api", f"repos/{REPO}/collaborators/{quote(login, safe='')}/permission", check=False) or {}
+        _PERM_CACHE[login] = resp.get("permission", "") in ("admin", "maintain", "write")
+    return _PERM_CACHE[login]
+
+
+def is_trusted(item: dict) -> bool:
+    if item.get("author_association") in TRUSTED_ASSOC:
+        return True
+    login = (item.get("user") or {}).get("login") or ""
+    return has_write_access(login)
+
+
+def never_worked(labels: set[str]) -> bool:
+    skip = set(SKIP_LABELS)
+    if "language:ruled" in labels:
+        skip.discard("language")
+    return bool(skip & labels) or any(lb == "peer" or lb.startswith("peer:") for lb in labels)
+
+
+def issue_of(branch: str) -> int | None:
+    m = re.search(r"(?:^|/)issue-(\d+)(?:$|[^0-9])", branch or "")
+    return int(m.group(1)) if m else None
+
+
+def delete_label(lb: str) -> None:
+    proc = subprocess.run(
+        ["gh", "api", "-X", "DELETE", f"repos/{REPO}/issues/{ISSUE}/labels/{quote(lb, safe='')}"],
+        capture_output=True, text=True, timeout=60,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout).strip()
+        if "404" in err or "Not Found" in err:
+            return
+        raise RuntimeError(f"DELETE label {lb}: {err[:300]}")
+
+
+def has_open_pr() -> bool:
+    pages = gh_json("api", "--paginate", "--slurp", f"repos/{REPO}/pulls?state=open&per_page=100", check=True) or []
+    prs = [p for pg in pages for p in (pg if isinstance(pg, list) else [pg])]
+    for p in prs:
+        head_repo = ((p.get("head") or {}).get("repo") or {}).get("full_name") or ""
+        if head_repo != REPO:
+            continue
+        if issue_of((p.get("head") or {}).get("ref") or "") == ISSUE:
+            return True
+    return False
+
+
+def main() -> int:
+    repo_info = gh_json("api", f"repos/{REPO}") or {}
+    is_public = not bool(repo_info.get("private", False))
+    if is_public and not has_write_access(ACTOR):
+        print(f"skipping {REPO}#{ISSUE}: triggering actor {ACTOR!r} lacks write access on public repo")
+        return 0
+
+    iss = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
+    if "pull_request" in iss:
+        print(f"skipping {REPO}#{ISSUE}: pull request, not an issue")
+        return 0
+    if iss.get("state") != "open":
+        print(f"skipping {REPO}#{ISSUE}: issue is {iss.get('state')}")
+        return 0
+
+    existing = {lb["name"] for lb in (iss.get("labels") or [])}
+    auto_reason = AUTO if AUTO in existing else next((p for p in ("priority:p0", "priority:p1") if p in existing), "")
+    if READY not in existing or not auto_reason:
+        print(f"skipping {REPO}#{ISSUE}: requires {READY} plus {AUTO} or priority:p0/p1 (have: {sorted(existing)})")
+        return 0
+    if is_public and not is_trusted(iss):
+        print(f"skipping {REPO}#{ISSUE}: untrusted issue author on public repo")
+        return 0
+    if iss.get("assignees"):
+        print(f"skipping {REPO}#{ISSUE}: issue is assigned")
+        return 0
+    blocked_by_labels = sorted(HOLD_LABELS & existing)
+    if blocked_by_labels:
+        print(f"skipping {REPO}#{ISSUE}: held by labels {blocked_by_labels}")
+        return 0
+    if never_worked(existing):
+        print(f"skipping {REPO}#{ISSUE}: never-worked label present ({sorted(existing)})")
+        return 0
+    subs = iss.get("sub_issues_summary") or {}
+    if "status:split" in existing and (subs.get("total") or 0) > (subs.get("completed") or 0):
+        print(f"skipping {REPO}#{ISSUE}: status:split parent still has open sub-issues")
+        return 0
+    if has_open_pr():
+        print(f"skipping {REPO}#{ISSUE}: issue already has an open PR")
+        return 0
+
+    added_pick = PICK not in existing
+    if added_pick:
+        gh("api", f"repos/{REPO}/issues/{ISSUE}/labels", "-f", f"labels[]={PICK}")
+    drop_labels = (READY, AUTO, "status:claimed") if added_pick else (READY, AUTO)
+    for drop_lbl in drop_labels:
+        if drop_lbl in existing:
+            delete_label(drop_lbl)
+
+    print(f"status-ready: promoted {REPO}#{ISSUE} ({READY} + {auto_reason} -> {PICK})")
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a") as sf:
+            sf.write(f"**Status Ready #{ISSUE}:** `{READY}` + `{auto_reason}` → `{PICK}`\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

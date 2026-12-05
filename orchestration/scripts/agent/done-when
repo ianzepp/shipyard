@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""done-when <file>: check the agent's account of the issue's "done when" items and render it.
+
+The agent writes .done-when (JSON) before it hands in, one entry per "done when" item of the
+issue, in the issue's own words:
+
+    {"items": [{"item": "...", "met": true,  "evidence": "test or command that shows it"},
+               {"item": "...", "met": false, "evidence": "what is left, or who must decide"},
+               {"item": "...", "met": "after_merge", "evidence": "faber corpus corpus/... --filter x"}]}
+
+`after_merge` (operator 2026-11-25): agents never build faber, so an item only running faber can
+show (a corpus case, `faber run`, `faber check`) is shown after the merge, on the Build faber binary
+that contains it. Its evidence is the exact command(s), one per line; the item counts as met for
+Fixes and renders as `- [ ] <item> — after merge: <cmd>; <cmd>` (never ticked: nothing has run
+yet). Hub's verify-merged runs those commands once the build has the merge commit and reopens the
+issue when one fails; it parses this line with a copy of the validator below, so keep them in step.
+
+A pull request may do part of an issue (operator 2026-11-22: progress is fine when it is
+cohesive and breaks nothing); what it must never do is claim the whole. So the job decides from
+this file, not from the agent's prose, whether the pull request closes the issue (`Fixes`, every
+item met) or only makes progress on it (`Refs`), and the Claude review checks each claim.
+
+Prints `all` or `partial` on the first line, then the checklist as Markdown. Exits 2, with the
+reason on stderr, when the file is missing or malformed.
+"""
+import json
+import re
+import sys
+
+# GitHub closes an issue for "fixes #12" anywhere in a pull request's description, so a
+# done-when item that quotes such words would close an issue the job chose to leave open
+# (Refs). After a closing keyword, a reference (#12, owner/repo#12, or an issue's URL) is
+# rewritten as plain words.
+CLOSING = re.compile(r"\b(close[sd]?|fix(?:e[sd])?|resolve[sd]?)(\s*:?\s+)(?:([\w.-]+/[\w.-]+)?#(\d+)"
+                     r"|(?:https?://)?(?:www\.)?github\.com/([\w.-]+/[\w.-]+)/issues/(\d+))", re.I)
+
+
+def unclose(text):
+    def plain(m):
+        repo, num = (m.group(3), m.group(4)) if m.group(4) else (m.group(5), m.group(6))
+        return f"{m.group(1)}{m.group(2)}{repo + ' ' if repo else ''}issue {num}"
+    return CLOSING.sub(plain, text)
+
+
+# An item is met only by evidence that was shown. 11-25 closure audit: five issues closed on
+# items marked met whose evidence said the check had not run ("not rerun", "skipped", a stage
+# that "stops" at a failure, a base comparison never made), and the review passed them. Such an
+# item counts as open, whatever "met" says, so the pull request is progress (Refs), not Fixes.
+NOT_SHOWN = re.compile(
+    r"\b(not (?:re-?)?run|(?:was|were|did|could|can)(?:n['’]t| not) (?:be )?(?:re-?)?run|not (?:re-?)?checked"
+    r"|not verified|unverified|(?:was|were|is|are|been) skipped|cannot run|could not run|unable to run|not executed"
+    r"|(?:stops|stopped) at (?:stage|the first|an? (?:earlier|pre-existing))|(?:base|baseline) (?:is|was) the (?:branch )?head)\b",
+    re.I)
+
+
+EVIDENCE_MAX = 400
+
+# An after-merge command is run unattended on hub's lean (Cranelift-only) build with no GPU, so it
+# must be one hub can run: `faber corpus|run|check`, one per line, clif-jit on the cpu device (no
+# other `--device`; no `--target` but clif-jit, and none at all for check, whose targets are emitters).
+# Never the MIR interpreter, a shell or quote character, a path outside the checkout, a URL, or `#`
+# or a closing keyword (in a pull request description, "fixes #12" closes an issue). An item hub
+# cannot run this way (a GPU device, another target) stays `"met": false`.
+AFTER_MERGE_FORMS = ("faber corpus ", "faber run ", "faber check ")
+AFTER_MERGE_BANNED = re.compile(r"(?:--device|--target|-t)[ =]?interpreter|\s-c|[;|&$`><#'\"]|\.\.|http|://", re.I)
+AFTER_MERGE_CLOSING = re.compile(r"(?:^|\s)(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?=\s|$)", re.I)
+AFTER_MERGE_MARK = " — after merge: "
+
+
+def after_merge_refusal(c):
+    """Why hub cannot run this command unattended, or None."""
+    if not c.startswith(AFTER_MERGE_FORMS):
+        return "is not a `faber corpus|run|check ...` command"
+    if AFTER_MERGE_BANNED.search(c):
+        return "uses the interpreter, `-c`, a shell or quote character, `..` or a URL"
+    if AFTER_MERGE_CLOSING.search(c):
+        return "contains a closing keyword"
+    tokens = c.split()
+    sub, end, i = tokens[1], (tokens.index("--") if "--" in tokens else len(tokens)), 2
+    while i < end:
+        a = tokens[i]
+        if a in ("--target", "-t", "--device"):
+            key, val, i = a, (tokens[i + 1] if i + 1 < end else ""), i + 2
+        elif a.startswith(("--target=", "--device=")):
+            (key, val), i = a.split("=", 1), i + 1
+        elif a.startswith("-t") and not a.startswith("--") and len(a) > 2:
+            key, val, i = "-t", a[2:].lstrip("="), i + 1
+        else:
+            i += 1
+            continue
+        if key == "--device" and val != "cpu":
+            return f"names device {val!r}: hub runs the cpu device only"
+        if key != "--device" and sub == "check":
+            return "names a target: hub runs `faber check` with no target"
+        if key != "--device" and val != "clif-jit":
+            return f"names target {val!r}: hub runs clif-jit only"
+    return None
+
+
+def after_merge_commands(evidence):
+    """The commands of an after_merge item, or a reason they are refused (str)."""
+    cmds = [" ".join(line.split()) for line in evidence.splitlines() if line.strip()]
+    if not cmds:
+        return "no command"
+    for c in cmds:
+        why = after_merge_refusal(c)
+        if why:
+            return f"{c[:80]!r} {why}"
+    return cmds
+
+
+def main():
+    try:
+        data = json.load(open(sys.argv[1]))
+    except (OSError, ValueError) as e:
+        sys.exit(print(f"no readable .done-when: {e}", file=sys.stderr) or 2)
+    items = data.get("items") if isinstance(data, dict) else None
+    if not isinstance(items, list) or not items:
+        sys.exit(print('.done-when needs {"items": [...]} with one entry per "done when" item', file=sys.stderr) or 2)
+    lines = []
+    for n, it in enumerate(items, 1):
+        if not isinstance(it, dict):
+            sys.exit(print(f"item {n} is not an object", file=sys.stderr) or 2)
+        item, met, evidence = it.get("item"), it.get("met"), it.get("evidence")
+        if not isinstance(item, str) or not item.strip():
+            sys.exit(print(f'item {n}: "item" must be the done-when item\'s text', file=sys.stderr) or 2)
+        if not isinstance(met, bool) and met != "after_merge":
+            sys.exit(print(f'item {n}: "met" must be true, false or "after_merge"', file=sys.stderr) or 2)
+        if not isinstance(evidence, str) or not evidence.strip():
+            sys.exit(print(f'item {n}: "evidence" must say how it is shown (met) or what is left (not met)', file=sys.stderr) or 2)
+        one = lambda s: unclose(" ".join(s.split()))
+        # The mark is what hub's verify-merged looks for: only the job writes it.
+        if AFTER_MERGE_MARK.strip() in " ".join(item.split()) or AFTER_MERGE_MARK.strip() in " ".join(evidence.split()):
+            sys.exit(print(f'item {n}: the text "{AFTER_MERGE_MARK.strip()}" is the job\'s own mark; do not write it', file=sys.stderr) or 2)
+        if met == "after_merge":
+            cmds = after_merge_commands(evidence)
+            if isinstance(cmds, str):
+                sys.exit(print(f'item {n}: after_merge evidence must be faber commands, one per line: {cmds}', file=sys.stderr) or 2)
+            lines.append(f"- [ ] {one(item)}{AFTER_MERGE_MARK}{'; '.join(cmds)}")
+            continue
+        if met and NOT_SHOWN.search(evidence):
+            met = it["met"] = False
+            evidence += " (counted as open: the evidence says the check did not run)"
+        # One line of evidence (operator 11-25: terse records); the whole account is in the job log.
+        ev = one(evidence)
+        ev = ev if len(ev) <= EVIDENCE_MAX else ev[:EVIDENCE_MAX].rsplit(" ", 1)[0] + " …"
+        lines.append(f"- [{'x' if met else ' '}] {one(item)} — {ev}")
+    print("all" if all(it["met"] in (True, "after_merge") for it in items) else "partial")
+    print("\n".join(lines))
+
+
+if __name__ == "__main__":
+    main()

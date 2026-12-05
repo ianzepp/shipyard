@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""post-review <claude-json> <pr>: turn Claude's structured review into a GitHub review.
+
+<claude-json> is `claude -p --output-format json --json-schema ...` output; its structured
+answer (summary and findings, .github/review/schema.json) is validated here, never parsed out
+of prose. One review is posted on the pull request (event COMMENT; the job's result is the
+gate): blocking findings first, then non-blocking ones (residual items), each as an inline
+comment where it names a line the pull request touches, else in the review body.
+
+The verdict is written to the file named by $VERDICT_FILE ("blocking" or "clear") as the very
+last step; run-review decides from that file alone. No file means the review did not complete
+(a crash, an invalid answer), which must never read as blocking findings, so exit codes carry
+no verdict.
+"""
+import hashlib
+import json
+import os
+import subprocess
+import sys
+
+SEVERITIES = ("blocking", "follow-up")
+
+
+def answer(path):
+    raw = json.load(open(path))
+    data = raw.get("structured_output")
+    if data is None:
+        text = raw.get("result", "")
+        try:
+            data = json.loads(text[text.index("{"): text.rindex("}") + 1])
+        except ValueError:
+            return None, raw
+    return data, raw
+
+
+def valid(data):
+    if not isinstance(data, dict) or not isinstance(data.get("summary"), str):
+        return False
+    findings = data.get("findings")
+    if not isinstance(findings, list):
+        return False
+    return all(isinstance(f, dict) and f.get("severity") in SEVERITIES
+               and isinstance(f.get("title"), str) for f in findings)
+
+
+def gh_api(path, payload, token=None):
+    tok = token or os.environ.get("APP_TOKEN") or None
+    env = None
+    if tok:
+        env = dict(os.environ)
+        env["GH_TOKEN"] = tok
+    return subprocess.run(["gh", "api", "-X", "POST", path, "--input", "-"],
+                          input=json.dumps(payload), capture_output=True, text=True, env=env)
+
+
+def main():
+    data, raw = answer(sys.argv[1])
+    pr = sys.argv[2]
+    repo = os.environ["REPO"]
+    run_url = os.environ.get("RUN_URL", "")
+    if not valid(data):
+        print("Claude's answer is not a valid review:")
+        print(json.dumps(raw)[:2000])
+        return 2
+    findings = [f for f in data["findings"] if f["severity"] == "blocking"]
+    follow_ups = [f for f in data["findings"] if f["severity"] == "follow-up"]
+    blocking = findings
+    verdict = (f"**PR review: {len(blocking)} blocking** — this holds the merge."
+               if blocking else "**PR review: no blocking findings.**")
+    if follow_ups:
+        existing_keys = set()
+        q = f'repo:{repo} is:issue "pr-followup pr:{pr}"'
+        sr = subprocess.run(
+            ["gh", "api", "--paginate", "search/issues", "-X", "GET", "-f", f"q={q}", "-f", "per_page=100", "-q", ".items[].body // \"\""],
+            capture_output=True, text=True,
+        )
+        if sr.returncode != 0:
+            print(f"::warning::skipping follow-up filing: dedup search failed: {(sr.stderr or sr.stdout).strip()[:200]}")
+            follow_ups = []
+        else:
+            for line in sr.stdout.splitlines():
+                if "<!-- pr-followup " in line:
+                    for tok in line.split():
+                        if tok.startswith("key:"):
+                            existing_keys.add(tok.split(":", 1)[1])
+        for f in follow_ups[:5]:
+            ident = "\0".join([
+                f["title"].strip().lower(),
+                (f.get("path") or "").strip(),
+                str(f.get("line") or ""),
+                (f.get("detail") or "").strip().lower(),
+            ])
+            key = hashlib.sha1(ident.encode()).hexdigest()[:10]
+            if key in existing_keys:
+                continue
+            loc = f"`{f['path']}:{f['line']}`" if f.get("path") and f.get("line") else (f"`{f['path']}`" if f.get("path") else "")
+            loc_line = f"\n- **Location:** {loc}" if loc else ""
+            issue_body = (
+                f"Follow-up surfaced by `pr-review` on #{pr} (non-blocking for #{pr}).{loc_line}\n\n"
+                f"{(f.get('detail') or '').strip()}\n\n"
+                f"Refs #{pr}\n"
+                f"<!-- pr-followup pr:{pr} key:{key} -->\n"
+            )
+            # File follow-ups unlabeled (no `status:triage`) so event-driven triage does not
+            # run against pre-merge `main` and falsely close them before this PR lands; CEO
+            # intake feeds them into `status:triage` once the PR merges.
+            cr = gh_api(f"repos/{repo}/issues", {
+                "title": f"follow-up: {f['title'].strip()}"[:120],
+                "body": issue_body,
+            }, token=os.environ.get("APP_TOKEN") or None)
+            if cr.returncode == 0:
+                existing_keys.add(key)
+                try:
+                    num = json.loads(cr.stdout).get("number")
+                    print(f"filed follow-up issue #{num}: {f['title']}")
+                except Exception:
+                    print(f"filed follow-up issue: {f['title']}")
+            else:
+                print(f"::warning::could not file follow-up issue '{f['title']}': {(cr.stderr or cr.stdout).strip()[:200]}")
+    if not blocking:
+        print(verdict)
+        print(data["summary"].strip())
+    else:
+        def text(f):
+            return f"**Blocking**: **{f['title']}**\n\n{f.get('detail', '')}"
+
+        inline = [f for f in findings if f.get("path") and isinstance(f.get("line"), int) and f["line"] > 0]
+        comments = [{"path": f["path"], "line": f["line"], "side": "RIGHT", "body": text(f)} for f in inline]
+        cost = raw.get("total_cost_usd")
+        model = raw.get("model")
+        thinking = raw.get("thinking") or "default"
+        lines = []
+        if model:
+            lines.extend([f"_Reviewer: `{model}` (`{thinking}`)_", ""])
+        lines.extend([verdict, "", data["summary"].strip(), ""])
+        footer = (f"\n<sub>PR review (read-only) · [run]({run_url})"
+                  + (f" · ${cost:.2f}" if isinstance(cost, (int, float)) else "") + "</sub>")
+
+        def fmt_finding(f):
+            loc = f"`{f['path']}:{f['line']}`" if f.get("path") and f.get("line") else (f"`{f['path']}`" if f.get("path") else "")
+            item = text(f).replace("\n\n", " — ")
+            return f"- {item}" + (f" ({loc})" if loc else "")
+
+        def body(extra):
+            listed = "\n".join(fmt_finding(f) for f in extra)
+            return "\n".join(lines) + ("\n\n" + listed if listed else "") + "\n" + footer
+
+        # Always include all blocking findings in the top-level review body (in addition to inline
+        # comments) so readers see every blocker without hunting through Files Changed.
+        review = {"event": "COMMENT", "body": body(findings), "comments": comments}
+        r = gh_api(f"repos/{repo}/pulls/{pr}/reviews", review)
+        if r.returncode != 0:
+            # A line outside the pull request's diff is refused; post everything in the body instead.
+            r = gh_api(f"repos/{repo}/pulls/{pr}/reviews", {"event": "COMMENT", "body": body(findings)})
+        if r.returncode != 0:
+            print("could not post the review:", r.stderr[-800:])
+            return 1
+        print(verdict)
+        for f in findings:
+            print(f"- [{f['severity']}] {f['title']} ({f.get('path', '')}:{f.get('line', '')})")
+    # Note: 3-round review escalation is handled by hub's reconciler (which auto-closes the failed PR
+    # and bounces the linked issue to `status:triage` + `status:auto`, where triage routes to
+    # issue-level `needs:judge` using an event-producing operator token).
+    verdict_file = os.environ.get("VERDICT_FILE")
+    if verdict_file:
+        with open(verdict_file, "w") as out:
+            out.write("blocking" if blocking else "clear")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

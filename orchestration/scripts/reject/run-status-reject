@@ -1,0 +1,486 @@
+#!/usr/bin/env python3
+"""run-status-reject: event-driven rejection review runner invoked by org-status-reject.yml.
+
+Triggered immediately when `status:reject` is applied to an open non-PR issue (typically when an
+agent ends a round with `no-change-open` because it believes it cannot satisfy the request).
+
+Reads the full issue thread and checked-out `main` repository via `pi-json --role cto`, evaluates
+whether the agent's rejection is valid, scrubs any unexecutable agent-lane `Done when` items,
+optionally escalates the implementer tier (`agent:t1` / `agent:t0`), and applies the binding
+disposition (`close-completed`, `close-not-planned`, `pick`, `ready`, `plan`, `blocked`, or
+`needs-human`).
+
+Hard loop-stop: if the issue was ALREADY reviewed by `status:reject` once and subsequently hit
+another `no-change-open` / `<!-- agent-rejected -->` rejection, mechanically escalates to
+`status:parked` + `needs:human` (which auto-compacts when >5 comments) without calling the LLM.
+
+Env: REPO, ISSUE, GH_TOKEN, RUN_ID, RUN_URL, ORG_TOOLS, optional ACTOR, EVENT_NAME, GH_READ_TOKEN, MODELS_TOML.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+from urllib.parse import quote
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import config as shipyard_config
+import done_when
+import gh_tokens
+
+REPO = os.environ.get("REPO", "")
+ISSUE = int(os.environ.get("ISSUE", "0"))
+ACTOR = os.environ.get("ACTOR", "")
+EVENT_NAME = os.environ.get("EVENT_NAME", "issues")
+RUN_ID = os.environ.get("RUN_ID", "0")
+RUN_URL = os.environ.get("RUN_URL", "")
+ORG_TOOLS = Path(os.environ.get("ORG_TOOLS") or Path(__file__).resolve().parents[1])
+MODELS_TOML = shipyard_config.resolve_models_toml()
+LABEL = "status:reject"
+REJECT_REVIEW_MARK = "<!-- reject-review "
+AGENT_REJECT_MARK = "<!-- agent-rejected"
+TRUSTED_ASSOC = {"OWNER", "MEMBER", "COLLABORATOR"}
+TRUSTED_BOTS = shipyard_config.trusted_bots()
+SKIP_LABELS = shipyard_config.skip_labels()
+VALID_OUTCOMES = {
+    "close-completed", "close-not-planned", "ready", "pick", "plan", "needs-human", "blocked",
+}
+_PERM_CACHE: dict[str, bool] = {}
+
+
+def gh(*args: str, check: bool = True, inp: str | None = None) -> str:
+    return gh_tokens.run_gh(args, timeout=90, inp=inp, check=check)
+
+
+def gh_json(*args: str, check: bool = True, inp: str | None = None):
+    out = gh(*args, check=check, inp=inp)
+    if not out.strip():
+        return None
+    return json.loads(out)
+
+
+def has_write_access(login: str) -> bool:
+    if not login:
+        return False
+    if login in TRUSTED_BOTS:
+        return True
+    if login not in _PERM_CACHE:
+        resp = gh_json("api", f"repos/{REPO}/collaborators/{quote(login, safe='')}/permission", check=False) or {}
+        _PERM_CACHE[login] = resp.get("permission", "") in ("admin", "maintain", "write")
+    return _PERM_CACHE[login]
+
+
+def is_trusted(item: dict) -> bool:
+    if item.get("author_association") in TRUSTED_ASSOC:
+        return True
+    login = (item.get("user") or {}).get("login") or ""
+    return has_write_access(login)
+
+
+def flow_enabled() -> bool:
+    if not MODELS_TOML.exists():
+        return True
+    try:
+        with MODELS_TOML.open("rb") as f:
+            cfg = tomllib.load(f)
+        return bool(cfg.get("flows", {}).get("status_reject", True))
+    except Exception:
+        return True
+
+
+def never_worked(labels: set[str]) -> bool:
+    skip = set(SKIP_LABELS)
+    if "language:ruled" in labels:
+        skip.discard("language")
+    return bool(skip & labels) or any(lb == "peer" or lb.startswith("peer:") for lb in labels)
+
+
+def add_labels(names: list[str], existing: set[str]) -> None:
+    to_add = [lb for lb in names if lb not in existing]
+    if not to_add:
+        return
+    cmd = ["api", f"repos/{REPO}/issues/{ISSUE}/labels"]
+    for lb in to_add:
+        cmd.extend(["-f", f"labels[]={lb}"])
+    gh(*cmd)
+    existing.update(to_add)
+
+
+def delete_label(lb: str) -> None:
+    try:
+        gh("api", "-X", "DELETE", f"repos/{REPO}/issues/{ISSUE}/labels/{quote(lb, safe='')}")
+    except RuntimeError as e:
+        if "404" in str(e) or "Not Found" in str(e):
+            return
+        raise
+
+
+def remove_labels(names: tuple[str, ...], existing: set[str]) -> None:
+    for lb in names:
+        if lb in existing:
+            delete_label(lb)
+            existing.discard(lb)
+
+
+def trigger_label(lb: str, existing: set[str]) -> None:
+    if lb in existing:
+        delete_label(lb)
+        existing.discard(lb)
+    for attempt in (1, 2):
+        try:
+            gh("api", f"repos/{REPO}/issues/{ISSUE}/labels", "-f", f"labels[]={lb}")
+            existing.add(lb)
+            return
+        except RuntimeError:
+            if attempt == 2:
+                raise
+
+
+def issue_of(branch: str) -> int | None:
+    m = re.search(r"(?:^|/)issue-(\d+)(?:$|[^0-9])", branch or "")
+    return int(m.group(1)) if m else None
+
+
+def has_open_pr() -> bool:
+    pages = gh_json("api", "--paginate", "--slurp", f"repos/{REPO}/pulls?state=open&per_page=100", check=True) or []
+    prs = [p for pg in pages for p in (pg if isinstance(pg, list) else [pg])]
+    for p in prs:
+        head_repo = ((p.get("head") or {}).get("repo") or {}).get("full_name") or ""
+        if head_repo != REPO:
+            continue
+        if issue_of((p.get("head") or {}).get("ref") or "") == ISSUE:
+            return True
+    return False
+
+
+def has_open_sub_issues(iss: dict) -> bool:
+    subs = iss.get("sub_issues_summary") or {}
+    return (subs.get("total") or 0) > (subs.get("completed") or 0)
+
+
+def has_open_blocking_deps() -> bool:
+    pages = gh_json("api", "--paginate", "--slurp", f"repos/{REPO}/issues/{ISSUE}/dependencies/blocking", check=False)
+    if not isinstance(pages, list):
+        return True
+    items = [b for pg in pages for b in (pg if isinstance(pg, list) else [pg])]
+    return any(isinstance(b, dict) and b.get("state") == "open" for b in items)
+
+
+def has_repeat_rejection_after_review(trusted_comments: list[dict]) -> bool:
+    """True if a prior `<!-- reject-review ... -->` or CTO/Judge pass ALREADY ran and was
+    followed by another `<!-- agent-rejected...` / `<!-- agent-outcome: no-change-open`."""
+    prior_review_key: tuple[str, int, int] = ("", -1, -1)
+    reject_key: tuple[str, int, int] = ("", -1, -1)
+    for idx, c in enumerate(trusted_comments):
+        body = (c.get("body") or "").strip()
+        key = (c.get("created_at") or "", int(c.get("id") or 0), idx)
+        if (
+            body.startswith((REJECT_REVIEW_MARK, "<!-- cto-opinion -->", "<!-- judge-verdict", "_CTO:"))
+            or "<!-- cto-outcome:" in body
+        ):
+            if key > prior_review_key:
+                prior_review_key = key
+        if body.startswith((AGENT_REJECT_MARK, "<!-- agent-outcome: no-change-open")):
+            if key > reject_key:
+                reject_key = key
+    return prior_review_key[2] >= 0 and reject_key > prior_review_key
+
+
+def parse_decision(raw: dict) -> dict:
+    obj = raw.get("structured_output") if isinstance(raw.get("structured_output"), dict) else raw
+    if not isinstance(obj, dict):
+        raise ValueError("structured output must be an object")
+    outcome = (obj.get("outcome") or "").strip().lower()
+    if outcome not in VALID_OUTCOMES:
+        raise ValueError(f"invalid outcome: {outcome!r}")
+    escalate = (obj.get("escalate_tier") or "none").strip().lower()
+    if escalate not in ("none", "t1", "t0"):
+        escalate = "none"
+    summary = (obj.get("summary") or "").strip()
+    if not summary:
+        raise ValueError("summary must be non-empty")
+    guidance = (obj.get("guidance") or "").strip()
+    illegal_raw = obj.get("illegal_done_when")
+    if illegal_raw is None:
+        illegal_raw = []
+    if not isinstance(illegal_raw, list):
+        raise ValueError("illegal_done_when must be a list")
+    illegal: list[dict] = []
+    for x in illegal_raw:
+        if not isinstance(x, dict) or not isinstance(x.get("line"), str) or not isinstance(x.get("reason"), str):
+            raise ValueError("invalid illegal_done_when entry")
+        repl = x.get("replacement")
+        if repl is not None and not isinstance(repl, str):
+            raise ValueError("illegal_done_when.replacement must be string or null")
+        if x["line"].strip():
+            illegal.append({
+                "line": x["line"].strip()[:500],
+                "reason": x["reason"].strip()[:240],
+                "replacement": (repl or "").strip()[:500],
+            })
+    return {
+        "outcome": outcome,
+        "escalate_tier": escalate,
+        "summary": summary[:2500],
+        "guidance": guidance[:2500],
+        "illegal_done_when": illegal,
+    }
+
+
+def post_infra_failure(reason: str) -> int:
+    print(f"::error title=Status Reject did not complete::{reason}", file=sys.stderr)
+    body = (
+        f"<!-- reject-review-failed run:{RUN_ID} -->\n"
+        f"**Rejection review did not complete:** {reason} This is infrastructure, not a verdict on the issue. ([run]({RUN_URL}))"
+    )
+    gh("api", f"repos/{REPO}/issues/{ISSUE}/comments", "-f", f"body={body}", check=False)
+    return 2
+
+
+def effective_escalation(escalate: str, existing: set[str]) -> str | None:
+    if escalate not in ("t1", "t0"):
+        return None
+    if escalate == "t1" and "agent:t0" in existing:
+        return None
+    return f"agent:{escalate}"
+
+
+def apply_escalation(escalate: str, existing: set[str]) -> str | None:
+    target = effective_escalation(escalate, existing)
+    if not target:
+        return None
+    for old_ag in sorted(lb for lb in existing if lb.startswith("agent:") and lb != target):
+        delete_label(old_ag)
+        existing.discard(old_ag)
+    add_labels([target], existing)
+    return target
+
+
+def resolve_disposition(fresh: dict, outcome: str) -> str:
+    existing = {lb["name"] for lb in (fresh.get("labels") or [])}
+    if outcome in ("ready", "pick") and "language" in existing and "language:ruled" not in existing:
+        print(f"WARNING: {REPO}#{ISSUE} has unruled 'language' label; routing {outcome} -> needs-human")
+        return "needs-human"
+    if outcome == "pick" and has_open_sub_issues(fresh):
+        print(f"WARNING: {REPO}#{ISSUE} has open sub-issues; routing pick -> blocked")
+        return "blocked"
+    if outcome.startswith("close"):
+        if has_open_sub_issues(fresh):
+            print(f"WARNING: {REPO}#{ISSUE} has open sub-issues; routing {outcome} -> needs-human")
+            return "needs-human"
+        if has_open_blocking_deps():
+            print(f"WARNING: {REPO}#{ISSUE} blocks open issues; routing {outcome} -> needs-human")
+            return "needs-human"
+    return outcome
+
+
+def apply_disposition(fresh: dict, outcome: str, escalate: str, *, resolved: bool = False) -> str:
+    existing = {lb["name"] for lb in (fresh.get("labels") or [])}
+    if not resolved:
+        outcome = resolve_disposition(fresh, outcome)
+
+    if outcome == "pick":
+        apply_escalation(escalate, existing)
+        drop = (LABEL, "status:ready", "status:auto", "status:claimed", "status:parked", "status:triage", "status:plan", "status:plan-review", "needs:human", "needs-human", "blocked-on")
+        remove_labels(drop, existing)
+        add_labels(["status:pick"], existing)
+    elif outcome == "ready":
+        apply_escalation(escalate, existing)
+        drop = (LABEL, "status:pick", "status:claimed", "status:parked", "status:triage", "status:plan", "status:plan-review", "needs:human", "needs-human", "blocked-on")
+        if "status:auto" in existing or bool({"priority:p0", "priority:p1"} & existing):
+            remove_labels(drop, existing)
+            trigger_label("status:ready", existing)
+        else:
+            add_labels(["status:ready"], existing)
+            remove_labels(drop, existing)
+    elif outcome == "plan":
+        drop = (LABEL, "status:pick", "status:claimed", "status:parked", "status:triage", "status:ready", "status:plan-review", "needs:human", "needs-human", "blocked-on")
+        remove_labels(drop, existing)
+        trigger_label("status:plan", existing)
+    elif outcome == "blocked":
+        remove_labels((LABEL, "status:pick", "status:claimed", "status:ready", "status:triage", "status:plan", "status:plan-review", "status:auto", "needs:human", "needs-human"), existing)
+        add_labels(["status:parked"], existing)
+    elif outcome == "needs-human":
+        remove_labels((LABEL, "status:pick", "status:claimed", "status:ready", "status:triage", "status:plan", "status:plan-review", "status:auto"), existing)
+        add_labels(["status:parked", "needs:human"], existing)
+    elif outcome in ("close-completed", "close-not-planned"):
+        reason = "completed" if outcome == "close-completed" else "not_planned"
+        gh("api", "-X", "PATCH", f"repos/{REPO}/issues/{ISSUE}", "-f", "state=closed", "-f", f"state_reason={reason}")
+        remove_labels((LABEL, "status:pick", "status:claimed", "status:parked", "status:triage", "status:plan", "status:plan-review", "status:ready", "status:auto", "needs:human", "needs-human"), existing)
+    return outcome
+
+
+def main() -> int:
+    if not flow_enabled():
+        print(f"skipping {REPO}#{ISSUE}: flows.status_reject is false in {MODELS_TOML}")
+        return 0
+
+    repo_meta = gh_json("api", f"repos/{REPO}", check=True) or {}
+    is_public = not bool(repo_meta.get("private", False))
+    if is_public and not has_write_access(ACTOR):
+        print(f"skipping {REPO}#{ISSUE}: untrusted actor {ACTOR!r} on public repo")
+        return 0
+
+    iss = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
+    if "pull_request" in iss or iss.get("state") != "open":
+        print(f"skipping {REPO}#{ISSUE}: PR or not open")
+        return 0
+
+    existing = {lb["name"] for lb in (iss.get("labels") or [])}
+    if EVENT_NAME == "issues" and LABEL not in existing:
+        print(f"skipping {REPO}#{ISSUE}: {LABEL} not present")
+        return 0
+    if iss.get("assignees"):
+        print(f"skipping {REPO}#{ISSUE}: issue is assigned (hands off)")
+        return 0
+    if is_public and not is_trusted(iss):
+        print(f"skipping {REPO}#{ISSUE}: untrusted author on public repo")
+        delete_label(LABEL)
+        return 0
+    if never_worked(existing):
+        print(f"skipping {REPO}#{ISSUE}: never-worked label present ({sorted(existing)})")
+        delete_label(LABEL)
+        return 0
+    if has_open_pr():
+        print(f"skipping {REPO}#{ISSUE}: open PR exists")
+        return 0
+
+    cm_pages = gh_json("api", "--paginate", "--slurp", f"repos/{REPO}/issues/{ISSUE}/comments") or []
+    comments = [c for pg in cm_pages for c in (pg if isinstance(pg, list) else [pg])]
+    trusted_comments = [c for c in comments if is_trusted(c)]
+
+    if has_repeat_rejection_after_review(trusted_comments):
+        note = (
+            f"{REJECT_REVIEW_MARK}run:{RUN_ID} outcome:needs-human -->\n"
+            f"**Rejection review** ([run]({RUN_URL})): **needs-human** — an agent rejected this issue again after a prior "
+            f"rejection/CTO/Judge pass. Escalating to human review instead of looping."
+        )
+        gh("api", f"repos/{REPO}/issues/{ISSUE}/comments", "-f", f"body={note}")
+        apply_disposition(iss, "needs-human", "none")
+        print(f"status-reject: #{ISSUE} repeat rejection after prior review -> needs-human")
+        return 0
+
+    issue_thread = ORG_TOOLS / "agent" / "issue-thread"
+    pi_json = ORG_TOOLS / "agent" / "pi-json"
+    schema_path = ORG_TOOLS / "reject" / "schema.json"
+    sha = subprocess.check_output(["git", "rev-parse", "--short=10", "HEAD"], text=True).strip()
+
+    with tempfile.TemporaryDirectory(prefix=f"status-reject-{ISSUE}-", dir=os.environ.get("RUNNER_TEMP") or None) as td:
+        tdir = Path(td)
+        r_thread = subprocess.run(["python3", str(issue_thread), REPO, str(ISSUE)], capture_output=True, text=True, timeout=90)
+        if r_thread.returncode != 0:
+            return post_infra_failure("could not read the issue thread.")
+        issue_md = r_thread.stdout
+
+        prompt = f"""You are reviewing an **agent rejection** (`status:reject`) on `{REPO}` issue #{ISSUE} at commit `{sha}` (`main`).
+An implementer agent ended its round with `no-change-open` because it judged it could not satisfy the request.
+You have read-only tools (`read`, `grep`, `find`, `ls`) in `{REPO}` at `main` (`{sha}`). Do NOT run builds or mutate git.
+
+# Your mandate
+1. Read the agent's rejection note and inspect the live tree at `{sha}` to determine whether the rejection was **justified** or a **premature punt**.
+2. Check every item in the issue body's `Done when` section against agent-lane prohibitions (`cargo build -p faber`, `cargo test -p faber`, running `faber` CLI integration tests, whole-workspace `cargo test`/`clippy`/`cargo doc`, benchmarks/timing/speedup gates, MIR interpreter `--device interpreter`/`-c`/REPL, physical GPU/CUDA/Metal execution in-lane; CPU `clif-jit` corpus cases verifiable via `after_merge` are legal).
+   - List any unexecutable `Done when` items in `illegal_done_when` (`replacement: ""` to remove, or the legal remainder only for compound bullets).
+3. Choose the binding `outcome`:
+   - `close-completed`: all legal remaining requirements are already landed on `main` (cite concrete landing SHAs in `summary`).
+   - `close-not-planned`: premise is invalid, superseded, or impossible as written (cite SHAs/evidence).
+   - `pick`: valid remaining in-lane work is clear and ready for immediate retry (e.g. after scrubbing illegal `Done when` items or escalating tier when a lower tier punted). Set `escalate_tier` to `"t1"` or `"t0"` if the prior agent gave up prematurely on solvable work.
+   - `ready`: valid remaining work ready for backlog (without immediate pick).
+   - `plan`: the spec itself has an unresolved technical design ambiguity or needs legal `Done when` criteria authored.
+   - `blocked`: genuinely blocked on an external/dependency prerequisite.
+   - `needs-human`: ONLY if an irreducible product/language/policy decision requires the human operator.
+
+Be terse, factual, and grounded in exact file paths and SHAs.
+
+{issue_md}
+"""
+        prompt_path = tdir / "prompt.md"
+        out_path = tdir / "decision.json"
+        prompt_path.write_text(prompt)
+
+        llm_env = gh_tokens.scrub_env()
+        proc = subprocess.run(
+            ["python3", str(pi_json), "--max-seconds", "1500", "--role", "cto", str(prompt_path), str(schema_path), str(out_path)],
+            capture_output=True, text=True, env=llm_env,
+        )
+        if proc.stderr:
+            print(proc.stderr[-1200:], file=sys.stderr)
+        if proc.returncode != 0 or not out_path.exists():
+            return post_infra_failure("Rejection review LLM exited non-zero.")
+
+        try:
+            decision = parse_decision(json.loads(out_path.read_text()))
+        except (ValueError, json.JSONDecodeError) as err:
+            return post_infra_failure(f"invalid rejection review output: {err}")
+
+        fresh = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
+        fresh_labels = {lb["name"] for lb in (fresh.get("labels") or [])}
+        if fresh.get("state") != "open":
+            print(f"skipping post-reject mutation on {REPO}#{ISSUE}: issue is now {fresh.get('state')}")
+            return 0
+        if EVENT_NAME == "issues" and LABEL not in fresh_labels:
+            print(f"skipping post-reject mutation on {REPO}#{ISSUE}: {LABEL} was removed while running")
+            return 0
+        if fresh.get("assignees"):
+            print(f"skipping post-reject mutation on {REPO}#{ISSUE}: issue was assigned while running")
+            return 0
+        if never_worked(fresh_labels):
+            print(f"skipping post-reject mutation on {REPO}#{ISSUE}: protected label appeared while running")
+            return 0
+        if has_open_pr():
+            print(f"skipping post-reject mutation on {REPO}#{ISSUE}: open PR appeared while running")
+            return 0
+
+        outcome = decision["outcome"]
+        escalate = decision["escalate_tier"]
+        scrub_lines: list[str] = []
+        if decision["illegal_done_when"] and not outcome.startswith("close"):
+            orig_body = fresh.get("body") or ""
+            new_body, scrubbed, emptied = done_when.scrub_illegal_done_when(orig_body, decision["illegal_done_when"])
+            if scrubbed and new_body != orig_body:
+                try:
+                    gh(
+                        "api", "-X", "PATCH", f"repos/{REPO}/issues/{ISSUE}",
+                        "--input", "-", inp=json.dumps({"body": new_body}),
+                    )
+                except RuntimeError as err:
+                    return post_infra_failure(f"could not update issue body after scrubbing Done when: {err}")
+                routed_to_plan = emptied and outcome in ("ready", "pick")
+                if routed_to_plan:
+                    outcome = "plan"
+                scrub_lines = done_when.format_scrub_audit_lines(scrubbed, routed_to_plan=routed_to_plan)
+                print(f"status-reject: #{ISSUE} scrubbed {len(scrubbed)} illegal Done-when item(s) (emptied={emptied})")
+
+        applied = resolve_disposition(fresh, outcome)
+        eff_esc = effective_escalation(escalate, fresh_labels) if applied in ("pick", "ready") else None
+        tier_note = f" (escalated to `{eff_esc}`)" if eff_esc else ""
+        comment_parts = [
+            f"{REJECT_REVIEW_MARK}run:{RUN_ID} outcome:{applied} -->",
+            f"**Rejection review** ([run]({RUN_URL})): **`{applied}`**{tier_note}",
+            "",
+            decision["summary"],
+        ]
+        if decision["guidance"] and applied in ("pick", "ready", "plan"):
+            comment_parts += ["", "**For the next round:**", decision["guidance"]]
+        if scrub_lines:
+            comment_parts.extend(scrub_lines)
+        # Post the binding review comment BEFORE mutating labels so event-driven downstream
+        # workflows (status-plan, status-ready, needs-compact) always see it.
+        comment_body = "\n".join(comment_parts)
+        gh("api", f"repos/{REPO}/issues/{ISSUE}/comments", "-f", f"body={comment_body}")
+        apply_disposition(fresh, applied, escalate, resolved=True)
+
+        print(f"status-reject: #{ISSUE} outcome={decision['outcome']} applied={applied}")
+        summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary_path:
+            with open(summary_path, "a") as sf:
+                sf.write(f"**Status Reject #{ISSUE}:** `{applied}`{tier_note}\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

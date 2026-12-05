@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""ruling <repo> <issue>: is this a ruled language change, and what did the operator rule?
+
+A language change waits for the operator (`language`). Once they rule, the ruling is a comment on the
+issue and the issue carries `language:ruled` (operator 2026-11-24); from then on the planner, the agent
+job and the review work it against that ruling. They all ask this helper:
+
+  exit 1  the issue is not labelled `language:ruled` (prints nothing);
+  exit 0  it is: prints the ruling as Markdown (possibly empty, see below);
+  exit 2  the issue or its comments could not be read: the caller treats that as infrastructure,
+          never as "not ruled" (a read failure must not turn a ruled change into one held for sign-off).
+
+The ruling is the comments from someone with a hand in the repository (OWNER, MEMBER, COLLABORATOR)
+that begin with "Ruling" (also `**Ruling` or a `# Ruling` heading), oldest first, in full. There is no
+fallback: the pipeline writes as the owner too, so "the owner's comments" would pass migration notes and
+pipeline records off as the ruling (cold review 11-24). Without such a comment this prints nothing and the
+callers say so. Any other failure exits 2, never 1. A part
+of a split issue ("Part k of N of #p" at the top of its body) carries its parent's ruling in its body
+(the reconciler copies it there when it splits); its own comments are read the same way.
+"""
+import json
+import re
+import subprocess
+import sys
+
+TRUSTED = ("OWNER", "MEMBER", "COLLABORATOR")
+
+# author_association depends on the token that asks: under the job's installation token (github.token)
+# the operator, an org member, reads as CONTRIBUTOR, because private org membership is not visible to it
+# (11-24: the planner dropped a ruling posted as a comment; plans and reviews never saw the operator's
+# comments). So a comment counts when its association is trusted, or when its author has write access
+# to the repository, asked once per author.
+_PERMISSION = {}
+
+
+def trusted(repo, association, login):
+    if association in TRUSTED:
+        return True
+    if not login or association not in ("CONTRIBUTOR", "NONE", "FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER"):
+        return False
+    if login not in _PERMISSION:
+        r = subprocess.run(["gh", "api", f"repos/{repo}/collaborators/{login}/permission", "-q", ".permission"],
+                           capture_output=True, text=True)
+        _PERMISSION[login] = r.stdout.strip() if r.returncode == 0 else ""
+    return _PERMISSION[login] in ("admin", "maintain", "write")
+LABEL = "language:ruled"
+RULING = re.compile(r"^\s*(?:#+\s*|\*\*)?Ruling\b", re.I)
+
+
+def gh(*args):
+    for attempt in (1, 2):
+        r = subprocess.run(["gh", "api", *args], capture_output=True, text=True)
+        if r.returncode == 0:
+            return r.stdout
+    print(f"gh: {(r.stderr or r.stdout).strip()[-300:]}", file=sys.stderr)
+    sys.exit(2)
+
+
+def main():
+    repo, issue = sys.argv[1], sys.argv[2]
+    labels = json.loads(gh(f"repos/{repo}/issues/{issue}", "-q", "[.labels[].name]") or "[]")
+    if LABEL not in labels:
+        sys.exit(1)
+    comments = [json.loads(line) for line in gh("--paginate", f"repos/{repo}/issues/{issue}/comments", "-q",
+                                                ".[] | {b: .body, a: .author_association, u: .user.login, t: .created_at} | @json").splitlines()
+                if line.strip()]
+    trusted_ = [c for c in comments if (c["b"] or "").strip() and trusted(repo, c["a"], c["u"])]
+    chosen = [c for c in trusted_ if RULING.match(c["b"])]
+    print("\n".join(f"### {c['u']}, {c['t'][:16].replace('T', ' ')} UTC\n\n{c['b'].strip()}\n" for c in chosen).strip())
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception as e:  # never read as "not ruled"
+        print(f"ruling: {e}", file=sys.stderr)
+        sys.exit(2)

@@ -1,0 +1,48 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["outcome", "escalate_tier", "summary", "guidance", "illegal_done_when"],
+  "properties": {
+    "outcome": {
+      "type": "string",
+      "enum": ["close-completed", "close-not-planned", "ready", "pick", "plan", "needs-human", "blocked"],
+      "description": "Binding disposition after evaluating the agent's rejection against main: close-completed (all legal requirements already landed on main with SHAs), close-not-planned (premise invalid/superseded/impossible), pick (valid remaining work ready for immediate agent retry — e.g. after scrubbing illegal Done-when or escalating tier), ready (ready for backlog), plan (needs spec clarification or new legal Done-when), blocked (waiting on external/dependency prerequisite), needs-human (genuine operator/language/policy decision required)."
+    },
+    "escalate_tier": {
+      "type": "string",
+      "enum": ["none", "t1", "t0"],
+      "description": "When outcome is 'pick' or 'ready' and the previous agent punted prematurely or lacked capability (e.g. t2 gave up on valid remaining work), escalate to 't1' or 't0'; otherwise 'none'."
+    },
+    "summary": {
+      "type": "string",
+      "description": "Concise 2-4 line technical ruling grounded in main explaining whether the agent's rejection was justified and why this outcome was chosen (cite file paths and SHAs)."
+    },
+    "guidance": {
+      "type": "string",
+      "description": "When outcome is 'pick', 'ready', or 'plan': crisp actionable bullets stating what remains and how to verify it legally in-lane. Empty string otherwise."
+    },
+    "illegal_done_when": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["line", "reason", "replacement"],
+        "properties": {
+          "line": {
+            "type": "string",
+            "description": "Exact bullet/line from the issue body's Done-when section that requires something an agent lane cannot legally execute (e.g. `cargo build -p faber`, `cargo test -p faber`, running `faber` CLI integration tests, whole-workspace `cargo test`/`clippy`/`cargo doc`, benchmarks/timing/speedup gates, MIR interpreter `--device interpreter`/`-c`/REPL, or physical GPU/CUDA/Metal execution in-lane)."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Short reason why an agent lane cannot legally execute this item."
+          },
+          "replacement": {
+            "type": "string",
+            "description": "Empty string \"\" to remove the bullet completely from Done when. Only when the bullet is a compound line that also contains a distinct legal in-lane requirement, provide the cleaned replacement text (without leading bullet marker) keeping only the legal part."
+          }
+        }
+      },
+      "description": "Done-when lines in the issue body that require prohibited/impossible agent-lane actions and must be removed or cleaned. Empty array [] when none."
+    }
+  }
+}

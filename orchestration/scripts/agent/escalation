@@ -1,0 +1,8 @@
+# The model ladder for an issue's last round (operator 2026-11-22). Rounds 1 and 2 run on the
+# issue's own lane; round 3, the last, runs one tier up on the same branch, with the same feedback,
+# so a change two rounds of review sent back gets a stronger model before the issue parks.
+# One line per lane: <lane> <lane for the last round>. A lane not listed stays where it is: luna is the top
+# of the ladder (Sol retired 2026-11-27).
+default       luna
+glm-5.3-flash luna
+glm-5.3       luna

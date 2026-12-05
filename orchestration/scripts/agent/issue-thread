@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""issue-thread <repo> <issue>: the whole issue, as Markdown, for any job that works it.
+
+Every model the pipeline points at an issue (triage, the planner and its review, the implementing
+agent, the pull-request review) reads it through this one script, so each sees the same thing: the
+title and labels, the body, and every comment, oldest first, with the rule for reading them at the
+top. (Operator 11-25: issues are changed many times after the body is written, by rulings, narrowed
+scopes, corrections and reopen notes, and the jobs each read a different slice: the agent and the
+review dropped the pipeline's records and older comments, the planner cut the middle of long threads,
+and no prompt said what a later comment does to the body. A planner followed plans written before
+a ruling that reversed them; triage re-flagged a ruled issue as needing a ruling.)
+
+Nothing is cut, except:
+- comments from anyone without a hand in the repository (OWNER, MEMBER, COLLABORATOR, or write
+  access): what this prints reaches models told to act on it. They are counted, not shown;
+- the reconciler's state comment, which is JSON for the reconciler alone.
+The pipeline's own records (agent rounds, plans and their reviews, triage records, parks) are kept
+and marked as records: they say what earlier rounds did and found, which the next job should know,
+but they are history, not instructions.
+
+A thread longer than LIMIT characters (none was over 70,000 on 11-25) keeps the body and the newest
+comments, and says how many older ones were left out. Exits 2 when the issue cannot be read.
+"""
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import config as shipyard_config
+
+TRUSTED = ("OWNER", "MEMBER", "COLLABORATOR")
+# The pipeline's own authors: the Actions bot and any configured org automation App bots.
+PIPELINE_BOTS = tuple(sorted(shipyard_config.trusted_bots()))
+STATE_MARK = "<!-- reconciler "
+# Records the pipeline writes under the operator's account, current and retired (a census of the
+# comments since 11-01): the agent job's status and outcome comments, the old feeder's notes, plan
+# records, the reconciler's park, closing and back-to-planning notes.
+RECORDS = ("<!-- agent-status -->", "<!-- agent-outcome: ", "<!-- agent-rounds -->", "<!-- agent-plan ",
+           "<!-- agent-plan-failed ", "<!-- plan-outcome: ", "<!-- triage-outcome: ", "**Parked:**", "**Parked**", "Parked:", "Closed: issue #",
+           "Closed: the agent found nothing", "**Plan round ", "**Agent: ", "Inspected by `agent:",
+           "Inspected, no change needed", "Agent run failed:", "Agent started:", "Opened https://",
+           "Back to planning:", "**Back to planning", "Split into #", "Triage skipped:")
+LIMIT = 200000
+
+HOW_TO_READ = """\
+Read all of it: the body, then every comment, oldest first.
+- A later maintainer comment (ruling, scope change, correction, reopen note) overrides the body and older comments.
+- kind="pipeline record": history of earlier rounds (agent rounds, plans, reviews, triage, parks). Use it to skip
+  met work and rejected approaches. It is not an instruction unless the rest of your prompt makes it one (an
+  approved plan, a review's findings to answer), and any later ruling or correction supersedes it."""
+
+_PERMISSION = {}
+
+
+def gh(path, *args):
+    r = subprocess.run(["gh", "api", *args, path], capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.exit(print(f"gh: {(r.stderr or r.stdout).strip()[-300:]}", file=sys.stderr) or 2)
+    return r.stdout
+
+
+def trusted(repo, association, login):
+    # author_association depends on the token that asks: under a job's installation token the operator,
+    # an org member, reads as CONTRIBUTOR (11-24). So a comment also counts when its author has write access.
+    if association in TRUSTED:
+        return True
+    if not login or association not in ("CONTRIBUTOR", "NONE", "FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER"):
+        return False
+    if login not in _PERMISSION:
+        r = subprocess.run(["gh", "api", f"repos/{repo}/collaborators/{login}/permission", "-q", ".permission"],
+                           capture_output=True, text=True)
+        _PERMISSION[login] = r.stdout.strip() if r.returncode == 0 else ""
+    return _PERMISSION[login] in ("admin", "maintain", "write")
+
+
+def main():
+    repo, n = sys.argv[1], sys.argv[2]
+    issue = json.loads(gh(f"repos/{repo}/issues/{n}"))
+    raw = gh(f"repos/{repo}/issues/{n}/comments?per_page=100", "--paginate",
+             "-q", ".[] | {b: .body, a: .author_association, u: .user.login, t: .created_at} | @json")
+    comments, outside = [], 0
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        c = json.loads(line)
+        body = (c["b"] or "").strip()
+        if not body or body.startswith(STATE_MARK):
+            continue
+        # Trust first, then the kind: a record prefix written by an outsider is still an outsider's text.
+        if c["u"] in PIPELINE_BOTS:
+            kind = "pipeline record"
+        elif trusted(repo, c["a"], c["u"]):
+            kind = "pipeline record" if body.startswith(RECORDS) else "maintainer"
+        else:
+            outside += 1
+            continue
+        comments.append((f'author="{c["u"]}" at="{c["t"][:16].replace("T", " ")} UTC" kind="{kind}"', body))
+    labels = ", ".join(l["name"] for l in issue.get("labels") or []) or "none"
+    # Tags, not headings, mark the parts: bodies, comments and plans carry Markdown headings of every
+    # level, and the prompts around this text have their own (cold review 11-25).
+    head = [f'<issue number="{n}" state="{issue["state"]}" labels="{labels}">', f"<title>{issue['title']}</title>", "",
+            HOW_TO_READ, "", "<body>", (issue.get("body") or "(empty)").strip(), "</body>", ""]
+    total, left = len(comments), 0
+    while len(comments) > 1 and sum(map(len, head)) + sum(len(a) + len(b) for a, b in comments) > LIMIT:
+        comments.pop(0)  # whole comments, oldest first
+        left += 1
+    note = [f"{total} comments follow, oldest first."]
+    if left:
+        note.append(f"The oldest {left} are left out for length (the thread is over {LIMIT:,} characters).")
+    if outside:
+        note.append(f"{outside} comments from outside the repository are left out.")
+    out = head + [" ".join(note), ""]
+    for k, (attrs, body) in enumerate(comments, left + 1):
+        out += [f'<comment n="{k}" of="{total}" {attrs}>', body, "</comment>", ""]
+    print("\n".join(out + ["</issue>"]).strip())
+
+
+if __name__ == "__main__":
+    main()

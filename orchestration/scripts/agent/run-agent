@@ -1,0 +1,880 @@
+#!/bin/bash
+# run-agent: one agent job for one GitHub issue, run by .github/workflows/agent.yml on a
+# self-hosted `faber-agent` runner (a Mac Studio). Issue in, pull request out:
+#
+#   1. branch agent/issue-<n> from main (or continue it, if an earlier run left one);
+#   2. write the brief: the issue's title and body plus the standing rules;
+#   3. run the agent harness for the issue's `agent:<name>` label with a time budget;
+#   4. prove the change locally (check-changed: lean build, test build, rustfmt, message);
+#   5. commit with the agent's .commit-message, push, and open or update the pull request
+#      ("Fixes #<n>" when every done-when item is met, else "Refs #<n>").
+# CI and the Claude review then judge it, and the reconciler on hub merges it when green.
+#
+# What is happening is always readable on the issue itself: one status comment that this job
+# keeps editing (phase, runner, elapsed time against the budget, the agent's last actions, the
+# pull request or the failure). A person or an LLM reads that one comment, nothing else.
+#
+# Work cut off after the agent ran (the budget, a provider error, a failed proof) is never
+# thrown away: it is saved as one commit on its own ref, agent-wip/<issue>/<run id>, and the
+# next run on the issue hands its changes back to the agent uncommitted. The ref is never the
+# pull request's branch: a push there would start the checks, and auto-merge could land
+# unfinished work. A run whose work reaches its branch deletes the ref it resumed from.
+# The job is a worker: it never changes labels, parks, starts rounds or merges. It ends by writing
+# an outcome marker into the status comment (`<!-- agent-outcome: <kind> run:<id> -->`), and the
+# reconciler (the writer of labels, rounds, parks and merges) decides what comes next from it.
+# decides what comes next from it. Kinds: pr, inspected, no-change-open, cut-off, proof-failed,
+# no-message, bad-done-when, provider-error, failed.
+#
+# The brief is a plan with clock times (first edit by a quarter of the budget, hand-in by three
+# quarters) and the things an agent must not do; the agent runs without GitHub credentials.
+#
+# Written for macOS /bin/bash 3.2 (no mapfile, no associative arrays).
+#
+# Env (from the workflow): ISSUE, AGENT (lane, e.g. default), REPO, GH_TOKEN, RUN_URL, ROUND,
+# FEEDBACK, BRANCH_IN (the branch to work on; default agent/issue-<n>, or a pull request's own
+# branch), DISPATCH_CI (1 when the token cannot trigger workflows, so CI is started explicitly).
+set -u
+
+BUDGET_FROM_ENV=${BUDGET_S:+1}   # a budget set in the job env wins over a lane's own
+BUDGET_S=${BUDGET_S:-1800}
+GIT_COMMIT_NAME=${SHIPYARD_GIT_NAME:-Shipyard Agent}
+GIT_COMMIT_EMAIL=${SHIPYARD_GIT_EMAIL:-shipyard-agent@users.noreply.github.com}
+BRANCH=${BRANCH_IN:-agent/issue-$ISSUE}
+WIP_PREFIX="agent-wip/$ISSUE"
+WIP_FROM=""; WIP_SAVED=""; WIP_TREE=""; RESUMED_TREE=""; AGENT_RAN=0; START=""
+WORK=$(git rev-parse --show-toplevel) || exit 2
+cd "$WORK" || exit 2
+# The job's own tools are copied aside first: continuing an older branch checks out a tree
+# that may predate them (or carry older copies). Copy `lib/` beside `agent-tools/` so
+# `Path(__file__).resolve().parents[1] / "lib"` works from the copied scripts.
+HERE=$RUNNER_TEMP/agent-tools
+mkdir -p "$HERE" && TOOLS=${ORG_TOOLS:-$WORK/.github}
+find "$TOOLS/agent" -maxdepth 1 -type f -exec cp {} "$HERE/" \;
+if [ -d "$TOOLS/lib" ]; then
+  rm -rf "$RUNNER_TEMP/lib"
+  cp -R "$TOOLS/lib" "$RUNNER_TEMP/lib"
+fi
+ACTIONS=$RUNNER_TEMP/actions-$ISSUE.txt
+FINAL=$RUNNER_TEMP/final-$ISSUE.txt
+: > "$ACTIONS"; : > "$FINAL"; rm -f "$FINAL.error"
+T0=$(date +%s)
+PHASE="starting"; DETAIL=""; COMMENT_ID=""; FROM="?"; MAIN="?"; OUTCOME=""; NEXT_FEEDBACK=""
+MODE=${MODE:-implement}
+ROUND=${ROUND:-1}; FEEDBACK=${FEEDBACK:-}
+# One status comment per issue across every round: find it by its marker, else create it.
+MARK='<!-- agent-status -->'
+COMMENT_ID=$(gh api --paginate "repos/$REPO/issues/$ISSUE/comments" \
+  -q ".[] | select(.body | contains(\"$MARK\")) | .id" 2>/dev/null | tail -n 1)
+
+say() { echo "run-agent: $*"; }
+
+# Live progress comment (OUTCOME empty) or final outcome comment (OUTCOME set).
+status_body() {
+  local elapsed=$(( ($(date +%s) - T0) / 60 ))
+  local recent head
+  # Terse, like a controller's strip (operator 11-25): one status line, one facts line, then only what
+  # the next reader acts on. The full action list is in the job log.
+  recent=$(tail -n 3 "$ACTIONS" | sed 's/^/- /')
+  if [ -n "$OUTCOME" ]; then
+    head="<!-- agent-outcome: $OUTCOME run:${GITHUB_RUN_ID:-} -->"
+  else
+    head="$MARK"
+  fi
+  printf '%s\n**Agent: %s** · round %s/3\n\n' "$head" "$PHASE" "$ROUND"
+  printf '`agent:%s` · `%s` · `%s` (%s, main %s) · %s/%s min · %s UTC · [log](%s)\n' "$AGENT" "${RUNNER_NAME:-?}" \
+    "$BRANCH" "$FROM" "${MAIN:0:10}" "$elapsed" "$((BUDGET_S / 60))" "$(date -u +%H:%M)" "$RUN_URL"
+  [ -n "$DETAIL" ] && printf '\n%s\n' "$DETAIL"
+  [ -n "$recent" ] && printf '\nLast actions (%s in all):\n%s\n' "$(cat "$ACTIONS" 2>/dev/null | wc -l | tr -d ' ')" "$recent"
+  [ -n "$NEXT_FEEDBACK" ] && printf '\n<details><summary>For the next round</summary>\n\n<!-- next-round-feedback -->\n%s\n<!-- /next-round-feedback -->\n</details>\n' "$NEXT_FEEDBACK"
+  return 0
+}
+status() {
+  PHASE=$1; DETAIL=${2:-}
+  # Every call is logged with its outcome: 11-23, finished rounds recorded no outcome even after the
+  # script stopped changing under bash, and the job log showed nothing between "done" and the push.
+  say "status: $PHASE (outcome ${OUTCOME:-none}, comment ${COMMENT_ID:-new})"
+  local body; body=$(status_body)
+  local i err="$RUNNER_TEMP/status-$ISSUE.err"
+  # In-progress updates edit the live status comment in place (best effort).
+  if [ -z "$OUTCOME" ]; then
+    if [ -z "$COMMENT_ID" ]; then
+      COMMENT_ID=$(gh api "repos/$REPO/issues/$ISSUE/comments" -f body="$body" -q .id 2>"$err") || COMMENT_ID=""
+    else
+      gh api -X PATCH "repos/$REPO/issues/comments/$COMMENT_ID" -f body="$body" >/dev/null 2>"$err" || :
+    fi
+    return 0
+  fi
+  # The outcome, which the reconciler acts on, is a comment of its own: a create, not an edit. An
+  # edit of the status comment can be answered with success and then lost (11-23, #177 and #602: the
+  # final edit came about 2 s after the previous one and the earlier body won, so finished rounds
+  # read as lost, were re-run and parked). It carries the whole final status (the open items, the
+  # next round's feedback, the reasoning), since the reconciler reads those from the comment whose
+  # marker matches the run; the marker leads, so briefs and reviews treat it as the pipeline's own
+  # (.github/agent/issue-thread). Retried, and the job fails if it cannot be posted. Once posted,
+  # delete the temporary live status comment so finished rounds do not leave duplicate comments.
+  for i in 1 2 3 4; do
+    local posted
+    if posted=$(gh api "repos/$REPO/issues/$ISSUE/comments" -f body="$body" -q '.id' 2>"$err"); then
+      say "outcome $OUTCOME recorded as comment $posted on #$ISSUE"
+      if [ -n "$COMMENT_ID" ]; then
+        gh api -X DELETE "repos/$REPO/issues/comments/$COMMENT_ID" >/dev/null 2>"$err" || :
+        COMMENT_ID=""
+      fi
+      return 0
+    fi
+    [ "$i" -lt 4 ] && { echo "run-agent: outcome comment failed ($(tail -c 300 "$err" | tr '\n' ' ')); retrying"; sleep $((i * 15)); }
+  done
+  echo "::error title=Outcome not recorded::the outcome comment failed 4 times: $(tail -c 300 "$err" | tr '\n' ' ')"
+  exit 3
+}
+# Every GitHub call is REST (`gh api`), never GraphQL (`gh issue`/`gh pr`): on 11-22 the account's
+# GraphQL budget ran out mid-run.
+
+# The resumed ref goes once its work is safe elsewhere: on the branch, or in a newer save.
+drop_wip() {
+  [ -n "$WIP_FROM" ] || return 0
+  git push -q origin --delete "$WIP_FROM" 2>/dev/null || say "could not delete $WIP_FROM"
+  WIP_FROM=""
+}
+
+# The branch's history is the job's: an agent that rebased it (11-24: fix rounds ran
+# `git rebase <main>`) leaves a HEAD that no longer descends from the branch tip ($START), and every
+# push is refused as non-fast-forward. A finished rebase is joined back to the tip with a merge whose
+# tree is the rebased one, so a push is a fast-forward and the files are exactly what the agent left
+# (its uncommitted changes stay as they are). Sets JOIN. A rebase left half-done is not guessed at.
+JOIN=""
+WIP_RESUMES="the next run on this issue resumes it"
+rebase_in_progress() {
+  [ -d "$(git rev-parse --git-path rebase-merge)" ] || [ -d "$(git rev-parse --git-path rebase-apply)" ]
+}
+rejoin_history() {
+  git merge-base --is-ancestor "$START" HEAD && return 0
+  JOIN=$(git -c user.name="$GIT_COMMIT_NAME" -c user.email="$GIT_COMMIT_EMAIL" \
+    commit-tree "HEAD^{tree}" -p "$START" -p HEAD -m "Merge: keep the branch's history after a rebase") || return 1
+  git reset -q --soft "$JOIN"
+  say "the agent rewrote the branch's history; joined it back to ${START:0:10} with a merge"
+}
+
+# Save what the agent left (including a commit the job made but could not push) as one commit
+# on a fresh agent-wip ref. A merge in progress is not saved: one commit cannot carry it back.
+# .commit-message is left out: each run writes its own, so a stale one never stands in for it.
+#
+# A branch the agent rebased is joined back first (rejoin_history). Without that, the soft reset
+# below put the rebased tree on the old tip, so every change main had made since the branch's base
+# was saved, resumed and committed as the agent's own work (11-24: a skill-docs issue's pull request
+# grew to 35 files of compiler code). The join goes to the branch before the save, so the saved
+# commit's parent is still the branch tip and the next run resumes it.
+save_wip() {
+  [ "$AGENT_RAN" = 1 ] && [ -n "$START" ] && [ -z "$WIP_SAVED" ] || return 0
+  if [ -f "$(git rev-parse --git-dir)/MERGE_HEAD" ]; then
+    say "a merge is in progress; the unfinished work is not saved"; return 0
+  fi
+  if rebase_in_progress; then
+    say "a rebase is in progress; the unfinished work is not saved"; return 0
+  fi
+  rejoin_history || { say "the branch's history was rewritten and could not be joined; the unfinished work is not saved"; return 0; }
+  # Only a join the branch does not hold yet: once the work is pushed, START is past it.
+  if [ -n "$JOIN" ] && [ "$START" != "$JOIN" ] && git merge-base --is-ancestor "$START" "$JOIN"; then
+    if ! git push -q origin "$JOIN:refs/heads/$BRANCH"; then
+      say "could not push the joined history; the saved work stays for a person, not resumed"
+      WIP_RESUMES="it is kept for a person: its parent, the joined history, could not be pushed, so no run resumes it"
+    fi
+    START=$JOIN
+  fi
+  git reset -q --soft "$START"
+  git add -A -- . ':!.commit-message' ':!.done-when' ':!.pr-notes.md' 2>/dev/null
+  git diff --cached --quiet && return 0
+  local ref="$WIP_PREFIX/${GITHUB_RUN_ID:-$(date +%s)}"
+  git -c user.name="$GIT_COMMIT_NAME" -c user.email="$GIT_COMMIT_EMAIL" commit -q --no-verify \
+    -m "agent: unfinished work, cut off; the next run resumes it" || return 0
+  git push -q origin "HEAD:refs/heads/$ref" || { say "could not save the unfinished work"; return 0; }
+  say "saved the unfinished work as $ref"
+  WIP_SAVED=$ref
+  WIP_TREE=$(git rev-parse "HEAD^{tree}")
+  drop_wip
+}
+
+fail() {
+  say "$1"
+  save_wip
+  local reply="" saved=""
+  [ -s "$FINAL" ] && reply=$(printf '\n\nThe agent'\''s last reply:\n\n> %s' "$(tail -c 1200 "$FINAL" | sed 's/^/> /' | sed '1s/^> //')")
+  [ -n "$WIP_SAVED" ] && saved=$(printf '\n\nThe unfinished work is saved as `%s`; %s.' "$WIP_SAVED" "$WIP_RESUMES")
+  OUTCOME=${2:-failed}
+  status "failed" "**Failed:** $1$saved$reply"
+  exit 1
+}
+
+# A run stopped at its budget, whose proof failed, or that wrote no commit message or done-when
+# ends its round, not the issue: the work is saved (agent-wip/<issue>/<run>) and the reconciler
+# starts the next round, which resumes it with $2 as feedback, or parks the issue after the last.
+end_round() {  # $1 = what ended this round, $2 = the outcome kind, $3 = feedback for the next round
+  say "$1"
+  save_wip
+  OUTCOME=$2
+  NEXT_FEEDBACK="The last run was stopped before it handed in: $1. Its work is restored in this checkout as uncommitted changes (\`git diff\`): finish it, run the proof, and write \`.commit-message\` and \`.done-when\`. Do not explore again.${3:+
+
+$3}"
+  status "round ended" "**Round $ROUND ended:** $1$( [ -n "$WIP_SAVED" ] && printf '\n\nThe work so far is saved as `%s`; %s.' "$WIP_SAVED" "$WIP_RESUMES" )"
+  exit 1
+}
+
+# Paths a job commits only when its issue names them. The pipeline itself (.github/) and receipts
+# (measurements belong to their timing venue; an agent's run writes its own machine's paths into
+# them) reached pull requests as strays: a receipt from a test run, and pipeline files a
+# merge-of-main inside a round brought back after main had deleted them. Each blocked its pull
+# request at review three rounds running. A stray change is put back to its version at the
+# base; a file the base lacks is removed. On the job's own branch (agent/issue-<n>) everything
+# on it is the pipeline's, and the base is where the branch left main (during a merge of main,
+# the commit being merged): never main's tip, or a branch behind main would take main's newer
+# copies as its own changes. On anyone else's branch (a person's, when their issue is ready) only
+# this run is judged: the base is the commit the job started from, and a file that matches the
+# merged commit's copy (a merge bringing main's in) is left alone.
+# Nothing is thrown away: before any revert, the whole tree as the agent left it is pushed to
+# agent-dropped/<issue>/<run> (never agent-wip/, which the next run would resume). A run whose
+# only changes were strays ends as "no change, items left for a person", never "inspected"
+# (which would close the issue). The pull request and the status comment list what was dropped.
+# Each entry: the word the issue must contain | the pathspec it guards | names left alone (ERE).
+# Receipts directories also hold source snapshots (.fab, .rs, faber.toml), which a sweep over
+# sources may change: only run artefacts are guarded there.
+GUARDED_PATHS='.github/|.github|^$
+receipt|:(glob)**/receipts/**|\.(fab|rs|toml)$'
+DROPPED=""; DROPPED_REF=""
+: > "$RUNNER_TEMP/dropped-$ISSUE.txt"
+same_as() {  # $1 = a commit, $2 = a path: the working tree's copy is that commit's (both absent counts)
+  if [ -e "$2" ]; then [ "$(git hash-object -- "$2")" = "$(git rev-parse -q --verify "$1:$2" 2>/dev/null)" ]
+  else ! git cat-file -e "$1:$2" 2>/dev/null; fi
+}
+drop_strays() {
+  local base own=1 merged="" pair word spec keep f c list="$RUNNER_TEMP/strays-$ISSUE.txt"
+  [ "$BRANCH" = "agent/issue-$ISSUE" ] || own=0
+  [ -f "$(git rev-parse --git-dir)/MERGE_HEAD" ] && merged=$(git rev-parse MERGE_HEAD)
+  if [ $own = 0 ]; then base=$START
+  elif [ -n "$merged" ]; then base=$merged
+  else base=$(git merge-base HEAD "$MAIN") || { say "no merge base with main; strays not checked"; return 0; }; fi
+  [ -n "$base" ] || { say "no base commit; strays not checked"; return 0; }
+  : > "$list"
+  while IFS= read -r pair; do
+    [ -n "$pair" ] || continue
+    word=${pair%%|*}; spec=${pair#*|}; keep=${spec#*|}; spec=${spec%%|*}
+    printf '%s\n%s\n%s\n' "$TITLE" "$BODY" "${BUNDLED_BRIEF:-}" | grep -qiF -- "$word" && continue
+    { git -c core.quotePath=false diff --no-renames --name-only "$base" -- "$spec"
+      git -c core.quotePath=false ls-files --others --exclude-standard -- "$spec"; } | sort -u |
+      while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        printf '%s\n' "$f" | grep -qE -- "$keep" && continue
+        [ $own = 0 ] && [ -n "$merged" ] && same_as "$merged" "$f" && continue
+        printf '%s\n' "$f"
+      done >> "$list"
+  done <<< "$GUARDED_PATHS"
+  [ -s "$list" ] || return 0
+  # Keep the agent's whole tree first (a conflicted merge cannot be written as a tree: say so).
+  if [ -z "$DROPPED_REF" ] && [ -z "$(git ls-files -u)" ] && git add -A -- . ':!.commit-message' ':!.done-when' ':!.pr-notes.md' 2>/dev/null \
+     && c=$(git write-tree 2>/dev/null) \
+     && c=$(git -c user.name="$GIT_COMMIT_NAME" -c user.email="$GIT_COMMIT_EMAIL" commit-tree "$c" -p HEAD \
+            -m "agent: the tree as the agent left it, before the job dropped changes outside the issue's scope") \
+     && git push -q origin "$c:refs/heads/agent-dropped/$ISSUE/${GITHUB_RUN_ID:-$(date +%s)}"; then
+    DROPPED_REF="agent-dropped/$ISSUE/${GITHUB_RUN_ID:-$(date +%s)}"
+  else
+    [ -n "$DROPPED_REF" ] || say "could not save the agent's tree before dropping strays"
+  fi
+  git reset -q -- .   # the path form keeps MERGE_HEAD
+  while IFS= read -r f; do
+    if git cat-file -e "$base:$f" 2>/dev/null; then
+      git checkout -q "$base" -- "$f" || { say "could not put back $f"; continue; }
+    else
+      git rm -q -f --cached --ignore-unmatch -- "$f" && rm -f -- "$f" || { say "could not remove $f"; continue; }
+    fi
+    printf '%s\n' "$f" >> "$RUNNER_TEMP/dropped-$ISSUE.txt"
+  done < "$list"
+  [ -s "$RUNNER_TEMP/dropped-$ISSUE.txt" ] || return 0
+  DROPPED=$(sort -u "$RUNNER_TEMP/dropped-$ISSUE.txt" | sed 's/^/- `/; s/$/`/')
+  [ -n "$DROPPED_REF" ] && DROPPED=$(printf '%s\n\nThe agent'\''s tree before the drop is kept as `%s`.' "$DROPPED" "$DROPPED_REF")
+  say "dropped changes outside the issue's scope: $(sort -u "$RUNNER_TEMP/dropped-$ISSUE.txt" | tr '\n' ' ')"
+}
+
+# Resolve model, reasoning, and budget from models.toml by tier (t0/t1/t2) or legacy lane name.
+PI_MODEL=""; PI_THINKING=""; FORMAT=pi-json
+BRIEF=$RUNNER_TEMP/brief-$ISSUE.md
+RESOLVED=$(python3 - "$AGENT" "$RUNNER_TEMP/lib" <<'PY'
+import shlex, sys, tomllib
+want, lib_dir = sys.argv[1], sys.argv[2]
+sys.path.insert(0, lib_dir)
+import config as shipyard_config
+path = str(shipyard_config.resolve_models_toml())
+legacy = {
+    "default":        ("opencode-go",      "opencode-go",      "deepseek-v4.1-flash", "",      30),
+    "deepseek-flash": ("deepseek",         "deepseek",         "deepseek-flash",      "high",  30),
+    "glm-5.3":        ("zai",              "zai",              "glm-5.3",             "high",  45),
+    "glm-5.3-flash":  ("zai",              "zai",              "glm-5.3-flash",       "max",   30),
+    "terra":          ("codex",            "codex",            "gpt-6.1-terra",       "medium", 30),
+    "luna":           ("codex",            "codex",            "gpt-6-luna",          "xhigh", 30),
+    "luna-go":        ("opencode-go",      "opencode-go-luna", "gpt-6-luna",          "xhigh", 30),
+}
+legacy_tiers = {
+    "default": "t2",
+    "deepseek-flash": "t2",
+    "glm-5.3": "t1",
+    "glm-5.3-flash": "t2",
+    "terra": "t1",
+    "luna": "t2",
+    "luna-go": "t2",
+}
+try:
+    cfg = tomllib.load(open(path, "rb"))
+except OSError:
+    cfg = {}
+row = None
+if want in ("t0", "t1", "t2"):
+    rows = sorted((r for r in cfg.get("models", []) if r.get("tier") == want and r.get("enabled", True)),
+                  key=lambda r: r.get("order", 99))
+    if rows:
+        r = rows[0]
+        row = (r["provider"], r.get("route") or r["provider"], r["model"], r.get("reasoning", ""), int(r.get("budget_min", 30)))
+elif want in legacy:
+    row = legacy[want]
+    # Apply only enabled rows from this legacy lane's corresponding tier.
+    rows = sorted((r for r in cfg.get("models", [])
+                   if r.get("tier") == legacy_tiers[want] and r.get("enabled", True)
+                   and r.get("provider") == row[0] and r.get("model") == row[2]),
+                  key=lambda r: r.get("order", 99))
+    if rows:
+        r = rows[0]
+        row = (row[0], r.get("route") or row[1], row[2], r.get("reasoning", row[3]), int(r.get("budget_min", row[4])))
+if not row:
+    sys.exit(1)
+print(f"PI_MODEL={shlex.quote(row[1] + '/' + row[2])}")
+print(f"PI_THINKING={shlex.quote(row[3])}")
+print(f"TOML_BUDGET_S={row[4] * 60}")
+PY
+) || { status "failed" "**Failed:** no model resolved for agent:$AGENT"; exit 1; }
+eval "$RESOLVED"
+[ -n "$BUDGET_FROM_ENV" ] || BUDGET_S=$TOML_BUDGET_S
+PI_ARGS=(pi --mode json --no-session --model "$PI_MODEL")
+[ -n "$PI_THINKING" ] && PI_ARGS+=(--thinking "$PI_THINKING")
+PI_ARGS+=("@$BRIEF")
+
+status "preparing the branch"
+
+# 1. The branch: continue an earlier run's branch, else start from main.
+# Optional LAN mirror (SHIPYARD_MIRROR_BASE, e.g. git@mirror.local:) speeds up unshallowing large repos.
+if [ -n "${SHIPYARD_MIRROR_BASE:-}" ]; then
+  LANE_MIRROR="${SHIPYARD_MIRROR_BASE}${REPO}.git"
+  if git remote get-url lane >/dev/null 2>&1; then
+    git remote set-url lane "$LANE_MIRROR"
+  else
+    git remote add lane "$LANE_MIRROR"
+  fi
+  if [ -f "$(git rev-parse --git-dir)/shallow" ]; then
+    git fetch -q --unshallow lane "+refs/heads/main:refs/remotes/lane/main" || say "could not deepen from the lane mirror; continuing shallow"
+  fi
+fi
+if [ -f "$(git rev-parse --git-dir)/shallow" ]; then
+  git fetch -q --unshallow origin "+refs/heads/main:refs/remotes/origin/main" || say "could not deepen from GitHub; continuing shallow"
+fi
+git fetch -q origin "+refs/heads/main:refs/remotes/origin/main" || fail "fetch main"
+MAIN=$(git rev-parse refs/remotes/origin/main)
+# The newest saved cut-off (run ids only grow) wins over the branch when its parent, where that
+# run started, is still the branch tip (or there is no branch yet). A branch moved since the
+# save (a push by hand) wins instead, and the ref stays for a person to look at.
+HAVE_BRANCH=0
+git fetch -q origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH" 2>/dev/null && HAVE_BRANCH=1
+WIP_REF=$(git ls-remote --heads origin "refs/heads/$WIP_PREFIX/*" 2>/dev/null | awk '{print $2}' | sed -n "s#^refs/heads/\($WIP_PREFIX/[0-9][0-9]*\)\$#\1#p" \
+  | sort -t/ -k3 -n | tail -n 1)
+if [ -n "$WIP_REF" ] && git fetch -q origin "+refs/heads/$WIP_REF:refs/remotes/origin/$WIP_REF" \
+   && [ "$HAVE_BRANCH" = 1 ] \
+   && [ "$(git rev-parse "refs/remotes/origin/$WIP_REF^")" != "$(git rev-parse "refs/remotes/origin/$BRANCH")" ]; then
+  say "not resuming $WIP_REF: $BRANCH moved since it was saved"
+  WIP_REF=""
+fi
+# A merge round only merges main; unfinished work saved by an earlier round stays on its ref for
+# the next fix round (resumed here, it would be committed inside the merge with no account).
+if [ -n "$WIP_REF" ] && [ "$MODE" = merge ]; then
+  say "merge round: leaving $WIP_REF for the next fix round"
+  WIP_REF=""
+fi
+if [ -n "$WIP_REF" ] && git rev-parse -q --verify "refs/remotes/origin/$WIP_REF" >/dev/null; then
+  git checkout -q -B "$BRANCH" "refs/remotes/origin/$WIP_REF" || fail "checkout $WIP_REF"
+  WIP_FROM=$WIP_REF
+  RESUMED_TREE=$(git rev-parse "refs/remotes/origin/$WIP_REF^{tree}")
+  FROM="resumed from $WIP_REF"
+elif [ "$HAVE_BRANCH" = 1 ]; then
+  git checkout -q -B "$BRANCH" "refs/remotes/origin/$BRANCH" || fail "checkout $BRANCH"
+  FROM=continued
+else
+  git checkout -q -B "$BRANCH" "$MAIN" || fail "branch from main"
+  FROM=new
+fi
+git clean -fdq -e target
+# A resumed cut-off: its changes go back into the checkout uncommitted (mixed reset: the
+# files stay as saved), on top of the commit that run started from.
+[ -n "$WIP_FROM" ] && { git reset -q HEAD~1 || fail "resume $WIP_FROM"; }
+START=$(git rev-parse HEAD)
+say "$BRANCH ($FROM) from main ${MAIN:0:10}, agent:$AGENT"
+
+# 2. The brief.
+TITLE=$(gh api "repos/$REPO/issues/$ISSUE" -q .title) || fail "read issue"
+BODY=$(gh api "repos/$REPO/issues/$ISSUE" -q '.body // ""') || fail "read issue"
+# An issue that went through status:plan carries a plan its review cleared (.github/plan): the
+# agent follows it, and the review judges the pull request against it.
+# The whole issue, body and every comment, as every job that works an issue reads it (issue-thread,
+# operator 11-25: an issue is what its comments make of it, not its body alone). (11-22: notes the
+# operator wrote for the next agent on an issue never reached it.) Without it the agent could work a
+# body a comment has narrowed, while the review blocks it: a failed read is retried once, then ends
+# the run as infrastructure.
+THREAD=$(python3 "$HERE/issue-thread" "$REPO" "$ISSUE" 2>"$RUNNER_TEMP/thread.err") \
+  || { sleep 20; THREAD=$(python3 "$HERE/issue-thread" "$REPO" "$ISSUE" 2>"$RUNNER_TEMP/thread.err"); } \
+  || fail "could not read the issue: $(tail -c 300 "$RUNNER_TEMP/thread.err")" provider-error
+# A language change waits for the operator's ruling (`language`); once they rule, the ruling is a comment
+# on the issue and the issue carries `language:ruled` (operator 2026-11-24). From then on the change is
+# approved as ruled: planned, implemented and reviewed against the ruling, not held for a sign-off.
+RULED_NOTE=""
+# The ruling itself goes into the brief again, on its own: the thread keeps only the newest comments of a
+# very long issue, and a split part's ruling sits in its parent (the reconciler copies it into the part's body).
+RULING=$(python3 "$HERE/ruling" "$REPO" "$ISSUE" 2>"$RUNNER_TEMP/ruling.err"); RC_RULING=$?
+[ $RC_RULING -gt 1 ] && fail "could not read the issue's labels: $(tail -c 300 "$RUNNER_TEMP/ruling.err")" provider-error
+if [ $RC_RULING -eq 0 ]; then
+  RULED_NOTE="## An operator-ruled design change
+
+The operator has issued a binding ruling on this issue. Implement exactly what the ruling says across
+every part of the repository it touches. Do not widen or narrow it. A question the ruling does not
+answer is not yours to decide: leave that item unmet in \`.done-when\` and say what is open.
+
+${RULING:-(No comment begins with Ruling: the issue body is what was ruled.)}
+
+"
+fi
+PLAN=$(python3 "$HERE/approved-plan" "$REPO" "$ISSUE" 2>"$RUNNER_TEMP/plan.err") \
+  || { say "could not look up an approved plan: $(tail -c 300 "$RUNNER_TEMP/plan.err")"; PLAN=""; }
+BUNDLED_NUMS=""; BUNDLED_BRIEF=""
+if [ -f "$HERE/bundled-issues" ]; then
+  EXISTING_PR_BODY=$(gh api "repos/$REPO/pulls?state=open&head=${REPO%%/*}:$BRANCH" -q '.[0].body // ""' 2>"$RUNNER_TEMP/pr-body.err") \
+    || { sleep 10; EXISTING_PR_BODY=$(gh api "repos/$REPO/pulls?state=open&head=${REPO%%/*}:$BRANCH" -q '.[0].body // ""' 2>"$RUNNER_TEMP/pr-body.err"); } \
+    || fail "could not read existing PR body for bundled issues: $(tail -c 300 "$RUNNER_TEMP/pr-body.err")" provider-error
+  EXISTING_BUNDLED=$(printf '%s\n' "$EXISTING_PR_BODY" | sed -nE 's/^<!-- bundled-issues: ([0-9 ]+) -->$/\1/p' | tail -n 1)
+  if [ "$MODE" = merge ]; then
+    # Merge-only rounds preserve the PR's existing bundled closing references and never pull in new ones.
+    BUNDLED_NUMS=$(printf '%s' "$EXISTING_BUNDLED" | xargs)
+  else
+    python3 "$HERE/bundled-issues" "$REPO" "$ISSUE" "$RUNNER_TEMP/bundled-nums-$ISSUE.txt" "$RUNNER_TEMP/bundled-brief-$ISSUE.md" "$EXISTING_BUNDLED" 2>"$RUNNER_TEMP/bundled.err" \
+      || { sleep 10; python3 "$HERE/bundled-issues" "$REPO" "$ISSUE" "$RUNNER_TEMP/bundled-nums-$ISSUE.txt" "$RUNNER_TEMP/bundled-brief-$ISSUE.md" "$EXISTING_BUNDLED" 2>"$RUNNER_TEMP/bundled.err"; } \
+      || fail "could not read bundled issues: $(tail -c 300 "$RUNNER_TEMP/bundled.err")" provider-error
+    [ -s "$RUNNER_TEMP/bundled-nums-$ISSUE.txt" ] && BUNDLED_NUMS=$(cat "$RUNNER_TEMP/bundled-nums-$ISSUE.txt")
+    [ -s "$RUNNER_TEMP/bundled-brief-$ISSUE.md" ] && BUNDLED_BRIEF=$(cat "$RUNNER_TEMP/bundled-brief-$ISSUE.md")
+    [ -n "$BUNDLED_NUMS" ] && say "bundled status:bundled issues: $BUNDLED_NUMS"
+  fi
+fi
+# Clock times, not durations: the agent cannot see how long it has run, but it can run `date`.
+# (2026-11-22: with no time in the brief, GLM runs spent 28 min, or the whole 45, searching
+# before a first edit, and most of the rest wrote their commit message at minute 44.)
+NOW=$(date +%s)
+at() { date -u -r $((NOW + $1)) +%H:%M 2>/dev/null || date -u -d "@$((NOW + $1))" +%H:%M; }   # BSD, else GNU
+EDIT_BY=$(at $((BUDGET_S / 4)))
+HANDIN_BY=$(at $((BUDGET_S * 3 / 4)))
+STOP_AT=$(at "$BUDGET_S")
+cat > "$BRIEF" <<EOF
+$THREAD
+
+# Your task
+
+The issue above is your task: all of it, the comments included. A maintainer comment dated after the
+approved plan below also governs the plan.
+
+$( [ -n "$PLAN" ] && printf '## The approved plan\n\nThis issue was planned and the plan passed its review. Follow it. Where the code proves a step wrong, do what is right instead and say so, with the reason, in .commit-message.\n\n%s\n\n' "$PLAN" )
+$( [ -n "$BUNDLED_BRIEF" ] && printf '%s\n\n' "$BUNDLED_BRIEF" )
+${RULED_NOTE}$( [ -n "$WIP_FROM" ] && printf '## An earlier run was cut off\n\nThe uncommitted changes in this checkout (`git status`, `git diff`) are an earlier run'"'"'s unfinished work on this issue. Read them first and carry on from them; do not start over or explore again.\n\n' )
+$( [ -n "$FEEDBACK" ] && [ "$MODE" != part ] && printf '## Round %s: the last round came back with this. Fix it\n\nThis branch already carries the earlier rounds'"'"' work: keep it and fix only what is below.\n\n%s\n\n' "$ROUND" "$FEEDBACK" )
+$( [ -n "$FEEDBACK" ] && [ "$MODE" = part ] && printf '## Earlier progress on this issue\n\nEarlier pull requests, already merged into main, did part of this issue. Their account of its "done when" items is below. Do only what is still open; do not redo or rework what is met. Finish **all** remaining in-lane items in this PR so the issue can close (`Fixes`), rather than peeling off another small slice.\n\n%s\n\n' "$FEEDBACK" )
+EOF
+AGENT_ADDENDUM=$(python3 - "$RUNNER_TEMP/lib" "$WORK" <<'INNER_PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import config as shipyard_config
+print(shipyard_config.prompt_addendum("agent", sys.argv[2]))
+INNER_PY
+)
+cat >> "$BRIEF" <<EOF
+## How to work
+
+The issue above is the whole task, and its "done when" is the finish line. Do that, and nothing
+else. Check the time with \`date -u +%H:%M\`.
+
+1. **Find the code (first edit by $EDIT_BY UTC).** The issue names the behaviour or files.
+   Go straight there with a few targeted \`rg\` searches and read only what the change needs. Start
+   editing by $EDIT_BY, then keep working through every remaining in-lane item until the whole
+   issue is done or $HANDIN_BY UTC approaches.
+2. **Change it, with the test that shows it works.** Touch only the files the change needs. Check
+   neighbouring call sites, error paths, and edge cases in the code you change, and add or update
+   focused tests covering the fix.
+3. **Check it.** Run the repository's checks and tests that cover your change — any scripts or
+   commands the issue and \`AGENTS.md\` name. Run them directly and report real output. If a check
+   fails due to unavailable hardware or an external dependency outside this lane rather than your
+   change, record the exact command and diagnostic and leave that item \`"met": false\`. Then run
+   the proof (below). Fix what they report.
+4. **Self-review your changes before hand-in.** Take 30 seconds to run \`git status --short\` and
+   \`git diff HEAD\` (and read any new untracked files you created) to verify:
+   - every sub-requirement and exact error/behaviour requirement from the issue or ruling is met;
+   - edge cases in your changed code are handled and tested;
+   - no existing test, fixture, or coverage was accidentally deleted, skipped, or weakened;
+   - each new or changed regression test would actually fail on the defect it guards against.
+5. **Hand in by $HANDIN_BY UTC:** \`.commit-message\` and \`.done-when\` written, and the proof
+   passing. The run is stopped at $STOP_AT UTC; work not handed in by then waits for another
+   round.
+
+**Complete the whole issue (\`Fixes\`) in one PR by default — do NOT self-split into micro-PRs.**
+After implementing one sub-requirement, check the clock (\`date -u +%H:%M\`): if you still have
+time before $HANDIN_BY UTC and unblocked in-lane items remain, **keep going in this same PR** until
+every in-lane item is met or $HANDIN_BY UTC approaches. Never stop early (e.g. a 1–3 file slice in
+a few minutes) just because a partial hand-in is permitted.
+
+A partial (\`Refs\`) hand-in is a **last resort**, allowed ONLY when (a) $HANDIN_BY UTC is
+approaching after substantial, cohesive progress, or (b) specific items are genuinely blocked
+outside this lane (an operator ruling, unavailable hardware, or another repository) — and even
+then, finish **all** unblocked in-lane items in this same PR. Checks you can satisfy must pass,
+every existing test must still pass, nothing half-built may be left behind, and \`.done-when\`
+must say honestly which items are met and what is left. Never hand in premature micro-slices or
+zero-progress PRs (unwired dead code, test-only bug-pinning scratchpads with no production fix,
+or duplicate test padding). An item that needs a person (an operator's ruling or unavailable
+hardware) is not met until that has happened: say so and leave it open. A review checks every
+claim and rejects busywork or premature partials.
+
+**A failing test your change does not reach is not yours.** When an item asks for a suite or a
+filter to pass and a test fails in code your change does not touch (another module, a pre-existing
+failure that names nothing you changed), do not chase it and do not compare with main: name each
+such test in \`.done-when\` with why your change cannot reach it, and leave it as it is unless the
+issue is about it. The item is then met for your change. A test in code you changed is yours.
+
+Do not:
+- read other issues, pull requests or the issue tracker: this issue is all you need, and the
+  job, not you, talks to GitHub;
+- survey the codebase or read files the change does not touch "for context";
+- compare with main (\`git stash\`, checking out main, re-running tests on the old code): CI
+  judges the change;
+- refactor, rename, reformat or tidy code next to your change, or add documents;
+- weaken, skip, or delete a test or check to make CI pass;
+- describe more than the diff does: \`.commit-message\` and \`.done-when\` say what the change does
+  and what a test or a run showed, never what was intended;
+- commit, push, rebase, reset or otherwise rewrite the branch's commits (the job commits your
+  changes and owns the branch's history; a rebased branch cannot be pushed).
+
+## Rules and skills
+
+\`AGENTS.md\` (if present in the repository) applies.
+
+For engineering checklists, you may consult the installed Shipyard skills \`poker-face\` (verifying
+every \`Done when\` and \`Ruling\` requirement), \`red-green\` (test-first discipline for new
+behaviour or bug fixes), \`correctness\` (edge-case checklist), and \`polish\` (subtractive
+cleanliness strictly inside the code you are already reworking; never refactor untouched
+neighbouring code). Ignore other Shipyard skills (do not follow \`factory\` workflow steps).
+**Strict precedence:** these skills are advisory checklists only — every rule in this brief and
+\`AGENTS.md\` overrides them (never run \`git commit/push/rebase\` or \`gh\` commands that a skill
+suggests).
+$( [ -n "$AGENT_ADDENDUM" ] && printf '\n## Repository-specific rules\n\n%s\n' "$AGENT_ADDENDUM" )
+
+## Hand-in
+
+**Write terse: air traffic control, not a book.** Everything you write is read under time pressure.
+\`evidence\`: one line, the command and what it showed (or what is left). \`.commit-message\` body and
+\`.pr-notes.md\`: short bullets of fact. Your final reply: at most five lines (changed, proven, open,
+why). No narrative, no restating the issue.
+
+- The proof is \`VIVI_BASE=$MAIN $HERE/check-changed main\`: it validates \`.commit-message\` (and
+  runs any repository-configured proof or Rust crate check). Run the repository's own check/test
+  commands directly before hand-in.
+- \`.commit-message\`, in the repository root: a subject line saying what the change does, for a
+  reader of the public history, then a blank line and a short body. Never name issues, needs,
+  branches or rounds in it.
+- \`.pr-notes.md\` (optional), in the repository root: anything the issue asks the pull request to
+  carry beyond the commit message (a per-claim account, a table of results). The job puts it in the
+  pull request's description and never commits it. Do not commit an account as a repository file.
+- \`.done-when\`, in the repository root, JSON with one entry per "done when" item of the issue, in
+  the issue's words; \`met\` is true only when this change, with what is already on main, meets
+  it, and \`evidence\` names the test, command or run that shows it (or, when not met, what is
+  left). Every item of the issue gets an entry, the open ones too: never drop or shrink one. A
+  check you did not run is not evidence: an item whose evidence says it was not run, not rerun
+  or skipped counts as open, and so does one whose command declines or fails:
+  \`\`\`
+  {"items": [{"item": "...", "met": true, "evidence": "..."},
+             {"item": "...", "met": false, "evidence": "..."}]}
+  \`\`\`
+  The job closes the issue only when every item is met; otherwise the pull request is recorded as
+  progress and a later run does the rest.
+- Current main is $MAIN.
+EOF
+
+# 3. The agent, with a budget (the whole process group dies at the budget). Its progress
+# streams into the job log, and the status comment is refreshed every minute meanwhile.
+status "implementing"
+# TERM is trapped so a refresh in flight finishes before the loop exits, and `wait $REFRESH` below
+# then really orders it before the final edit (a killed loop's orphaned edit could land after it).
+( trap 'exit 0' TERM; while :; do sleep 60 & wait $!; status "implementing"; done ) &
+REFRESH=$!
+say "running: ${PI_ARGS[*]}"
+# The agent gets no GitHub credentials: the issue is in its brief, and the job does every
+# GitHub step. (2026-11-22: a GLM run spent its last minutes reading other issues.)
+USAGE_REC=$RUNNER_TEMP/usage-$ISSUE.json
+TIMEOUT_BIN=$(command -v gtimeout || command -v timeout || true)
+[ -n "$TIMEOUT_BIN" ] || fail "neither gtimeout nor timeout found on PATH" provider-error
+"$TIMEOUT_BIN" -k 30 "$BUDGET_S" env -u GH_TOKEN -u GITHUB_TOKEN -u GH_READ_TOKEN -u APP_TOKEN -u GH_ENTERPRISE_TOKEN -u DISPATCH_TOKEN \
+  -u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0 \
+  "${PI_ARGS[@]}" 2>&1 | ISSUE="$ISSUE" ROUND="$ROUND" MODE="$MODE" PI_THINKING="$PI_THINKING" PI_TIER="$AGENT" python3 "$HERE/pi-events" "$ACTIONS" "$FINAL" "$USAGE_REC"
+RC=${PIPESTATUS[0]}
+AGENT_RAN=1
+# Up to 30 s for a refresh in flight to finish (a hung gh call must not hold the job), then forced.
+kill $REFRESH 2>/dev/null
+for _ in $(seq 1 30); do kill -0 $REFRESH 2>/dev/null || break; sleep 1; done
+kill -9 $REFRESH 2>/dev/null; wait $REFRESH 2>/dev/null
+# pi writes the reply only when the agent has ended (agent_end), so a reply means it finished
+# and the budget only caught the harness shutting down: go on to the job's own proof, which
+# decides as for any other run. Without a reply, the work was cut off mid-way.
+if [ $RC -eq 124 ] && [ "$FORMAT" = pi-json ] && [ -s "$FINAL" ]; then
+  say "the agent finished at the budget; its work goes to the proof"
+  RC=0
+fi
+[ -f "$USAGE_REC" ] && python3 "$HERE/pi-events" --commit-usage "$USAGE_REC" "$RC" || true
+[ -s "$FINAL.error" ] && fail "provider error after $(cat "$ACTIONS" 2>/dev/null | wc -l | tr -d ' ') agent actions: $(head -n 1 "$FINAL.error")" provider-error
+[ $RC -eq 124 ] && end_round "the agent ran out of its $((BUDGET_S / 60)) min budget" cut-off
+[ $RC -ne 0 ] && fail "the agent exited $RC"
+
+# A rebased branch is joined back to its tip before anything is judged or committed (rejoin_history).
+rebase_in_progress && fail "the agent left a rebase in progress (the job owns the branch's history)"
+rejoin_history || fail "join the rebased branch back to its tip"
+
+# An agent that finished cleanly and changed nothing reached a valid outcome (a polish pass on
+# a file that is already in good shape, say): close the issue as inspected with its reasoning,
+# never park it.
+# Measured against main, never the branch: a continued branch already carries an earlier run's
+# commit, which may sit in an unmerged pull request; "nothing to change" there is not "done".
+# Unstaging below uses the path form (`git reset -- .`): a bare `git reset` also drops MERGE_HEAD,
+# so a merge of main the agent left staged for the job would be committed with one parent,
+# main's changes then showing in the pull request as the agent's own.
+# Strays go first, so a run that changed only those counts as no change, and the proof checks
+# what will be committed.
+drop_strays
+# A merge round must end with main merged and every conflict resolved: an agent that never merged
+# (or aborted) would otherwise report a pull request, and `git add` would stage conflict markers
+# the proof cannot see outside the crates it builds.
+if [ "$MODE" = merge ]; then
+  [ -f "$(git rev-parse --git-dir)/MERGE_HEAD" ] || git merge-base --is-ancestor "$MAIN" HEAD \
+    || end_round "the merge round ended without main merged into the branch" merge-incomplete
+  [ -z "$(git ls-files -u)" ] || end_round "the merge round left conflicts unresolved: $(git ls-files -u | awk '{print $4}' | sort -u | head -5 | tr '\n' ' ')" merge-incomplete
+fi
+git add -A -- . ':!.commit-message' ':!.done-when' ':!.pr-notes.md' 2>/dev/null
+if [ "$MODE" = merge ] && MARKERS=$(git diff --cached --check HEAD 2>/dev/null | grep 'conflict marker'); then
+  git reset -q -- .
+  end_round "the merge round left conflict markers: $(printf '%s\n' "$MARKERS" | head -3 | tr '\n' ' ')" merge-incomplete
+fi
+# It also needs the agent's reply: a run with none (a cut stream, a provider error after which
+# the harness still exits 0) is a failure, never a finished inspection.
+if [ "$MODE" != merge ] && git diff --cached --quiet "$MAIN" && [ -s "$FINAL" ]; then
+  git reset -q -- .
+  REPLY=$(tail -c 1200 "$FINAL" | sed 's/^/> /')
+  # Changes only to paths the issue does not name are not "nothing to change": inspected would
+  # close the issue over work the job dropped. A person decides (the reconciler parks on this).
+  if [ -n "$DROPPED" ]; then
+    OUTCOME=no-change-open
+    status "only changes outside the issue's scope; a person decides" "The agent changed only paths its issue does not name, and the job dropped those changes:
+
+$DROPPED
+
+- [ ] changes outside the issue's scope — the agent changed only paths the issue does not name (pipeline files or receipts); name them in the issue to allow them, or rewrite the issue
+
+Its reasoning:
+
+$REPLY"
+    [ -n "$DROPPED_REF" ] && drop_wip   # its work is in the agent-dropped ref; otherwise keep the old one
+    say "only strays: dropped, items open"
+    exit 0
+  fi
+  # A .done-when the checker refuses (malformed, or an after-merge command hub cannot run) ends the
+  # round: read as "inspected" it would close the issue on an account nobody can check.
+  CHECK=""
+  if [ -f .done-when ]; then
+    CHECK=$(python3 "$HERE/done-when" .done-when 2>"$RUNNER_TEMP/done-when.err") \
+      || end_round "the agent wrote no valid .done-when ($(cat "$RUNNER_TEMP/done-when.err"))" bad-done-when
+  fi
+  # Nothing to change is "done" only when nothing is left: an issue whose open items need a
+  # person (a ruling, a hardware receipt) waits for that person instead of closing.
+  if [ "$(printf '%s\n' "$CHECK" | head -n 1)" = partial ]; then
+    OUTCOME=no-change-open
+    status "nothing to change; items left for a person" "The agent changed nothing, and these \"done when\" items are not met:
+
+$(printf '%s\n' "$CHECK" | tail -n +2 | grep -F -- '- [ ]' | grep -vF -- ' — after merge: ')
+
+Its reasoning:
+
+$REPLY"
+    drop_wip
+    say "no change, items open"
+    exit 0
+  fi
+  OUTCOME=inspected
+  # Its account is recorded too: an after-merge item here is run by hub's verify-merged on the current
+  # build once the reconciler closes the issue as inspected (main already holds the code it judged).
+  INSPECTED=""
+  [ -n "$CHECK" ] && INSPECTED="Done when:
+
+$(printf '%s\n' "$CHECK" | tail -n +2)
+
+"
+  status "inspected, no change needed" "The agent finished without changing anything.
+
+${INSPECTED}Its reasoning:
+
+$REPLY"
+  drop_wip
+  say "no change: inspected"
+  exit 0
+fi
+git reset -q -- .
+
+# 4. The proof, run by the job too: an agent that skipped it does not get a pull request.
+status "proving the change (check-changed)"
+# A merge round's brief (the reconciler's) is "leave the merge staged for the job to commit; change
+# nothing else": the agent hands in no message or account. The job writes the merge's message,
+# and the pull request keeps its title, description and done-when account as they are. (11-22: a
+# merge round that obeyed that brief ended "no message" and spent one of the two merge rounds.)
+KEEP_PR=0
+if [ "$MODE" = merge ]; then
+  KEEP_PR=1
+  PR_TITLE=$(gh api "repos/$REPO/pulls?state=open&head=${REPO%%/*}:$BRANCH" -q '.[0].title // ""' 2>/dev/null || true)
+  [ -s .commit-message ] || printf 'Merge: %s\n' "${PR_TITLE:-main into this branch}" > .commit-message
+fi
+[ -s .commit-message ] || end_round "the agent wrote no .commit-message" no-message
+PROOF=$RUNNER_TEMP/proof-$ISSUE.log
+CHECK_CHANGED="$HERE/check-changed"
+[ -x "$CHECK_CHANGED" ] || CHECK_CHANGED="$TOOLS/agent/check-changed"
+env -u GH_TOKEN -u GITHUB_TOKEN -u GH_READ_TOKEN -u APP_TOKEN -u GH_ENTERPRISE_TOKEN -u DISPATCH_TOKEN \
+  -u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0 \
+  VIVI_BASE="$MAIN" CARGO_BUILD_JOBS=8 "$CHECK_CHANGED" main > "$PROOF" 2>&1 \
+  || { tail -c 2000 "$PROOF"; end_round "the proof failed:
+\`\`\`
+$(tail -n 15 "$PROOF")
+\`\`\`" proof-failed "The proof (check-changed) failed on that work. Fix what it reports:
+\`\`\`
+$(tail -n 40 "$PROOF")
+\`\`\`"; }
+# The agent's account of the issue's "done when" items decides whether the pull request closes
+# the issue (every item met: Fixes) or records progress on it (Refs). See done-when.
+if [ $KEEP_PR = 1 ]; then
+  # A merge round keeps the pull request's own account ("all" when it already says Fixes); a
+  # .done-when the agent wrote anyway is ignored (it is removed with .commit-message below).
+  PR_BODY_NOW=$(gh api "repos/$REPO/pulls?state=open&head=${REPO%%/*}:$BRANCH" -q '.[0].body // ""' 2>/dev/null || true)
+  if printf '%s\n' "$PR_BODY_NOW" | grep -qE "^Fixes #$ISSUE\b"; then CHECK=all; else CHECK=partial; fi
+  CHECK=$(printf '%s\n%s' "$CHECK" "$(printf '%s\n' "$PR_BODY_NOW" | awk '/^## Done when/{on=1; next} /^(Fixes|Refs) #/{on=0} on')")
+else
+  CHECK=$(python3 "$HERE/done-when" .done-when 2>"$RUNNER_TEMP/done-when.err") \
+    || end_round "the agent wrote no valid .done-when ($(cat "$RUNNER_TEMP/done-when.err"))" bad-done-when
+fi
+COVERAGE=$(printf '%s\n' "$CHECK" | head -n 1)
+CHECKLIST=$(printf '%s\n' "$CHECK" | tail -n +2)
+# An after-merge item is unticked but not left: hub's verify-merged runs its command on the merged build.
+LEFT=$(printf '%s\n' "$CHECKLIST" | grep -F -- '- [ ]' | grep -vF -- ' — after merge: ' || true)
+if [ "$COVERAGE" = all ]; then
+  CLOSES="Fixes #$ISSUE"
+  for bnum in $BUNDLED_NUMS; do CLOSES=$(printf '%s\nFixes #%s' "$CLOSES" "$bnum"); done
+else
+  CLOSES="Refs #$ISSUE (progress: the items left open above stay with the issue)"
+  for bnum in $BUNDLED_NUMS; do CLOSES=$(printf '%s\nRefs #%s' "$CLOSES" "$bnum"); done
+fi
+[ -n "$BUNDLED_NUMS" ] && CLOSES=$(printf '%s\n<!-- bundled-issues: %s -->' "$CLOSES" "$BUNDLED_NUMS")
+
+# 5. Commit, push, pull request.
+status "opening the pull request"
+MSG=$(cat .commit-message)
+# The agent's account for the pull request's description (an issue may ask the PR to carry one: a
+# per-claim audit, a measurement table). The job writes the description, so the agent hands this in
+# as a file the job never commits (11-24: an audit issue parked after its agent committed the account
+# as a repository file, which the review rightly refused, and then had no other way to give it).
+PR_NOTES=""
+[ -s .pr-notes.md ] && PR_NOTES=$(head -c 30000 .pr-notes.md)
+rm -f .commit-message .done-when .pr-notes.md
+drop_strays   # again: anything the proof wrote under a guarded path
+git add -A
+if git diff --cached --quiet; then
+  # Nothing new, but the branch may already carry finished work no pull request holds yet (a
+  # round that found an earlier round's commit complete): that still goes to a pull request.
+  # "Nothing main lacks" is ancestry, not an empty diff: a branch whose work merged and that main
+  # has since moved past differs from main, yet holds nothing new, and GitHub refuses a pull
+  # request for it (422; 11-24: #533's round ran 18 min and failed at the last step).
+  if git merge-base --is-ancestor HEAD "$MAIN"; then
+    REPLY=$( [ -s "$FINAL" ] && tail -c 1200 "$FINAL" | sed 's/^/> /' )
+    OUTCOME=no-change-open
+    status "nothing new; items left for a person" "The agent changed nothing, and its branch holds nothing main lacks (its earlier work has merged). These \"done when\" items are not met:
+
+${LEFT:-- [ ] (the agent listed none)}
+
+Its reasoning:
+
+$REPLY"
+    drop_wip
+    say "no change, branch already merged: items open"
+    exit 0
+  fi
+  say "nothing new to commit; the branch's earlier work goes to the pull request"
+else
+  git -c user.name="$GIT_COMMIT_NAME" -c user.email="$GIT_COMMIT_EMAIL" commit -q --no-verify -m "$MSG" || fail "commit"
+fi
+# A push can time out on GitHub's side (HTTP 408); retry before giving up finished work.
+pushed=0
+for wait in 0 20 60; do
+  sleep $wait
+  if git push -q origin "HEAD:refs/heads/$BRANCH"; then pushed=1; break; fi
+  say "push failed; retrying"
+done
+[ $pushed = 1 ] || fail "push $BRANCH (three attempts)"
+START=$(git rev-parse HEAD)   # the work is on its branch now: nothing left for save_wip
+JOIN=""                       # and any join is in it
+drop_wip
+SUBJECT=$(printf '%s\n' "$MSG" | head -n 1)
+PR=$(gh api "repos/$REPO/pulls?state=open&head=${REPO%%/*}:$BRANCH" -q '.[0].html_url // ""') || fail "look up the pull request"
+ELAPSED_MIN=$(( ($(date +%s) - T0) / 60 ))
+RESUMED_TAG=""
+case "$FROM" in resumed*) RESUMED_TAG=" · resumed" ;; esac
+PR_META=$(printf '_Agent: `%s` · `%s` (`%s`) · round %s (`%s`) · %s/%s min%s_' \
+  "$AGENT" "${PI_MODEL:-unknown}" "${PI_THINKING:-default}" "$ROUND" "$MODE" "$ELAPSED_MIN" "$((BUDGET_S / 60))" "$RESUMED_TAG")
+PR_BODY=$(printf '%s\n\n%s\n\n## Done when\n\n%s\n\n%s\n\nOpened by the Shipyard agent pipeline (agent:%s); merges when required checks are green.\n' "$PR_META" "$MSG" "$CHECKLIST" "$CLOSES" "$AGENT")
+[ -n "$PR_NOTES" ] && PR_BODY=$(printf '%s\n\n## The agent'\''s account\n\n%s\n' "$PR_BODY" "$PR_NOTES")
+[ -n "$DROPPED" ] && PR_BODY=$(printf '%s\n\nThe job dropped these changes, outside the issue'\''s scope (paths the issue does not name):\n\n%s\n' "$PR_BODY" "$DROPPED")
+if [ -z "$PR" ]; then
+  # A failed create must fail the run: piped through `tail`, it once reported "done" with no PR.
+  PR=$(gh api "repos/$REPO/pulls" -f base=main -f head="$BRANCH" -f title="$SUBJECT" -f body="$PR_BODY" -q .html_url) \
+    && [ -n "$PR" ] || fail "open the pull request"
+elif [ $KEEP_PR = 1 ]; then
+  say "merge round: the pull request keeps its title and description"
+else
+  # A later round: the body (what the review reads, and Fixes or Refs) follows the newest account.
+  # Retry before failing so a PR never proceeds with stale closing references.
+  patched=0
+  for wait in 0 5 15; do
+    sleep $wait
+    if gh api -X PATCH "repos/$REPO/pulls/${PR##*/}" -f title="$SUBJECT" -f body="$PR_BODY" >/dev/null; then
+      patched=1
+      break
+    fi
+    say "could not update the pull request's description; retrying"
+  done
+  [ $patched = 1 ] || fail "update the pull request's description (three attempts)"
+fi
+if [ "${DISPATCH_CI:-0}" = 1 ]; then
+  if [ -f .github/workflows/studio-ci.yml ]; then
+    gh workflow run studio-ci.yml -R "$REPO" --ref "$BRANCH" || say "could not start Studio CI"
+  elif [ -f .github/workflows/ci.yml ]; then
+    gh workflow run ci.yml -R "$REPO" --ref "$BRANCH" || say "could not start CI"
+  fi
+fi
+OUTCOME=pr
+# The dropped-changes note is built here, not inside "${DROPPED:+...}": an apostrophe in that word
+# ("the issue's scope") is read by bash as a quote, which joined the two branches below into one
+# string, so a partial round never called status and its outcome was never recorded (11-23: most
+# finished partial rounds read as lost, were re-run and parked).
+DROPPED_NOTE=""
+[ -n "$DROPPED" ] && DROPPED_NOTE=$(printf '\n\nThe job dropped these changes, outside the scope of the issue:\n\n%s' "$DROPPED")
+if [ "$COVERAGE" = all ]; then
+  status "pull request open, CI and review decide" "**Pull request:** $PR. When its checks and the review are green, the reconciler merges it, and that closes this issue.$DROPPED_NOTE"
+else
+  status "progress pull request open, CI and review decide" "**Pull request:** $PR, progress on this issue: once merged, the issue stays open and the reconciler starts its next part. Still to do:
+
+$LEFT$DROPPED_NOTE"
+fi
+say "done: $PR ($COVERAGE)"

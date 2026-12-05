@@ -1,0 +1,321 @@
+#!/usr/bin/env python3
+"""run-audit: holistic post-merge PR auditor.
+
+Finds merged PRs from the last 48h without the `audited` label (sorted newest-first, up to MAX_PRS),
+gathers each PR's diff, review threads, and linked issues + comments, runs read-only `pi-json --role pr-audit`
+(GH_TOKEN stripped) against live `main`, files `status:triage` issues for substantive findings,
+comments on the PR only when findings are filed, adds the `audited` label, and writes a summary table.
+"""
+import json, os, re, subprocess, sys, tempfile, time
+from datetime import datetime, timezone
+
+REPO = os.environ["REPO"]
+MAX_PRS = int(os.environ.get("MAX_PRS") or "6")
+RUN_URL = os.environ.get("RUN_URL", "")
+WINDOW_H = 48
+INLINE_DIFF_CAP = 50000
+ROOT = subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip()
+SCHEMA = os.path.join(os.environ.get("ORG_TOOLS", os.path.join(ROOT, ".github")), "audit/schema.json")
+PI_JSON = os.path.join(os.environ.get("ORG_TOOLS", os.path.join(ROOT, ".github")), "agent/pi-json")
+
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "lib"))
+import config as shipyard_config
+import gh_tokens
+
+
+def gh(*args, inp=None, check=True):
+    return gh_tokens.run_gh(args, timeout=120, inp=inp, check=check)
+
+
+def sanitize_body(text):
+    # Prevent accidental pings or auto-closing keywords in filed audit issues.
+    text = re.sub(r"[\x00-\x08\x0b-\x1f\x7f\u200b-\u200f\ufeff]", "", text or "")
+    text = re.sub(r"(?<![`\w])@([A-Za-z0-9-]+)", r"`@\1`", text)
+    text = re.sub(r"(?i)\b(close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+(#\d+)", r"relates to \2", text)
+    return text.strip()
+
+
+def strip_lockfile(diff_text):
+    out, skip = [], False
+    for line in diff_text.splitlines(keepends=True):
+        if line.startswith("diff --git "):
+            skip = line.startswith("diff --git a/Cargo.lock ")
+        if not skip:
+            out.append(line)
+    return "".join(out)
+
+
+def extract_issue_nums(pr):
+    nums = [i["number"] for i in (pr.get("closingIssuesReferences") or []) if i.get("number")]
+    text = (pr.get("title") or "") + "\n" + (pr.get("body") or "")
+    for m in re.findall(r"#(\d{1,6})\b", text):
+        n = int(m)
+        if n != pr["number"] and n not in nums:
+            nums.append(n)
+    return nums[:6]
+
+
+def fetch_open_issues_index(dest):
+    issues = json.loads(gh("issue", "list", "-R", REPO, "--state", "open", "--limit", "300",
+                           "--json", "number,title,labels") or "[]")
+    lines = [f"# Open issues on {REPO} (grep before filing to avoid duplicates)\n"]
+    for i in issues:
+        lbls = ", ".join(l["name"] for l in (i.get("labels") or []))
+        lines.append(f"- #{i['number']} [{lbls}]: {i['title']}")
+    with open(dest, "w") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+def merge_commit_in_head(oid, repo_root=ROOT):
+    if not oid:
+        return False
+    result = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", oid, "HEAD"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+    )
+    return result.returncode == 0
+
+
+def gather_pr_context(num, out_dir):
+    pr = json.loads(gh(
+        "pr", "view", str(num), "-R", REPO, "--json",
+        "number,title,body,author,mergedAt,mergeCommit,commits,reviews,comments,closingIssuesReferences,labels",
+    ))
+    inline_comments = json.loads(gh("api", "--paginate", "--slurp", f"repos/{REPO}/pulls/{num}/comments", check=False) or "[]")
+    inline_flat = [c for pg in inline_comments for c in (pg if isinstance(pg, list) else [pg])]
+
+    diff_raw = gh("pr", "diff", str(num), "-R", REPO, check=False)
+    if not diff_raw.strip() and (pr.get("mergeCommit") or {}).get("oid"):
+        oid = pr["mergeCommit"]["oid"]
+        diff_raw = subprocess.run(["git", "show", "--format=", oid], capture_output=True, text=True).stdout
+    diff_clean = strip_lockfile(diff_raw)
+    diff_path = os.path.join(out_dir, f"pr-{num}.diff")
+    with open(diff_path, "w") as f:
+        f.write(diff_clean)
+
+    issue_nums = extract_issue_nums(pr)
+    issues_md = []
+    for inum in issue_nums:
+        try:
+            iss = json.loads(gh("issue", "view", str(inum), "-R", REPO, "--json",
+                                "number,title,state,labels,body,comments"))
+        except Exception:
+            continue
+        lbls = ", ".join(l["name"] for l in (iss.get("labels") or []))
+        block = [f"## Issue #{inum} ({iss['state']}; {lbls}): {iss['title']}", "", (iss.get("body") or "")[:6000]]
+        for c in (iss.get("comments") or [])[-12:]:
+            author = (c.get("author") or {}).get("login", "?")
+            body = (c.get("body") or "").strip()
+            if "<!-- reconciler " in body and "**Ruling:**" not in body:
+                continue
+            block.append(f"\n### Comment by {author} ({c.get('createdAt', '')}):\n{body[:2500]}")
+        issues_md.append("\n".join(block))
+
+    reviews_md = []
+    for r in (pr.get("reviews") or [])[-6:]:
+        author = (r.get("author") or {}).get("login", "?")
+        body = (r.get("body") or "").strip()
+        if body:
+            reviews_md.append(f"- **{author}** ({r.get('state')}): {body[:2000]}")
+    for c in inline_flat[-20:]:
+        author = (c.get("user") or {}).get("login", "?")
+        reviews_md.append(f"- Inline `{c.get('path')}:{c.get('line') or c.get('original_line')}` by {author}: {(c.get('body') or '')[:800]}")
+
+    return pr, issue_nums, diff_clean, diff_path, "\n\n".join(issues_md), "\n".join(reviews_md)
+
+
+def build_prompt(pr, diff_clean, diff_path, issues_md, reviews_md, open_issues_path, sha):
+    shown = diff_clean[:INLINE_DIFF_CAP]
+    trunc = ""
+    if len(diff_clean) > INLINE_DIFF_CAP:
+        trunc = f"\n[TRUNCATED at ~50 KB of {len(diff_clean)} bytes — read the remainder in {diff_path}]"
+    return f"""You are the Post-Merge PR Auditor for `{REPO}` (checked out read-only at live `main` commit `{sha[:10]}`).
+You have read-only tools (`read`, `grep`, `find`, `ls`); you cannot modify files or run commands.
+
+Your job is a **holistic second-opinion audit** of merged PR #{pr['number']}.
+
+# Merged PR #{pr['number']}: {pr['title']}
+- Author: {(pr.get('author') or {}).get('login', '?')}
+- Merged at: {pr.get('mergedAt')}
+- Merge commit: {(pr.get('mergeCommit') or {}).get('oid', '')[:10]}
+
+{(pr.get('body') or '(no description)').strip()[:6000]}
+
+# Reviews & inline threads
+{reviews_md or '(none)'}
+
+# Linked issues & comments (check carefully for **Ruling:** or mid-thread changes)
+{issues_md or '(no linked issues)'}
+
+# PR diff (Cargo.lock omitted; full diff at {diff_path})
+```diff
+{shown}
+```{trunc}
+
+# Audit instructions
+1. Inspect the landed code in live `main` for the modified files and their immediate neighboring callers/phases to spot cross-PR integration bugs (bugs that only appear when multiple merged PRs interact in `main`).
+2. Check whether blocking review items, linked issue requirements, and any `**Ruling:**` comments were actually satisfied in live `main`.
+3. **Audit bar — ZERO nits:** Only flag **substantive findings**:
+   - Uncaught correctness/soundness bugs, silent fallbacks, missing bounds/refusal checks, or wrong-phase fixes.
+   - Cross-PR interaction bugs in live `main` (broken callers, conflicting invariants, missing exhaustive wiring with sibling PRs).
+   - Spec / ruling drift: implementation contradicts the linked issue, a later comment/`**Ruling:**`, or a review commitment.
+4. Do NOT file issues for style, naming preferences, minor refactors, or anything already tracked by an open issue (grep `{open_issues_path}` first to check for duplicates!).
+5. Keep your exploration focused on the changed files and their immediate callers/phases. You may consult the installed Shipyard skills `auditor` (post-merge mode) and `correctness` as advisory checklists only; this prompt, its JSON schema, and `AGENTS.md` strictly override them (read-only; never run commands or mutate GitHub).
+6. If clean, return `verdict: "clean"` and `findings: []`. For each substantive finding (at most 4, prioritizing highest impact), cite merged PR `#{pr['number']}`, linked issue(s), exact file paths & line numbers in live `main`, concrete impact/repro, and a `### Done when` section.
+"""
+
+
+def validate_verdict(data):
+    """Validate structured auditor output strictly; never fall through malformed data to clean."""
+    if not isinstance(data, dict):
+        return None, "structured_output is not an object"
+    verdict = data.get("verdict")
+    if verdict not in ("clean", "findings"):
+        return None, f"invalid verdict {verdict!r}"
+    summary = (data.get("summary") or "").strip().replace("\n", " ")[:200] if isinstance(data.get("summary"), str) else ""
+    if not summary:
+        return None, "empty summary"
+    findings = data.get("findings")
+    if not isinstance(findings, list):
+        return None, "findings is not a list"
+    if verdict == "clean":
+        if findings:
+            return None, f"verdict='clean' but {len(findings)} finding(s) present"
+        return (verdict, summary, []), None
+    if not findings:
+        return None, "verdict='findings' with empty findings list"
+    if len(findings) > 4:
+        return None, f"verdict='findings' has {len(findings)} items (max 4)"
+    cleaned = []
+    for i, fd in enumerate(findings):
+        if not isinstance(fd, dict):
+            return None, f"finding[{i}] is not an object"
+        ftitle = (fd.get("title") or "").strip()[:120] if isinstance(fd.get("title"), str) else ""
+        fbody = sanitize_body(fd.get("body") or "") if isinstance(fd.get("body"), str) else ""
+        if not ftitle or not fbody:
+            return None, f"finding[{i}] has empty title or body after sanitization"
+        cleaned.append((ftitle, fbody))
+    return (verdict, summary, cleaned), None
+
+
+def main():
+    out_dir = tempfile.mkdtemp(prefix="pr-audit-", dir=os.environ.get("RUNNER_TEMP", "/tmp"))
+    sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    prs = json.loads(gh("pr", "list", "-R", REPO, "--state", "merged", "--limit", "300",
+                        "--json", "number,title,mergedAt,mergeCommit,labels") or "[]")
+    cutoff = time.time() - WINDOW_H * 3600
+    eligible = []
+    for p in prs:
+        m = p.get("mergedAt")
+        if not m:
+            continue
+        ts = datetime.fromisoformat(m.replace("Z", "+00:00")).timestamp()
+        if ts < cutoff:
+            continue
+        if "audited" not in {l["name"] for l in (p.get("labels") or [])}:
+            eligible.append((ts, p["number"], p["title"], (p.get("mergeCommit") or {}).get("oid")))
+    eligible.sort(reverse=True)
+    if not eligible:
+        msg = "No unaudited PRs in the last 48h."
+        print(msg)
+        if os.environ.get("GITHUB_STEP_SUMMARY"):
+            open(os.environ["GITHUB_STEP_SUMMARY"], "a").write(msg + "\n")
+        return
+
+    batch = eligible[:MAX_PRS]
+    remaining = max(0, len(eligible) - len(batch))
+    gh("label", "create", "audited", "-R", REPO, "--color", "0e8a16",
+       "--description", "Post-merge PR audit completed", check=False)
+
+    open_issues_path = os.path.join(out_dir, "open-issues.md")
+    fetch_open_issues_index(open_issues_path)
+
+    rows = []
+    for _, num, title, merge_oid in batch:
+        print(f"=== Auditing PR #{num}: {title} ===", flush=True)
+        issue_nums = []
+        filed = []
+        try:
+            if not merge_commit_in_head(merge_oid):
+                message = "merge commit not in lane HEAD (stale mirror); retry next dispatch"
+                print(f"PR #{num}: {message}", file=sys.stderr)
+                rows.append((num, issue_nums, "error (not labeled)", message))
+                remaining += 1
+                continue
+            pr, issue_nums, diff_clean, diff_path, issues_md, reviews_md = gather_pr_context(num, out_dir)
+            prompt_path = os.path.join(out_dir, f"prompt-{num}.md")
+            verdict_path = os.path.join(out_dir, f"verdict-{num}.json")
+            with open(prompt_path, "w") as f:
+                f.write(build_prompt(pr, diff_clean, diff_path, issues_md, reviews_md, open_issues_path, sha))
+
+            r = subprocess.run(["python3", PI_JSON, "--role", "pr-audit", prompt_path, SCHEMA, verdict_path],
+                               capture_output=True, text=True, env=gh_tokens.scrub_env())
+            if r.returncode != 0 or not os.path.exists(verdict_path):
+                err = (r.stderr or r.stdout).strip()[-400:]
+                print(f"PR #{num}: auditor failed (rc={r.returncode}): {err}", file=sys.stderr)
+                rows.append((num, issue_nums, "error (not labeled)", f"auditor failed: {err[:100]}"))
+                remaining += 1
+                continue
+
+            raw = json.load(open(verdict_path)).get("structured_output")
+            parsed, err = validate_verdict(raw)
+            if err:
+                print(f"PR #{num}: malformed auditor verdict: {err}", file=sys.stderr)
+                rows.append((num, issue_nums, "error (not labeled)", f"malformed verdict: {err[:120]}"))
+                remaining += 1
+                continue
+
+            verdict, summary, findings = parsed
+            if verdict == "findings":
+                for ftitle, fbody in findings:
+                    body = fbody + f"\n\n---\nFiled by post-merge PR auditor (PR #{num}; [run]({RUN_URL}))."
+                    created = gh("issue", "create", "-R", REPO, "--title", ftitle,
+                                 "--label", "status:triage", "--body", body).strip()
+                    m = re.search(r"/issues/(\d+)", created)
+                    filed.append(f"#{m.group(1)}" if m else created)
+                r_c = subprocess.run(
+                    ["gh", "pr", "comment", str(num), "-R", REPO, "--body",
+                     f"Post-merge audit found substantive issue(s) in live `main`: {', '.join(filed)}. ([audit run]({RUN_URL}))"],
+                    capture_output=True, text=True, timeout=120,
+                )
+                if r_c.returncode != 0:
+                    print(f"PR #{num}: warning: failed to post comment: {r_c.stderr.strip()[:200]}", file=sys.stderr)
+
+            gh("pr", "edit", str(num), "-R", REPO, "--add-label", "audited")
+            vlabel = f"filed {', '.join(filed)}" if filed else "clean"
+            rows.append((num, issue_nums, vlabel, summary))
+        except Exception as exc:
+            print(f"PR #{num}: unexpected error: {exc}", file=sys.stderr)
+            if filed:
+                # Best-effort label to avoid duplicate filings on the next audit run.
+                r_lbl = subprocess.run(
+                    ["gh", "pr", "edit", str(num), "-R", REPO, "--add-label", "audited"],
+                    capture_output=True, text=True, timeout=120,
+                )
+                status = f"partial ({', '.join(filed)}; labeled)" if r_lbl.returncode == 0 else f"partial ({', '.join(filed)}; label failed)"
+                if r_lbl.returncode != 0:
+                    remaining += 1
+            else:
+                status = "error (not labeled)"
+                remaining += 1
+            rows.append((num, issue_nums, status, str(exc).replace("\n", " ")[:120]))
+
+    table = [
+        "| PR | Linked issue(s) | Verdict | Summary |",
+        "|---|---|---|---|",
+    ]
+    for num, inums, vlabel, summary in rows:
+        linked = ", ".join(f"#{n}" for n in inums) or "-"
+        table.append(f"| #{num} | {linked} | {vlabel} | {summary} |")
+    table.append(f"\nRemaining unaudited in 48h window: **{remaining}**")
+    report = "\n".join(table) + "\n"
+    print(report)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        open(os.environ["GITHUB_STEP_SUMMARY"], "a").write(report)
+
+
+if __name__ == "__main__":
+    main()

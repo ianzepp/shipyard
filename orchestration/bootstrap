@@ -1,0 +1,454 @@
+#!/usr/bin/env python3
+"""bootstrap: sync standard Shipyard labels and/or scaffold thin caller workflows for a repo.
+
+Examples:
+  # Preview labels to sync on a repo
+  ./orchestration/bootstrap owner/repo --labels --dry-run
+
+  # Sync standard labels on a repo
+  ./orchestration/bootstrap owner/repo --labels
+
+  # Scaffold caller workflows into a local repo checkout
+  ./orchestration/bootstrap owner/repo --workflows /path/to/repo/.github/workflows
+
+  # Scaffold with custom runner labels and optional CEO/PR-audit workflows
+  ./orchestration/bootstrap owner/repo --workflows .github/workflows \
+    --runs-on '["self-hosted","shipyard"]' --include-ceo --include-audit
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+LABELS_TOML = HERE / "labels.toml"
+SHIPYARD_REPO = "ianzepp/shipyard"
+
+
+def render_callers(runs_on: str, ref: str, *, include_ceo: bool, include_audit: bool) -> dict[str, str]:
+    # Validate JSON array early.
+    parsed = json.loads(runs_on)
+    if not isinstance(parsed, list) or not all(isinstance(x, str) for x in parsed):
+        raise SystemExit("--runs-on must be a JSON array of strings")
+    ro = json.dumps(parsed)
+
+    files: dict[str, str] = {
+        "status-triage.yml": f"""name: Status Triage
+run-name: "Status Triage #${{{{ github.event_name == 'issues' && github.event.issue.number || inputs.issue }}}}"
+
+on:
+  issues:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: Issue number
+        required: true
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+
+jobs:
+  triage:
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'issues' && github.event.label.name == 'status:triage' && github.event.issue.pull_request == null && github.event.issue.state == 'open')
+    uses: {SHIPYARD_REPO}/.github/workflows/shipyard-status-triage.yml@{ref}
+    secrets: inherit
+    with:
+      issue: ${{{{ github.event_name == 'issues' && format('{{0}}', github.event.issue.number) || inputs.issue }}}}
+      runs_on: '{ro}'
+      shipyard_ref: {ref}
+""",
+        "status-plan.yml": f"""name: Status Plan
+run-name: "Status Plan #${{{{ github.event_name == 'issues' && github.event.issue.number || inputs.issue }}}}"
+
+on:
+  issues:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: Issue number
+        required: true
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+
+jobs:
+  plan:
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'issues' && github.event.label.name == 'status:plan' && github.event.issue.pull_request == null && github.event.issue.state == 'open')
+    uses: {SHIPYARD_REPO}/.github/workflows/shipyard-status-plan.yml@{ref}
+    secrets: inherit
+    with:
+      issue: ${{{{ github.event_name == 'issues' && format('{{0}}', github.event.issue.number) || inputs.issue }}}}
+      runs_on: '{ro}'
+      shipyard_ref: {ref}
+""",
+        "status-ready.yml": f"""name: Status Ready
+run-name: "Status Ready #${{{{ github.event_name == 'issues' && github.event.issue.number || inputs.issue }}}}"
+
+on:
+  issues:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: Issue number
+        required: true
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+
+jobs:
+  ready:
+    if: >-
+      github.event_name == 'workflow_dispatch' || (
+        github.event_name == 'issues'
+        && github.event.issue.pull_request == null
+        && github.event.issue.state == 'open'
+        && contains(github.event.issue.labels.*.name, 'status:ready')
+        && (
+          contains(github.event.issue.labels.*.name, 'status:auto')
+          || contains(github.event.issue.labels.*.name, 'priority:p0')
+          || contains(github.event.issue.labels.*.name, 'priority:p1')
+        )
+        && (
+          github.event.label.name == 'status:ready'
+          || github.event.label.name == 'status:auto'
+          || github.event.label.name == 'priority:p0'
+          || github.event.label.name == 'priority:p1'
+        )
+      )
+    uses: {SHIPYARD_REPO}/.github/workflows/shipyard-status-ready.yml@{ref}
+    secrets: inherit
+    with:
+      issue: ${{{{ github.event_name == 'issues' && format('{{0}}', github.event.issue.number) || inputs.issue }}}}
+      runs_on: '{ro}'
+      shipyard_ref: {ref}
+""",
+        "status-claimed.yml": f"""name: Status Claimed
+run-name: "Status Claimed #${{{{ github.event_name == 'issues' && github.event.issue.number || inputs.issue }}}}"
+
+on:
+  issues:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: Issue number
+        required: true
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  actions: read
+
+jobs:
+  claimed:
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'issues' && github.event.label.name == 'status:claimed' && github.event.issue.pull_request == null && github.event.issue.state == 'open')
+    uses: {SHIPYARD_REPO}/.github/workflows/shipyard-status-claimed.yml@{ref}
+    secrets: inherit
+    with:
+      issue: ${{{{ github.event_name == 'issues' && format('{{0}}', github.event.issue.number) || inputs.issue }}}}
+      runs_on: '{ro}'
+      shipyard_ref: {ref}
+""",
+        "agent.yml": f"""name: Agent
+run-name: "Agent #${{{{ inputs.issue }}}} (agent:${{{{ inputs.agent }}}} round ${{{{ inputs.round }}}}, ${{{{ inputs.mode }}}})"
+
+on:
+  workflow_dispatch:
+    inputs:
+      issue: {{description: "Issue number", required: true}}
+      agent: {{description: "Lane (agent:<lane>)", required: true}}
+      round: {{description: "Round number", required: false, default: "1"}}
+      feedback: {{description: "Feedback", required: false, default: ""}}
+      branch: {{description: "Branch", required: false, default: ""}}
+      mode: {{description: "implement, fix, merge or part", required: false, default: "implement"}}
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  actions: write
+
+jobs:
+  agent:
+    uses: {SHIPYARD_REPO}/.github/workflows/shipyard-agent.yml@{ref}
+    secrets: inherit
+    with:
+      issue: ${{{{ inputs.issue }}}}
+      agent: ${{{{ inputs.agent }}}}
+      round: ${{{{ inputs.round }}}}
+      feedback: ${{{{ inputs.feedback }}}}
+      branch: ${{{{ inputs.branch }}}}
+      mode: ${{{{ inputs.mode }}}}
+      runs_on: '{ro}'
+      shipyard_ref: {ref}
+""",
+        "pr-review.yml": f"""name: PR review
+run-name: "PR review #${{{{ github.event.pull_request.number }}}}"
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+  pull-requests: write
+  issues: write
+
+jobs:
+  pr-review:
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
+    uses: {SHIPYARD_REPO}/.github/workflows/shipyard-pr-review.yml@{ref}
+    secrets: inherit
+    with:
+      pr: ${{{{ format('{{0}}', github.event.pull_request.number) }}}}
+      runs_on: '{ro}'
+      shipyard_ref: {ref}
+""",
+        "needs-cto.yml": f"""name: Needs CTO
+run-name: "Needs CTO #${{{{ github.event_name == 'issues' && github.event.issue.number || inputs.issue }}}}"
+
+on:
+  issues:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: Issue number
+        required: true
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+
+jobs:
+  cto:
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'issues' && github.event.label.name == 'needs:cto' && github.event.issue.pull_request == null && github.event.issue.state == 'open')
+    uses: {SHIPYARD_REPO}/.github/workflows/shipyard-needs-cto.yml@{ref}
+    secrets: inherit
+    with:
+      issue: ${{{{ github.event_name == 'issues' && format('{{0}}', github.event.issue.number) || inputs.issue }}}}
+      runs_on: '{ro}'
+      shipyard_ref: {ref}
+""",
+        "needs-judge.yml": f"""name: Needs Judge
+run-name: "Needs Judge #${{{{ github.event_name == 'issues' && github.event.issue.number || inputs.issue }}}}"
+
+on:
+  issues:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: Issue number
+        required: true
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+
+jobs:
+  judge:
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'issues' && github.event.label.name == 'needs:judge' && github.event.issue.pull_request == null && github.event.issue.state == 'open')
+    uses: {SHIPYARD_REPO}/.github/workflows/shipyard-needs-judge.yml@{ref}
+    secrets: inherit
+    with:
+      issue: ${{{{ github.event_name == 'issues' && format('{{0}}', github.event.issue.number) || inputs.issue }}}}
+      runs_on: '{ro}'
+      shipyard_ref: {ref}
+""",
+        "needs-compact.yml": f"""name: Needs Compact
+run-name: "Needs Compact #${{{{ github.event_name == 'issues' && github.event.issue.number || inputs.issue }}}}"
+
+on:
+  issues:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: Issue number
+        required: true
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+
+jobs:
+  compact:
+    if: >-
+      github.event_name == 'workflow_dispatch' || (
+        github.event_name == 'issues'
+        && github.event.issue.pull_request == null
+        && github.event.issue.state == 'open'
+        && (
+          github.event.label.name == 'needs:compact'
+          || (github.event.label.name == 'needs:human' && github.event.issue.comments > 5)
+        )
+      )
+    uses: {SHIPYARD_REPO}/.github/workflows/shipyard-needs-compact.yml@{ref}
+    secrets: inherit
+    with:
+      issue: ${{{{ github.event_name == 'issues' && format('{{0}}', github.event.issue.number) || inputs.issue }}}}
+      trigger_label: ${{{{ github.event_name == 'issues' && github.event.label.name || '' }}}}
+      runs_on: '{ro}'
+      shipyard_ref: {ref}
+""",
+        "status-reject.yml": f"""name: Status Reject
+run-name: "Status Reject #${{{{ github.event_name == 'issues' && github.event.issue.number || inputs.issue }}}}"
+
+on:
+  issues:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: Issue number
+        required: true
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+
+jobs:
+  reject:
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'issues' && github.event.label.name == 'status:reject' && github.event.issue.pull_request == null && github.event.issue.state == 'open')
+    uses: {SHIPYARD_REPO}/.github/workflows/shipyard-status-reject.yml@{ref}
+    secrets: inherit
+    with:
+      issue: ${{{{ github.event_name == 'issues' && format('{{0}}', github.event.issue.number) || inputs.issue }}}}
+      runs_on: '{ro}'
+      shipyard_ref: {ref}
+""",
+    }
+    if include_ceo:
+        files["needs-ceo.yml"] = f"""name: Needs CEO
+run-name: "Needs CEO #${{{{ github.event_name == 'issues' && github.event.issue.number || inputs.issue }}}}"
+
+on:
+  issues:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: Issue number
+        required: true
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+  actions: read
+
+jobs:
+  ceo:
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'issues' && github.event.label.name == 'needs:ceo' && github.event.issue.pull_request == null && github.event.issue.state == 'open')
+    uses: {SHIPYARD_REPO}/.github/workflows/shipyard-needs-ceo.yml@{ref}
+    secrets: inherit
+    with:
+      issue: ${{{{ github.event_name == 'issues' && format('{{0}}', github.event.issue.number) || inputs.issue }}}}
+      runs_on: '{ro}'
+      shipyard_ref: {ref}
+"""
+    if include_audit:
+        files["pr-audit.yml"] = f"""name: PR Audit
+run-name: "PR Audit (max ${{{{ inputs.max_prs || '6' }}}})"
+
+on:
+  workflow_dispatch:
+    inputs:
+      max_prs:
+        description: Maximum merged PRs to audit
+        required: false
+        default: "6"
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+  issues: write
+  pull-requests: write
+
+jobs:
+  pr-audit:
+    uses: {SHIPYARD_REPO}/.github/workflows/shipyard-pr-audit.yml@{ref}
+    secrets: inherit
+    with:
+      max_prs: ${{{{ inputs.max_prs || '6' }}}}
+      runs_on: '{ro}'
+      shipyard_ref: {ref}
+"""
+    return files
+
+
+def sync_labels(repo: str, *, dry: bool) -> None:
+    with open(LABELS_TOML, "rb") as f:
+        labels = tomllib.load(f).get("labels", [])
+    for lb in labels:
+        name, color, desc = lb["name"], lb["color"], lb.get("description", "")
+        if dry:
+            print(f"[dry] gh label create {name!r} --repo {repo} --color {color} --force")
+            continue
+        r = subprocess.run(
+            ["gh", "label", "create", name, "--repo", repo, "--color", color, "--description", desc, "--force"],
+            capture_output=True, text=True, timeout=30,
+        )
+        if r.returncode != 0:
+            raise RuntimeError(f"label {name!r} failed: {(r.stderr or r.stdout).strip()[:200]}")
+    print(f"{'would sync' if dry else 'synced'} {len(labels)} labels on {repo}")
+
+
+def write_workflows(dst_dir: Path, files: dict[str, str], *, dry: bool) -> None:
+    if not dry:
+        dst_dir.mkdir(parents=True, exist_ok=True)
+    for name, content in sorted(files.items()):
+        target = dst_dir / name
+        if dry:
+            print(f"[dry] write {target}")
+        else:
+            target.write_text(content, encoding="utf-8")
+            print(f"wrote {target}")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Bootstrap Shipyard labels and caller workflows for a GitHub repo.")
+    ap.add_argument("repo", help="Target repository (owner/name)")
+    ap.add_argument("--labels", action="store_true", help="Create/update standard Shipyard labels on GitHub")
+    ap.add_argument("--workflows", type=Path, help="Directory to write thin caller workflow YAML files")
+    ap.add_argument("--runs-on", default='["self-hosted", "shipyard"]', help="JSON array of runner labels")
+    ap.add_argument("--ref", default="main", help="Shipyard git ref for reusable workflows (default: main)")
+    ap.add_argument("--include-ceo", action="store_true", help="Also scaffold needs-ceo.yml")
+    ap.add_argument("--include-audit", action="store_true", help="Also scaffold pr-audit.yml")
+    ap.add_argument("--dry-run", action="store_true", help="Print actions without mutating GitHub or disk")
+    args = ap.parse_args()
+
+    if not args.labels and not args.workflows:
+        ap.error("pass at least one of --labels or --workflows")
+    if args.labels:
+        sync_labels(args.repo, dry=args.dry_run)
+    if args.workflows:
+        files = render_callers(args.runs_on, args.ref, include_ceo=args.include_ceo, include_audit=args.include_audit)
+        write_workflows(args.workflows, files, dry=args.dry_run)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""bundled-issues <repo> <issue> <nums-out> <brief-out> [existing-nums]: collect open
+`status:bundled` sub-issues and blocked-by dependents of <issue> in the same repository
+(capped at MAX_BUNDLED) plus any already-bundled issue numbers persisted on an open PR,
+and render their complete issue threads (rejecting truncated threads) so `run-agent`
+can implement and close them together in a single PR.
+
+Exits non-zero on GitHub API failure so callers never confuse a lookup failure with an
+empty bundle.
+"""
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+MAX_BUNDLED = 4
+HERE = Path(__file__).resolve().parent
+
+
+def gh_json_pages(endpoint):
+    r = subprocess.run(["gh", "api", "--paginate", "--slurp", endpoint], capture_output=True, text=True)
+    if r.returncode != 0:
+        err = (r.stderr or r.stdout).strip()[-300:]
+        raise RuntimeError(f"gh api {endpoint}: {err}")
+    pages = json.loads(r.stdout)
+    out = []
+    if isinstance(pages, list):
+        for page in pages:
+            if isinstance(page, list):
+                out.extend(page)
+            elif isinstance(page, dict):
+                out.append(page)
+    return out
+
+
+def same_repo(item, repo):
+    repo_url = (item.get("repository_url") or "").rstrip("/")
+    if repo_url:
+        return repo_url.lower().endswith(f"/repos/{repo.lower()}")
+    html_url = (item.get("html_url") or "").lower()
+    if html_url:
+        return f"/{repo.lower()}/issues/" in html_url
+    return False
+
+
+def is_eligible(item, lead_num, repo):
+    num = item.get("number")
+    if not num or num == lead_num or item.get("state") != "open":
+        return False
+    if not same_repo(item, repo):
+        return False
+    if item.get("assignees") or item.get("pull_request"):
+        return False
+    labels = {l.get("name") for l in (item.get("labels") or []) if isinstance(l, dict)}
+    if "status:bundled" not in labels:
+        return False
+    # Never pull an unruled language issue into a bundle.
+    if "language" in labels and "language:ruled" not in labels:
+        return False
+    return True
+
+
+def fetch_full_thread(repo, num, allow_truncated=False):
+    thread_script = HERE / "issue-thread"
+    if not thread_script.is_file():
+        raise RuntimeError(f"missing {thread_script}")
+    r = subprocess.run([sys.executable, str(thread_script), repo, str(num)], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"issue-thread #{num}: {(r.stderr or r.stdout).strip()[-200:]}")
+    text = r.stdout.strip()
+    if not text:
+        return None
+    # issue-thread omits older comments when over its length limit; never auto-close an
+    # issue whose full requirements were truncated from the agent's brief.
+    if not allow_truncated and "are left out for length" in text:
+        print(f"bundled-issues: skipping #{num} (thread truncated by issue-thread)", file=sys.stderr)
+        return None
+    return text
+
+
+def main():
+    if len(sys.argv) not in (5, 6):
+        sys.exit("usage: bundled-issues <repo> <issue> <nums-out> <brief-out> [existing-nums]")
+    repo, lead_s, nums_out, brief_out = sys.argv[1:5]
+    lead_num = int(lead_s)
+    existing_nums = []
+    if len(sys.argv) == 6 and sys.argv[5].strip():
+        for tok in sys.argv[5].split():
+            if tok.isdigit() and int(tok) != lead_num and int(tok) not in existing_nums:
+                existing_nums.append(int(tok))
+
+    seen = {}
+    for ep in (
+        f"repos/{repo}/issues/{lead_num}/sub_issues?per_page=100",
+        f"repos/{repo}/issues/{lead_num}/dependencies/blocking?per_page=100",
+    ):
+        for item in gh_json_pages(ep):
+            if is_eligible(item, lead_num, repo) and item["number"] not in seen:
+                seen[item["number"]] = item
+
+    bundled_nums = []
+    threads = {}
+    # Revalidate any persisted PR bundle issues (still linked to the lead issue, open, unassigned,
+    # status:bundled, non-unruled language, and non-truncated thread) before carrying them forward.
+    for n in existing_nums:
+        if n not in seen:
+            print(f"bundled-issues: dropping persisted #{n} (no longer linked or eligible)", file=sys.stderr)
+            continue
+        thread = fetch_full_thread(repo, n, allow_truncated=False)
+        if not thread:
+            continue
+        bundled_nums.append(n)
+        threads[n] = thread
+    for n in sorted(seen):
+        if n in threads:
+            continue
+        if len(bundled_nums) >= MAX_BUNDLED:
+            break
+        thread = fetch_full_thread(repo, n, allow_truncated=False)
+        if not thread:
+            continue
+        bundled_nums.append(n)
+        threads[n] = thread
+
+    with open(nums_out, "w") as f:
+        f.write(" ".join(str(n) for n in bundled_nums))
+
+    if not bundled_nums:
+        with open(brief_out, "w") as f:
+            f.write("")
+        return
+
+    parts = [
+        "## Bundled issues (`status:bundled` — implement in this SAME PR)\n\n"
+        f"The following {len(bundled_nums)} linked issue(s) are bundled with #{lead_num}. "
+        "Implement them together with the lead issue in this single PR and include all of their "
+        "\"Done when\" items and comment requirements in `.done-when` so the PR closes all of them cleanly:\n"
+    ]
+    for n in bundled_nums:
+        parts.append(f"\n---\n\n{threads[n]}\n")
+    with open(brief_out, "w") as f:
+        f.write("\n".join(parts) + "\n")
+
+
+if __name__ == "__main__":
+    main()

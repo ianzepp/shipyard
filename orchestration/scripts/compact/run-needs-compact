@@ -1,0 +1,809 @@
+#!/usr/bin/env python3
+"""run-needs-compact: event-driven issue compaction runner invoked by org-needs-compact.yml.
+
+Triggered immediately when `needs:compact` is applied to an open non-PR issue, when `needs:human`
+is applied to an unassigned open non-PR issue with more than 5 comments, or via workflow_dispatch.
+Reads the issue, its full comment thread (preserving rulings, Judge
+verdicts, CTO opinions, language reviews, triage records, and bounce/park notes), parent issue,
+native dependencies, linked merged/closed PRs, and the checked-out `main` repository via
+`pi-json --role compact`.
+
+Creates a clean, standalone replacement issue carrying forward the original issue's labels
+(stripping transient/retired labels such as `needs:compact`, `status:claimed`, `status:split`,
+`size:*`, `peer:*`, and any repo-configured strip prefixes, without forcing `needs:human`), re-wires parent sub-issue and open
+dependency edges before applying carried labels, and closes the original as `not_planned` with a
+`<!-- compacted-into: #<new> -->` marker.
+
+Env: REPO, ISSUE, GH_TOKEN, RUN_ID, RUN_URL, ORG_TOOLS, optional ACTOR, EVENT_NAME, TRIGGER_LABEL, GH_READ_TOKEN, MODELS_TOML.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+from urllib.parse import quote
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import config as shipyard_config
+
+REPO = os.environ.get("REPO", "")
+ISSUE = int(os.environ.get("ISSUE", "0"))
+ACTOR = os.environ.get("ACTOR", "")
+EVENT_NAME = os.environ.get("EVENT_NAME", "issues")
+TRIGGER_LABEL = os.environ.get("TRIGGER_LABEL", "").strip()
+RUN_ID = os.environ.get("RUN_ID", "0")
+RUN_URL = os.environ.get("RUN_URL", "")
+ORG_TOOLS = Path(os.environ.get("ORG_TOOLS") or Path(__file__).resolve().parents[1])
+MODELS_TOML = shipyard_config.resolve_models_toml()
+LABEL = "needs:compact"
+HUMAN_LABEL = "needs:human"
+AUTO_COMPACT_MIN_COMMENTS = 6  # auto-compact on needs:human when comments > 5
+COMPACTED_INTO_RE = re.compile(r"<!--\s*compacted-into:\s*#(\d+)\s*-->")
+RULING_RE = re.compile(r"^\s*(?:#+\s*|\*\*)?Ruling\b", re.I)
+TRUSTED_ASSOC = {"OWNER", "MEMBER", "COLLABORATOR"}
+TRUSTED_BOTS = shipyard_config.trusted_bots()
+SKIP_LABELS = shipyard_config.skip_labels() - {"other-repo", "language", "needs:compact"}
+AUTO_COMPACT_SKIP_LABELS = {"nightly-red", "build-red"}
+STRIP_PREFIXES = shipyard_config.strip_label_prefixes()
+STRIP_EXACT = {
+    LABEL,
+    "status:claimed",
+    "status:split",
+    "status:plan-review",
+    "status:releasing",
+    "peer",
+    "blocked-on",
+    "audited",
+}
+KEEP_AGENT_TIERS = {"agent:t0", "agent:t1", "agent:t2"}
+HOLD_LABELS = {HUMAN_LABEL, "status:parked"}
+ACTIVE_WORKFLOW_LABELS = {
+    "status:pick",
+    "status:ready",
+    "status:auto",
+    "status:triage",
+    "status:plan",
+    "needs:cto",
+    "needs:judge",
+    "needs:cuda",
+    "needs:metal",
+}
+CLOSE_DROP_LABELS = (
+    LABEL, "status:pick", "status:ready", "status:auto", "status:claimed", "status:triage",
+    "status:plan", "status:plan-review", "status:parked", "status:reject",
+    "needs:cto", "needs:judge", "needs:metal", "needs:cuda", "needs:human", "needs-human",
+)
+_PERM_CACHE: dict[str, bool] = {}
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import gh_tokens
+
+
+def gh(*args: str, check: bool = True, inp: str | None = None) -> str:
+    return gh_tokens.run_gh(args, timeout=90, inp=inp, check=check)
+
+
+def gh_json(*args: str, check: bool = True, inp: str | None = None):
+    out = gh(*args, check=check, inp=inp)
+    if not out.strip():
+        return None
+    return json.loads(out)
+
+
+def has_write_access(login: str) -> bool:
+    if not login:
+        return False
+    if login in TRUSTED_BOTS:
+        return True
+    if login not in _PERM_CACHE:
+        resp = gh_json("api", f"repos/{REPO}/collaborators/{quote(login, safe='')}/permission", check=False) or {}
+        _PERM_CACHE[login] = resp.get("permission", "") in ("admin", "maintain", "write")
+    return _PERM_CACHE[login]
+
+
+def is_trusted(item: dict) -> bool:
+    if item.get("author_association") in TRUSTED_ASSOC:
+        return True
+    login = (item.get("user") or {}).get("login") or ""
+    return has_write_access(login)
+
+
+def is_same_repo(item: dict) -> bool:
+    """True when an issue/dependency object belongs to REPO (or omits repository_url)."""
+    rurl = (item.get("repository_url") or "").rstrip("/").lower()
+    if not rurl:
+        return True
+    return rurl.endswith(f"/repos/{REPO}".lower())
+
+
+def is_human_ruling_comment(comment: dict) -> bool:
+    """True when a trusted non-bot collaborator posted a comment beginning with Ruling."""
+    login = (comment.get("user") or {}).get("login") or ""
+    if not login or login.endswith("[bot]") or login in TRUSTED_BOTS:
+        return False
+    if not is_trusted(comment):
+        return False
+    return bool(RULING_RE.match(comment.get("body") or ""))
+
+
+def flow_enabled() -> bool:
+    if not MODELS_TOML.exists():
+        return True
+    try:
+        with MODELS_TOML.open("rb") as f:
+            cfg = tomllib.load(f)
+        return bool(cfg.get("flows", {}).get("needs_compact", True))
+    except Exception:
+        return True
+
+
+def delete_label(issue_num: int, lb: str) -> None:
+    try:
+        gh("api", "-X", "DELETE", f"repos/{REPO}/issues/{issue_num}/labels/{quote(lb, safe='')}")
+    except RuntimeError as e:
+        if "404" in str(e) or "Not Found" in str(e):
+            return
+        raise
+
+
+def cleanup_compact_label(labels: set[str]) -> None:
+    if LABEL in labels:
+        delete_label(ISSUE, LABEL)
+
+
+def issue_of(branch: str) -> int | None:
+    m = re.search(r"(?:^|/)issue-(\d+)(?:$|[^0-9])", branch or "")
+    return int(m.group(1)) if m else None
+
+
+def find_open_pr(issue_num: int) -> int | None:
+    """Return an open PR number associated with issue_num (by branch name), or None."""
+    pages = gh_json("api", "--paginate", "--slurp", f"repos/{REPO}/pulls?state=open&per_page=100", check=True) or []
+    for pg in pages:
+        for p in (pg if isinstance(pg, list) else [pg]):
+            if not isinstance(p, dict):
+                continue
+            ref = (p.get("head") or {}).get("ref") or ""
+            if issue_of(ref) == issue_num:
+                return int(p["number"])
+    return None
+
+
+def has_open_sub_issues(iss: dict) -> bool:
+    subs = iss.get("sub_issues_summary") or {}
+    total = int(subs.get("total") or 0)
+    completed = int(subs.get("completed") or 0)
+    return total > completed
+
+
+def select_replacement_labels(orig_labels: list[str]) -> list[str]:
+    """Carry over the original issue's labels without forcing needs:human; strip transient/retired labels.
+
+    When `needs:human` (or legacy `needs-human`) or `status:parked` is present, strip active
+    workflow/dispatch labels so holding gates cannot be bypassed or cause a status-pick thrash loop.
+    Concrete `agent:*` model pins are stripped while tier labels (`agent:t0`/`t1`/`t2`) are kept.
+    """
+    normalized = [HUMAN_LABEL if raw == "needs-human" else raw for raw in orig_labels]
+    held = bool(HOLD_LABELS.intersection(normalized))
+    kept: list[str] = []
+    seen: set[str] = set()
+    for lb in normalized:
+        if lb in seen or lb in STRIP_EXACT or lb.startswith(STRIP_PREFIXES):
+            continue
+        if lb.startswith("agent:") and lb not in KEEP_AGENT_TIERS:
+            continue
+        if held and lb in ACTIVE_WORKFLOW_LABELS:
+            continue
+        kept.append(lb)
+        seen.add(lb)
+    return kept
+
+
+def find_existing_compaction(comments: list[dict]) -> int | None:
+    """Return the replacement issue number if a trusted comment already records compaction."""
+    for c in reversed(comments):
+        if not is_trusted(c):
+            continue
+        m = COMPACTED_INTO_RE.search(c.get("body") or "")
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def _is_high_signal_comment(body: str, comment: dict) -> bool:
+    if is_human_ruling_comment(comment):
+        return True
+    markers = (
+        "<!-- judge-verdict",
+        "<!-- cto-opinion",
+        "<!-- cto-outcome",
+        "<!-- lang-review",
+        "<!-- parked-resolver",
+        "<!-- triage-outcome",
+        "<!-- bounced-to-triage",
+        "<!-- reject-review",
+        "<!-- agent-rejected",
+        "<!-- hw-verify-fail",
+        "**Parked:**",
+        "Back to planning:",
+        "<!-- plan-outcome:",
+    )
+    if any(m in body for m in markers):
+        return True
+    login = (comment.get("user") or {}).get("login") or ""
+    if login and not login.endswith("[bot]") and login not in TRUSTED_BOTS and not body.startswith(("<!-- agent-status", "<!-- status-picker", "<!-- size-issues", "Estimated size:")):
+        return True
+    return False
+
+
+def format_comments_for_prompt(comments: list[dict], max_chars: int = 28000) -> tuple[str, list[dict]]:
+    """Filter reconciler state blobs and condense repetitive agent outcomes while prioritizing rulings and verdicts."""
+    rulings: list[dict] = []
+    entries: list[tuple[int, str]] = []  # priority: 2 = human ruling, 1 = high-signal, 0 = other
+    for idx, c in enumerate(comments, 1):
+        body = (c.get("body") or "").strip()
+        if not body or body.startswith("<!-- reconciler "):
+            continue
+        author = (c.get("user") or {}).get("login") or "?"
+        ts = (c.get("created_at") or "")[:16].replace("T", " ")
+        is_ruling = is_human_ruling_comment(c)
+        if is_ruling:
+            rulings.append(c)
+        if body.startswith("<!-- agent-outcome: ") or body.startswith("<!-- agent-status -->"):
+            first_lines = [ln.strip() for ln in body.splitlines() if ln.strip() and not ln.strip().startswith("<!--")][:3]
+            summary = " | ".join(first_lines)[:320]
+            entries.append((0, f"[C{idx} {ts} {author} · agent-outcome] {summary}"))
+            continue
+        prio = 2 if is_ruling else (1 if _is_high_signal_comment(body, c) else 0)
+        limit = 6000 if prio == 2 else (4500 if prio == 1 else 1200)
+        trimmed = body if len(body) <= limit else body[: limit - 200] + "\n...[truncated]...\n" + body[-180:]
+        entries.append((prio, f"### [C{idx}] {author} ({ts} UTC)\n{trimmed}"))
+
+    selected: set[int] = set()
+    used = 0
+    for target_prio in (2, 1, 0):
+        indices = [i for i, (p, _) in enumerate(entries) if p == target_prio]
+        for i in reversed(indices):
+            chunk = entries[i][1]
+            if target_prio == 2 or used + len(chunk) + 2 <= max_chars or not selected:
+                selected.add(i)
+                used += len(chunk) + 2
+    rendered = "\n\n".join(entries[i][1] for i in sorted(selected))
+    return rendered, rulings
+
+
+def format_issue_body_for_prompt(body: str, max_chars: int = 8000) -> str:
+    """Trim long issue bodies while preserving any trailing Language Ruling block."""
+    if len(body) <= max_chars:
+        return body
+    m = re.search(r"(?im)^###\s+(?:Language Ruling|The operator's ruling)\b.*$", body)
+    if m and m.start() >= max_chars - 500:
+        ruling_tail = body[m.start():]
+        head_budget = max(1500, max_chars - len(ruling_tail) - 40)
+        return body[:head_budget] + "\n\n...[body truncated]...\n\n" + ruling_tail
+    return body[:max_chars] + "\n\n...[body truncated]..."
+
+
+def fetch_parent(is_public: bool) -> dict | None:
+    parent = gh_json("api", f"repos/{REPO}/issues/{ISSUE}/parent", check=False)
+    if not isinstance(parent, dict) or not parent.get("number"):
+        return None
+    if is_public and not is_trusted(parent):
+        return None
+    return parent
+
+
+def fetch_dependencies(kind: str, is_public: bool, *, required: bool = False) -> list[dict]:
+    pages = gh_json("api", "--paginate", "--slurp", f"repos/{REPO}/issues/{ISSUE}/dependencies/{kind}", check=required)
+    if pages is None:
+        if required:
+            raise RuntimeError(f"could not read dependencies/{kind} for {REPO}#{ISSUE}")
+        return []
+    items: list[dict] = []
+    for pg in pages:
+        for d in (pg if isinstance(pg, list) else [pg]):
+            if not isinstance(d, dict) or not d.get("number"):
+                continue
+            if is_public and not is_trusted(d):
+                continue
+            items.append(d)
+    return items
+
+
+def fetch_linked_prs(raw_comments: list[dict], is_public: bool) -> str:
+    owner = REPO.split("/")[0]
+    by_num: dict[int, dict] = {}
+    branch_prs = gh_json("api", f"repos/{REPO}/pulls?state=all&head={owner}:agent/issue-{ISSUE}&per_page=20", check=False) or []
+    for p in branch_prs:
+        if isinstance(p, dict) and p.get("number"):
+            by_num[int(p["number"])] = p
+
+    cited_nums: list[int] = []
+    for c in reversed(raw_comments):
+        b = c.get("body") or ""
+        for m in re.finditer(r"(?:PRs?:?\s*#|pull request #|PR #)(\d+)\b", b, re.I):
+            n = int(m.group(1))
+            if n not in by_num and n not in cited_nums:
+                cited_nums.append(n)
+    for n in cited_nums[:8]:
+        cand = gh_json("api", f"repos/{REPO}/pulls/{n}", check=False)
+        if isinstance(cand, dict) and cand.get("number"):
+            by_num[n] = cand
+
+    merged_lines: list[str] = []
+    closed_unmerged: list[dict] = []
+    open_lines: list[str] = []
+    for p in sorted(by_num.values(), key=lambda x: x["number"]):
+        if is_public:
+            head_repo = ((p.get("head") or {}).get("repo") or {}).get("full_name") or ""
+            if head_repo and head_repo != REPO:
+                continue
+            if not is_trusted(p):
+                continue
+        num = p["number"]
+        title = p.get("title") or ""
+        if p.get("merged_at"):
+            msha = (p.get("merge_commit_sha") or "")[:10]
+            merged_lines.append(f"- Merged PR #{num} (`{msha}`, {p['merged_at'][:10]}): {title}")
+        elif p.get("state") == "open":
+            hsha = ((p.get("head") or {}).get("sha") or "")[:10]
+            open_lines.append(f"- Open PR #{num} (head `{hsha}`): {title}")
+        else:
+            closed_unmerged.append(p)
+
+    sections: list[str] = []
+    if merged_lines:
+        sections.append("## Merged PRs\n" + "\n".join(merged_lines))
+    if open_lines:
+        sections.append("## Open PRs\n" + "\n".join(open_lines))
+    if closed_unmerged:
+        closed_unmerged.sort(key=lambda x: x.get("closed_at") or x.get("updated_at") or "", reverse=True)
+        latest = closed_unmerged[0]
+        hsha = ((latest.get("head") or {}).get("sha") or "")[:12]
+        rev_pages = gh_json("api", "--paginate", "--slurp", f"repos/{REPO}/pulls/{latest['number']}/reviews", check=False) or []
+        rev_list = [r for pg in rev_pages for r in (pg if isinstance(pg, list) else [pg])]
+        if is_public:
+            rev_list = [r for r in rev_list if is_trusted(r)]
+        revs = "\n".join(
+            f"  - Review ({r.get('state', '')}): {(r.get('body') or '')[:1000]}"
+            for r in rev_list[-3:] if (r.get("body") or "").strip()
+        )
+        other_closed = ", ".join(f"#{p['number']}" for p in closed_unmerged[1:6])
+        tail = f"\n- Earlier closed unmerged PRs: {other_closed}" if other_closed else ""
+        sections.append(
+            f"## Latest Closed Unmerged PR\n"
+            f"- PR #{latest['number']} (head `{hsha}`, fetchable via `git fetch origin pull/{latest['number']}/head`): {latest.get('title', '')}\n"
+            f"{revs or '  - (no review body)'}{tail}"
+        )
+    return "\n\n".join(sections)
+
+
+def fetch_referenced_issues(text: str, skip_nums: set[int], is_public: bool) -> str:
+    nums = [n for n in sorted({int(m) for m in re.findall(r"#(\d+)\b", text)}) if n not in skip_nums][:6]
+    parts: list[str] = []
+    for n in nums:
+        d = gh_json("api", f"repos/{REPO}/issues/{n}", check=False)
+        if not isinstance(d, dict) or "pull_request" in d:
+            continue
+        if is_public and not is_trusted(d):
+            continue
+        lbls = ", ".join(lb["name"] for lb in (d.get("labels") or []))
+        parts.append(
+            f"### Referenced Issue #{d['number']} ({d.get('state')}, labels: {lbls or 'none'}): {d.get('title')}\n"
+            f"{(d.get('body') or '')[:1400]}"
+        )
+    return "\n\n".join(parts)
+
+
+def unwrap_pi_json_output(raw: dict) -> tuple[str, str]:
+    """Unwrap pi-json's `{"structured_output": {...}}` envelope and validate string title/body."""
+    obj = raw.get("structured_output") if isinstance(raw.get("structured_output"), dict) else raw
+    title = obj.get("title")
+    body = obj.get("body")
+    if not isinstance(title, str) or not isinstance(body, str):
+        raise ValueError("structured output title/body must be strings")
+    title = re.sub(r"\s+", " ", title).strip()[:256]
+    body = body.strip()
+    if len(title) < 10 or len(body) < 200:
+        raise ValueError("structured output title or body too short")
+    return title, body
+
+
+def compose_replacement_body(
+    issue_num: int,
+    sha_main: str,
+    run_url: str,
+    llm_body: str,
+    ruling_comments: list[dict],
+) -> str:
+    header = (
+        f"<!-- compacted-from: #{issue_num} run:{RUN_ID} -->\n"
+        f"> **Supersedes #{issue_num}** · Compacted at `main` `{sha_main}` ([run]({run_url}))\n\n"
+    )
+    cleaned = llm_body.strip()
+    # Build verbatim ruling appendix for any ruling whose full text is not already preserved.
+    missing_rulings = [
+        c for c in ruling_comments
+        if (c.get("body") or "").strip() and (c.get("body") or "").strip() not in cleaned
+    ]
+    ruling_appendix = ""
+    if missing_rulings:
+        blocks = []
+        for c in missing_rulings:
+            author = (c.get("user") or {}).get("login") or "operator"
+            ts = (c.get("created_at") or "")[:16].replace("T", " ")
+            url = c.get("html_url") or ""
+            cite = f" ([original]({url}))" if url else ""
+            blocks.append(f"#### {author} ({ts} UTC){cite}\n\n{(c.get('body') or '').strip()}")
+        ruling_appendix = f"\n\n### Language Ruling (carried verbatim from #{issue_num})\n\n" + "\n\n".join(blocks)
+
+    # Clamp LLM body BEFORE appending rulings so verbatim rulings are never truncated.
+    max_llm = max(4000, 62000 - len(header) - len(ruling_appendix) - 40)
+    if len(cleaned) > max_llm:
+        cleaned = cleaned[:max_llm] + "\n\n[...truncated]"
+    return header + cleaned + ruling_appendix + "\n"
+
+
+def wire_sub_issue(parent_num: int, child_id: int) -> bool:
+    try:
+        gh("api", f"repos/{REPO}/issues/{parent_num}/sub_issues", "-X", "POST", "-F", f"sub_issue_id={child_id}")
+        return True
+    except RuntimeError as e:
+        if "422" in str(e) or "already" in str(e).lower():
+            return True
+        print(f"warn: could not attach sub-issue id={child_id} to parent #{parent_num}: {e}", file=sys.stderr)
+        return False
+
+
+def wire_blocked_by(issue_num: int, blocker_id: int) -> bool:
+    try:
+        gh("api", f"repos/{REPO}/issues/{issue_num}/dependencies/blocked_by", "-X", "POST", "-F", f"issue_id={blocker_id}")
+        return True
+    except RuntimeError as e:
+        if "422" in str(e) or "already" in str(e).lower():
+            return True
+        print(f"warn: could not wire #{issue_num} blocked_by id={blocker_id}: {e}", file=sys.stderr)
+        return False
+
+
+def main() -> int:
+    if not flow_enabled():
+        print(f"skipping {REPO}#{ISSUE}: flows.needs_compact is false in {MODELS_TOML}")
+        return 0
+
+    repo_meta = gh_json("api", f"repos/{REPO}", check=True) or {}
+    is_public = not bool(repo_meta.get("private", False))
+    if is_public and not has_write_access(ACTOR):
+        print(f"skipping {REPO}#{ISSUE}: untrusted actor {ACTOR!r} on public repo")
+        return 0
+
+    iss = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
+    if "pull_request" in iss or iss.get("state") != "open":
+        print(f"skipping {REPO}#{ISSUE}: PR or not open")
+        return 0
+
+    orig_label_names = [lb["name"] for lb in (iss.get("labels") or [])]
+    labels = set(orig_label_names)
+    is_human_trigger = False
+    if EVENT_NAME == "issues":
+        if TRIGGER_LABEL == HUMAN_LABEL:
+            if HUMAN_LABEL not in labels and LABEL not in labels:
+                print(f"skipping {REPO}#{ISSUE}: neither {HUMAN_LABEL} nor {LABEL} present")
+                return 0
+            is_human_trigger = LABEL not in labels
+        elif LABEL not in labels:
+            print(f"skipping {REPO}#{ISSUE}: {LABEL} not present")
+            return 0
+    if is_human_trigger and iss.get("assignees"):
+        print(f"skipping {REPO}#{ISSUE}: assigned issue on auto-compact ({HUMAN_LABEL})")
+        return 0
+    if is_human_trigger and int(iss.get("comments") or 0) < AUTO_COMPACT_MIN_COMMENTS:
+        print(
+            f"skipping {REPO}#{ISSUE}: {iss.get('comments', 0)} comments "
+            f"(need >= {AUTO_COMPACT_MIN_COMMENTS} for {HUMAN_LABEL} auto-compact)"
+        )
+        return 0
+    if is_public and not is_trusted(iss):
+        print(f"skipping {REPO}#{ISSUE}: untrusted author on public repo")
+        cleanup_compact_label(labels)
+        return 0
+    skip_labels = SKIP_LABELS | (AUTO_COMPACT_SKIP_LABELS if is_human_trigger else set())
+    if labels & skip_labels:
+        print(f"skipping {REPO}#{ISSUE}: protected tracking label present ({sorted(labels & skip_labels)})")
+        cleanup_compact_label(labels)
+        return 0
+    if has_open_sub_issues(iss):
+        print(f"skipping {REPO}#{ISSUE}: issue has open sub-issues; refusing to orphan children")
+        if not is_human_trigger:
+            gh("api", f"repos/{REPO}/issues/{ISSUE}/comments", "-f",
+               "body=**Compaction skipped:** this issue has open sub-issues; close or compact its children instead of superseding the parent.")
+        cleanup_compact_label(labels)
+        return 0
+
+    open_pr = find_open_pr(ISSUE)
+    if open_pr is not None:
+        print(f"skipping {REPO}#{ISSUE}: open PR #{open_pr} exists")
+        if not is_human_trigger:
+            gh("api", f"repos/{REPO}/issues/{ISSUE}/comments", "-f",
+               f"body=**Compaction skipped:** open PR #{open_pr} is still attached to this issue. Close or merge it before compacting.")
+        cleanup_compact_label(labels)
+        return 0
+
+    cm_pages = gh_json("api", "--paginate", "--slurp", f"repos/{REPO}/issues/{ISSUE}/comments") or []
+    raw_comments = [c for pg in cm_pages for c in (pg if isinstance(pg, list) else [pg])]
+    if is_public:
+        raw_comments = [c for c in raw_comments if is_trusted(c)]
+
+    if is_human_trigger and len(raw_comments) < AUTO_COMPACT_MIN_COMMENTS:
+        print(
+            f"skipping {REPO}#{ISSUE}: {len(raw_comments)} trusted comments "
+            f"(need >= {AUTO_COMPACT_MIN_COMMENTS} for {HUMAN_LABEL} auto-compact)"
+        )
+        return 0
+
+    existing = find_existing_compaction(raw_comments)
+    if existing is not None:
+        print(f"skipping {REPO}#{ISSUE}: already compacted into #{existing}")
+        cleanup_compact_label(labels)
+        return 0
+
+    parent = fetch_parent(is_public)
+    blocked_by = fetch_dependencies("blocked_by", is_public, required=False)
+    blocking = fetch_dependencies("blocking", is_public, required=True)
+    comments_text, _ = format_comments_for_prompt(raw_comments)
+    prs_text = fetch_linked_prs(raw_comments, is_public)
+
+    skip_refs = {ISSUE} | ({int(parent["number"])} if parent and is_same_repo(parent) else set())
+    skip_refs |= {int(d["number"]) for d in blocked_by + blocking if is_same_repo(d)}
+    ref_source = f"{iss.get('title', '')}\n{iss.get('body') or ''}\n{comments_text}"
+    refs_text = fetch_referenced_issues(ref_source, skip_refs, is_public)
+
+    parent_block = "(none)"
+    if parent:
+        plbls = ", ".join(lb["name"] for lb in (parent.get("labels") or []))
+        parent_block = (
+            f"Parent #{parent['number']} ({parent.get('state')}, labels: {plbls or 'none'}): "
+            f"{parent.get('title', '')}\n\n{(parent.get('body') or '')[:5500]}"
+        )
+    deps_lines = []
+    if blocked_by:
+        deps_lines.append("Blocked by: " + ", ".join(f"#{d['number']} ({d.get('state')}: {d.get('title', '')[:60]})" for d in blocked_by))
+    if blocking:
+        deps_lines.append("Blocks: " + ", ".join(f"#{d['number']} ({d.get('state')}: {d.get('title', '')[:60]})" for d in blocking))
+    deps_block = "\n".join(deps_lines) or "(none)"
+
+    sha_main = subprocess.check_output(["git", "rev-parse", "--short=10", "HEAD"], text=True).strip()
+    schema_path = ORG_TOOLS / "compact" / "schema.json"
+    orig_body_prompt = format_issue_body_for_prompt(iss.get("body") or "")
+
+    with tempfile.TemporaryDirectory(prefix=f"needs-compact-{ISSUE}-", dir=os.environ.get("RUNNER_TEMP") or None) as td:
+        tdir = Path(td)
+        prompt = f"""You are performing a **lossless technical compaction** of `{REPO}` issue #{ISSUE}: **{iss.get('title', '')}**.
+
+# Read-only workspace (your current working directory)
+You have read-only tools (`read`, `grep`, `find`, `ls`) in `{REPO}` checked out at `main` (`{sha_main}`).
+
+# Why we are compacting this issue
+Issue #{ISSUE} has accumulated comments, partial landings, retries, rulings, or pipeline baggage. We are replacing it with ONE clean, self-contained replacement issue (carrying forward its existing workflow/domain labels) so a human or future agent can immediately understand the exact remaining problem without reading the old thread.
+
+# Your mandate
+1. Read the original issue, its parent issue (if any — **never drop inherited scope or specs from a split parent**), all comments (rulings, Judge verdicts, CTO opinions, language reviews, triage records, bounces/parks), dependencies, and linked PRs.
+2. Inspect the live `{REPO}` checkout at `main` (`{sha_main}`) to verify what is **actually landed on `main` right now** vs what is still missing or stale. Do not claim test passes you did not run; distinguish verified code presence on `main` from unrun verification.
+3. Produce a JSON object matching the schema with:
+   - `title`: crisp, accurate title reflecting the **actual remaining work** (10–160 chars).
+   - `body`: clean, standalone Markdown containing these sections (omit a subsection only if genuinely empty):
+     - **Context note** (1–2 sentences on why #{ISSUE} stalled/was replaced; if the work appears already complete or obsolete on `main`, lead with a bold **`Recommended Disposition: Close as completed / not planned — ...`** callout so the operator sees it immediately).
+     - `### Goal & Spec` — complete standalone statement of the remaining work (folding in any inherited requirements from the parent issue) plus explicit **Out of scope** boundaries.
+     - `### Already on main` — verified landed PRs/commits and files currently on `main` (`{sha_main}`), so nobody redoes finished work.
+     - `### Binding Decisions & Starting Material` — all settled operator rulings (preserve key terms accurately; verbatim rulings are also appended automatically if needed), CTO decisions, Judge verdicts (both **Must fix** and **Settled — do not reopen**), and any recoverable closed PR head (`git fetch origin pull/<N>/head`, commit SHA) when useful.
+     - `### Pitfalls & Prior Failures` — concrete bugs, CI/static-gate traps, or lane limitations encountered before (concise bullets, no raw log dumps).
+     - `### Done When` — crisp `- [ ]` checklist of the actual remaining acceptance criteria and exact targeted verification commands.
+     - `### Open Human Decision` — include only if operator input is still required (state the exact remaining decision(s) with options & recommendation); omit this section if all decisions are already settled.
+
+Be thorough, accurate, and concise. Never invent file paths, line numbers, or test results.
+
+# Original Issue #{ISSUE}
+Labels: {', '.join(orig_label_names) or '(none)'}
+Assignees: {', '.join(a.get('login', '') for a in (iss.get('assignees') or [])) or '(none)'}
+Dependencies:
+{deps_block}
+
+{orig_body_prompt}
+
+# Parent Issue
+{parent_block}
+
+# Linked Pull Requests
+{prs_text or '(none)'}
+
+# Comments (filtered, high-signal preserved)
+{comments_text or '(none)'}
+
+# Referenced Issues
+{refs_text or '(none)'}
+"""
+        prompt_path = tdir / "prompt.md"
+        out_path = tdir / "compacted.json"
+        prompt_path.write_text(prompt)
+
+        pi_json = ORG_TOOLS / "agent" / "pi-json"
+        llm_env = gh_tokens.scrub_env()
+        proc = subprocess.run(
+            [
+                "python3", str(pi_json),
+                "--max-seconds", "1500",
+                "--role", "compact",
+                str(prompt_path), str(schema_path), str(out_path),
+            ],
+            capture_output=True, text=True, env=llm_env,
+        )
+        if proc.stderr:
+            print(proc.stderr[-1200:], file=sys.stderr)
+        if proc.returncode != 0 or not out_path.exists():
+            err = (proc.stderr or proc.stdout or "").strip()[-800:]
+            print(f"::error title=Needs Compact failed::{err}", file=sys.stderr)
+            return 2
+
+        try:
+            new_title, new_body_raw = unwrap_pi_json_output(json.loads(out_path.read_text()))
+        except (ValueError, json.JSONDecodeError) as e:
+            print(f"::error title=Needs Compact invalid output::{e}", file=sys.stderr)
+            return 2
+
+        # Re-check issue state, PRs, sub-issues, comments, and graph right before mutating GitHub.
+        fresh_iss = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
+        fresh_labels = {lb["name"] for lb in (fresh_iss.get("labels") or [])}
+        if fresh_iss.get("state") != "open":
+            print(f"skipping post-compact mutation on {REPO}#{ISSUE}: issue is now {fresh_iss.get('state')}")
+            return 0
+        if EVENT_NAME == "issues":
+            if is_human_trigger:
+                if HUMAN_LABEL not in fresh_labels and LABEL not in fresh_labels:
+                    print(f"skipping post-compact mutation on {REPO}#{ISSUE}: {HUMAN_LABEL} was removed while running")
+                    return 0
+                if fresh_iss.get("assignees") and LABEL not in fresh_labels:
+                    print(f"skipping post-compact mutation on {REPO}#{ISSUE}: issue was assigned while running")
+                    return 0
+            elif LABEL not in fresh_labels:
+                print(f"skipping post-compact mutation on {REPO}#{ISSUE}: {LABEL} was removed while running")
+                return 0
+        fresh_skip_labels = SKIP_LABELS | (AUTO_COMPACT_SKIP_LABELS if (is_human_trigger and LABEL not in fresh_labels) else set())
+        if (fresh_labels & fresh_skip_labels) or has_open_sub_issues(fresh_iss):
+            print(f"skipping post-compact mutation on {REPO}#{ISSUE}: protected label or open sub-issues appeared")
+            cleanup_compact_label(fresh_labels)
+            return 0
+        if find_open_pr(ISSUE) is not None:
+            print(f"skipping post-compact mutation on {REPO}#{ISSUE}: an open PR appeared while running")
+            cleanup_compact_label(fresh_labels)
+            return 0
+
+        fresh_cm_pages = gh_json("api", "--paginate", "--slurp", f"repos/{REPO}/issues/{ISSUE}/comments") or []
+        fresh_comments = [c for pg in fresh_cm_pages for c in (pg if isinstance(pg, list) else [pg])]
+        if is_public:
+            fresh_comments = [c for c in fresh_comments if is_trusted(c)]
+        already = find_existing_compaction(fresh_comments)
+        if already is not None:
+            print(f"skipping post-compact mutation on {REPO}#{ISSUE}: already compacted into #{already}")
+            cleanup_compact_label(fresh_labels)
+            return 0
+
+        fresh_rulings = [c for c in fresh_comments if is_human_ruling_comment(c)]
+        fresh_parent = fetch_parent(is_public)
+        fresh_blocked_by = fetch_dependencies("blocked_by", is_public, required=True)
+        fresh_blocking = fetch_dependencies("blocking", is_public, required=True)
+
+        new_labels = select_replacement_labels([lb["name"] for lb in (fresh_iss.get("labels") or [])])
+        new_body = compose_replacement_body(ISSUE, sha_main, RUN_URL, new_body_raw, fresh_rulings)
+        assignees = [a["login"] for a in (fresh_iss.get("assignees") or []) if a.get("login")]
+
+        # Create unlabeled first so event-driven workflows and status-pick cannot fire
+        # before parent and dependency edges are wired onto the replacement issue.
+        create_body: dict = {"title": new_title, "body": new_body}
+        if assignees:
+            create_body["assignees"] = assignees
+        payload = json.dumps(create_body)
+        created = gh_json("api", f"repos/{REPO}/issues", "-X", "POST", "--input", "-", inp=payload)
+        new_num = int(created["number"])
+        new_id = int(created["id"])
+        print(f"created replacement issue {REPO}#{new_num} (id={new_id}) for #{ISSUE}")
+
+        # Re-wire parent and open same-repo dependencies BEFORE closing the original or applying carried labels.
+        unwired_edges: list[str] = []
+        if fresh_parent and fresh_parent.get("state") == "open":
+            if not is_same_repo(fresh_parent):
+                unwired_edges.append(f"parent {fresh_parent.get('repository_url', '?')}#{fresh_parent.get('number', '?')} (cross-repo)")
+            elif not wire_sub_issue(int(fresh_parent["number"]), new_id):
+                unwired_edges.append(f"parent #{fresh_parent.get('number', '?')}")
+
+        for dep in fresh_blocked_by:
+            if dep.get("state") != "open":
+                continue
+            if not is_same_repo(dep):
+                unwired_edges.append(f"blocked_by {dep.get('repository_url', '?')}#{dep.get('number', '?')} (cross-repo)")
+                continue
+            if not dep.get("id") or not wire_blocked_by(new_num, int(dep["id"])):
+                unwired_edges.append(f"blocked_by #{dep.get('number', '?')}")
+
+        for dep in fresh_blocking:
+            if dep.get("state") != "open":
+                continue
+            if not is_same_repo(dep):
+                unwired_edges.append(f"blocking {dep.get('repository_url', '?')}#{dep.get('number', '?')} (cross-repo)")
+                continue
+            if not dep.get("number") or not wire_blocked_by(int(dep["number"]), new_id):
+                unwired_edges.append(f"blocking #{dep.get('number', '?')}")
+
+        # Always post `<!-- compacted-into: #new_num -->` so retries never create duplicates.
+        if unwired_edges:
+            # Park the replacement so needs-ceo / schedulers do not route it while #ISSUE stays open.
+            gh(
+                "api",
+                f"repos/{REPO}/issues/{new_num}/labels",
+                "-X",
+                "POST",
+                "--input",
+                "-",
+                inp=json.dumps({"labels": ["status:parked", HUMAN_LABEL]}),
+            )
+            warn_note = (
+                f"<!-- compacted-into: #{new_num} -->\n"
+                f"**Compaction partially complete:** created replacement #{new_num} (parked with `status:parked`, `needs:human`), "
+                f"but kept #{ISSUE} **open** because these open graph edges could not be re-wired: {', '.join(unwired_edges)}. "
+                f"Re-wire them manually onto #{new_num}, then close #{ISSUE} ([run]({RUN_URL}))."
+            )
+            gh("api", f"repos/{REPO}/issues/{ISSUE}/comments", "-f", f"body={warn_note}")
+            # Park #ISSUE BEFORE removing needs:compact so unlabeled triggers / status-pick cannot fire.
+            park_missing = [lb for lb in ("status:parked", HUMAN_LABEL) if lb not in fresh_labels]
+            if park_missing:
+                gh(
+                    "api",
+                    f"repos/{REPO}/issues/{ISSUE}/labels",
+                    "-X",
+                    "POST",
+                    "--input",
+                    "-",
+                    inp=json.dumps({"labels": park_missing}),
+                )
+            cleanup_compact_label(fresh_labels)
+            print(f"::error title=Needs Compact unwired edges::{unwired_edges}", file=sys.stderr)
+            return 2
+
+        # Record compaction marker and close #ISSUE BEFORE labeling #new_num so retries never
+        # duplicate #new_num, closed #ISSUE cannot fire unlabeled triggers, and workflows triggered
+        # on #new_num (e.g. status:triage) do not see #ISSUE as an open duplicate.
+        close_note = (
+            f"<!-- compacted-into: #{new_num} -->\n"
+            f"Superseded by #{new_num} (compacted synthesis of remaining work, live-tree state at `{sha_main}`, "
+            f"and binding decisions · [run]({RUN_URL}))."
+        )
+        gh("api", f"repos/{REPO}/issues/{ISSUE}/comments", "-f", f"body={close_note}")
+        gh("api", f"repos/{REPO}/issues/{ISSUE}", "-X", "PATCH", "-f", "state=closed", "-f", "state_reason=not_planned")
+
+        if new_labels:
+            gh(
+                "api",
+                f"repos/{REPO}/issues/{new_num}/labels",
+                "-X",
+                "POST",
+                "--input",
+                "-",
+                inp=json.dumps({"labels": new_labels}),
+            )
+
+        for drop_lb in CLOSE_DROP_LABELS:
+            if drop_lb in fresh_labels:
+                delete_label(ISSUE, drop_lb)
+
+        summary = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary:
+            lbl_str = ", ".join(f"`{lb}`" for lb in new_labels) or "no labels"
+            with open(summary, "a") as sf:
+                sf.write(f"**Needs Compact #{ISSUE}:** created #{new_num} ({lbl_str}) and closed #{ISSUE} as superseded.\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

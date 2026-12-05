@@ -1,0 +1,36 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["verdict", "summary", "findings"],
+  "properties": {
+    "verdict": {
+      "type": "string",
+      "enum": ["clean", "findings"],
+      "description": "'clean' if no substantive issues exist; 'findings' if one or more substantive issues must be filed."
+    },
+    "summary": {
+      "type": "string",
+      "description": "One concise line summarizing what was verified or found."
+    },
+    "findings": {
+      "type": "array",
+      "maxItems": 4,
+      "description": "Substantive findings only (empty when verdict is 'clean'; at most 4 when verdict is 'findings'). ZERO nits.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["title", "body"],
+        "properties": {
+          "title": {
+            "type": "string",
+            "description": "Concise, specific issue title (< 100 chars)."
+          },
+          "body": {
+            "type": "string",
+            "description": "Clear, actionable Markdown issue body citing the merged PR #NNNN, linked issue #MMMM, exact file paths & line numbers in live main, concrete impact/repro, and ### Done when."
+          }
+        }
+      }
+    }
+  }
+}

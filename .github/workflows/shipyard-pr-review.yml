@@ -1,0 +1,120 @@
+name: Shipyard PR Review
+
+on:
+  workflow_call:
+    inputs:
+      pr:
+        required: true
+        type: string
+      runs_on:
+        description: JSON array of runner labels
+        required: false
+        type: string
+        default: '["self-hosted", "shipyard"]'
+      shipyard_ref:
+        description: Git ref of ianzepp/shipyard to fetch orchestration scripts from
+        required: false
+        type: string
+        default: main
+    secrets:
+      APP_ID:
+        required: false
+      APP_PRIVATE_KEY:
+        required: false
+
+jobs:
+  pr-review:
+    if: (github.event_name != 'pull_request' && github.event_name != 'pull_request_target') || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    concurrency:
+      group: pr-review-${{ github.repository }}-${{ inputs.pr }}
+      cancel-in-progress: true
+    timeout-minutes: 30
+    steps:
+      - name: Check App secrets
+        id: app-secrets
+        env:
+          APP_ID: ${{ secrets.APP_ID }}
+          APP_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$APP_KEY" ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Mint GitHub App token
+        id: app-token
+        if: steps.app-secrets.outputs.available == 'true'
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: read
+          permission-issues: write
+          permission-metadata: read
+          permission-pull-requests: write
+      - name: Fetch Shipyard tools
+        env:
+          SHIPYARD_REF: ${{ inputs.shipyard_ref }}
+        run: |
+          set -euo pipefail
+          export GIT_TERMINAL_PROMPT=0
+          dst="$GITHUB_WORKSPACE/_shipyard_tools"
+          rm -rf "$dst" && mkdir -p "$dst"
+          git -C "$dst" init -q
+          git -C "$dst" config core.hooksPath /dev/null
+          git -C "$dst" fetch -q --depth 1 https://github.com/ianzepp/shipyard.git "$SHIPYARD_REF"
+          git -C "$dst" checkout -q FETCH_HEAD
+      - name: Prepare lane (PR #${{ inputs.pr }})
+        env:
+          PR: ${{ inputs.pr }}
+          GH_TOKEN: ${{ github.token }}
+          GH_FALLBACK_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          [[ "$PR" =~ ^[0-9]+$ ]] || { echo "invalid PR number: $PR" >&2; exit 2; }
+          export GIT_TERMINAL_PROMPT=0
+          export LANE_DIR="${LANE_DIR:-$RUNNER_TEMP/shipyard-lane}"
+          tools="$GITHUB_WORKSPACE/_shipyard_tools/orchestration/scripts"
+          warm_match=0
+          if [ -n "${LANE_REPO:-}" ] && [ -d "$LANE_REPO/.git" ]; then
+            origin_url="${LANE_CLONE_URL:-$(git -C "$LANE_REPO" remote get-url origin 2>/dev/null || true)}"
+            case "$origin_url" in
+              *"/$GITHUB_REPOSITORY"|*"/$GITHUB_REPOSITORY.git"|*":$GITHUB_REPOSITORY"|*":$GITHUB_REPOSITORY.git") warm_match=1 ;;
+            esac
+            [ "${LANE_WARM_REPO:-}" = "$GITHUB_REPOSITORY" ] && warm_match=1
+          fi
+          if [ "$warm_match" != 1 ]; then
+            export LANE_REPO="$LANE_DIR/repos/${GITHUB_REPOSITORY#*/}"
+            export LANE_CLONE_URL="https://github.com/${GITHUB_REPOSITORY}.git"
+          fi
+          mkdir -p "$LANE_DIR/repos"
+          repo=$(bash "$tools/lane/prepare" "refs/pull/${PR}/merge")
+          GH_URL="https://github.com/${{ github.repository }}.git"
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          if ! git -C "$repo" -c "http.https://github.com/.extraheader=$AUTH_HEADER" fetch -q "$GH_URL" "+refs/heads/main:refs/remotes/origin/main"; then
+            if [ -n "${GH_FALLBACK_TOKEN:-}" ] && [ "$GH_FALLBACK_TOKEN" != "$GH_TOKEN" ]; then
+              FALLBACK_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_FALLBACK_TOKEN" | base64 | tr -d '\n')"
+              git -C "$repo" -c "http.https://github.com/.extraheader=$FALLBACK_HEADER" fetch -q "$GH_URL" "+refs/heads/main:refs/remotes/origin/main" \
+                || git -C "$repo" fetch -q origin "+refs/heads/main:refs/remotes/origin/main"
+            else
+              git -C "$repo" fetch -q origin "+refs/heads/main:refs/remotes/origin/main"
+            fi
+          fi
+          {
+            echo "ORG_TOOLS=$tools"
+            echo "SHIPYARD_TOOLS=$tools"
+            echo "REVIEW_TOOLS=$tools/review"
+            echo "REPO_DIR=$repo"
+            echo "LIBRARY_HOME=$LANE_DIR/repos"
+          } >> "$GITHUB_ENV"
+      - name: Review
+        working-directory: ${{ env.REPO_DIR }}
+        env:
+          PR: ${{ inputs.pr }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          APP_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: bash "$ORG_TOOLS/review/run-review"

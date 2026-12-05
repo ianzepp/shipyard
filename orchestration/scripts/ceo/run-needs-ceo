@@ -1,0 +1,2604 @@
+#!/usr/bin/env python3
+"""run-needs-ceo: event-driven T0 CEO repo-wide orchestration runner invoked by org-needs-ceo.yml.
+
+Triggered immediately when `needs:ceo` is applied to an issue (or via workflow_dispatch).
+1. Evaluates extensible deterministic `FAIL_FAST_RULES` before calling the LLM; if any triggers
+   (on timer-created issues without `<!-- ceo-force -->`), posts a concise "nothing done" report,
+   clears `needs:ceo`, closes the issue as completed, and exits cleanly at $0 LLM cost.
+2. Otherwise gathers a live repo-wide board snapshot (open issues by stage, blocked `status:pick`
+   root-blocker DAG + comment snippets, open/stuck agent PRs, active workflow runs, stale claims,
+   done parents, actionable `status:ready`, and untriaged/parked pools) plus any hub telemetry
+   embedded in the issue body (`<!-- ceo-telemetry-json ... -->`).
+3. Invokes `pi-json --role ceo` (Sol `high` -> GLM 5.3 `max`, read-only with `GH_TOKEN` scrubbed)
+   against `scripts/ceo/schema.json` and unwraps `structured_output`.
+4. Validates every proposed action in Python against hard guardrails & per-cycle blast-radius caps,
+   executes approved mutations with the repo-scoped App token, posts the CEO report comment,
+   clears `needs:ceo`, and closes the issue as completed.
+"""
+import collections
+import concurrent.futures
+import datetime
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import tomllib
+from pathlib import Path
+from typing import Callable
+from urllib.parse import quote
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import config as shipyard_config
+
+REPO = os.environ.get("REPO", "")
+ISSUE = int(os.environ.get("ISSUE", "0") or "0")
+ACTOR = os.environ.get("ACTOR", "")
+EVENT_NAME = os.environ.get("EVENT_NAME", "issues")
+RUN_ID = os.environ.get("RUN_ID", "0")
+RUN_URL = os.environ.get("RUN_URL", "")
+ORG_TOOLS = Path(os.environ.get("ORG_TOOLS") or Path(__file__).resolve().parents[1])
+MODELS_TOML = shipyard_config.resolve_models_toml()
+
+LABEL = "needs:ceo"
+REPORT_LABEL = "ceo-report"
+TRUSTED_ASSOC = {"OWNER", "MEMBER", "COLLABORATOR"}
+TRUSTED_BOTS = shipyard_config.trusted_bots()
+PROTECTED_LABELS = shipyard_config.skip_labels() - {"epic", "other-repo", "language", "status:releasing"}
+FORBIDDEN_REMOVE_LABELS = {"language", "needs:human", "needs-human", "special"} | PROTECTED_LABELS
+TRIGGER_LABELS = {"status:triage", "status:plan", "needs:judge", "needs:cto", "status:pick"}
+HW_GATE_LABELS = {"needs:cuda", "needs:metal"}
+SPECIAL_LABEL = "special"
+SPECIAL_PROGRESS_MARKER = "<!-- special-progress"
+REPLAN_NOTE_PREFIX = "Back to planning:"
+PICK_EXCLUDED = {
+    "status:parked", "status:reject", "status:plan", "status:plan-review", "status:triage",
+    "status:claimed", "status:releasing", "status:bundled", "epic", "other-repo",
+    "needs:human", "needs-human", "needs:judge", "needs:cto",
+} | PROTECTED_LABELS
+
+# Watermarks & per-cycle blast-radius caps
+PICK_WATERMARK = 50
+INTAKE_TRIAGE_LOW_WATER = 15
+PR_BACKLOG_MAX = 40
+MAX_TRIAGE_PER_CYCLE = 35
+MAX_ACTIVE_TRIAGE_TOTAL = 50
+MAX_PLAN_PER_CYCLE = 15
+MAX_JUDGE_CTO_PER_CYCLE = 12
+MAX_CREATES_PER_CYCLE = 6
+MAX_CLOSES_PER_CYCLE = 20
+MAX_TOTAL_ACTIONS = 80
+MAX_ROOT_BLOCKER_TRACE = 40
+MAX_SPECIAL_EPICS = 10
+MAX_SPECIAL_TREE_NODES = 80
+MAX_SPECIAL_DEPTH = 6
+MAX_SPECIAL_PICK_PER_CYCLE = 10
+MAX_SPECIAL_TRIAGE_OVERFLOW = 5
+MAX_SPECIAL_COMMENT_NOTES = 15
+MAX_DONE_PARENT_AUDIT_CHECK = 25
+STALLED_TRIAGE_MIN = 25
+PR_MERGEABLE_RETRIES = 2
+PR_MERGEABLE_RETRY_DELAY_S = 2.0
+
+_PERM_CACHE: dict[str, bool] = {}
+_PERM_LOCK = threading.Lock()
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import gh_tokens
+
+
+def gh(*args: str, check: bool = True, timeout: int = 90) -> str:
+    return gh_tokens.run_gh(args, timeout=timeout, check=check)
+
+
+def gh_json(*args: str, check: bool = True, timeout: int = 90):
+    out = gh(*args, check=check, timeout=timeout)
+    if not out.strip():
+        return None
+    return json.loads(out)
+
+
+def has_write_access(login: str) -> bool:
+    if not login:
+        return False
+    if login in TRUSTED_BOTS:
+        return True
+    with _PERM_LOCK:
+        cached = _PERM_CACHE.get(login)
+    if cached is None:
+        resp = gh_json("api", f"repos/{REPO}/collaborators/{quote(login, safe='')}/permission", check=False) or {}
+        cached = resp.get("permission", "") in ("admin", "maintain", "write")
+        with _PERM_LOCK:
+            _PERM_CACHE[login] = cached
+    return cached
+
+
+def is_trusted(item: dict) -> bool:
+    if item.get("author_association") in TRUSTED_ASSOC:
+        return True
+    login = (item.get("user") or {}).get("login") or ""
+    return has_write_access(login)
+
+
+def add_labels(issue_num: int, names: list[str], existing: set[str] | None = None) -> list[str]:
+    to_add = [lb for lb in dict.fromkeys(names) if lb and (existing is None or lb not in existing)]
+    if not to_add:
+        return []
+    cmd = ["api", f"repos/{REPO}/issues/{issue_num}/labels"]
+    for lb in to_add:
+        cmd.extend(["-f", f"labels[]={lb}"])
+    gh(*cmd)
+    if existing is not None:
+        existing.update(to_add)
+    return to_add
+
+
+def delete_label(issue_num: int, lb: str, existing: set[str] | None = None) -> bool:
+    if existing is not None and lb not in existing:
+        return False
+    proc = subprocess.run(
+        ["gh", "api", "-X", "DELETE", f"repos/{REPO}/issues/{issue_num}/labels/{quote(lb, safe='')}"],
+        capture_output=True, text=True, timeout=60,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout).strip()
+        if "404" in err or "Not Found" in err:
+            if existing is not None:
+                existing.discard(lb)
+            return False
+        raise RuntimeError(f"DELETE label {lb} on #{issue_num}: {err[:300]}")
+    if existing is not None:
+        existing.discard(lb)
+    return True
+
+
+def parse_telemetry_json(body: str) -> dict:
+    m = re.search(r"<!--\s*ceo-telemetry-json\s*(\{.*?\})\s*-->", body or "", re.S)
+    if not m:
+        return {}
+    try:
+        data = json.loads(m.group(1))
+        return data if isinstance(data, dict) else {}
+    except json.JSONDecodeError:
+        return {}
+
+
+def unwrap_pi_json(raw_text: str) -> dict:
+    """Parse pi-json output and unwrap its `structured_output` envelope if present."""
+    raw = json.loads(raw_text)
+    if isinstance(raw, dict) and isinstance(raw.get("structured_output"), dict):
+        plan = raw["structured_output"]
+    elif isinstance(raw, dict):
+        plan = raw
+    else:
+        raise ValueError("pi-json output is not a JSON object")
+    if plan.get("decision") not in ("act", "noop"):
+        raise ValueError(f"invalid CEO plan decision: {plan.get('decision')!r}")
+    return plan
+
+
+def is_timer_issue(body: str) -> bool:
+    return "<!-- ceo-timer -->" in (body or "")
+
+
+def is_force_issue(body: str) -> bool:
+    return "<!-- ceo-force -->" in (body or "")
+
+
+# ---------------------------------------------------------------------------
+# Extensible Fail-Fast Rules
+# Add new (rule_name, fn(state) -> str | None) pairs to FAIL_FAST_RULES.
+# Returning a non-empty reason string triggers fail-fast exit (no LLM call).
+# ---------------------------------------------------------------------------
+
+def _rule_flows_paused(state: dict) -> str | None:
+    flows = state.get("flows") or {}
+    if not flows.get("status_pick", True) and not flows.get("triage", True):
+        return "Both `status_pick` and `triage` flows are paused in `models.toml`."
+    return None
+
+
+def _rule_providers_quota_held(state: dict) -> str | None:
+    holds = set(state.get("telemetry", {}).get("quota_holds") or [])
+    if {"codex", "zai"} <= holds:
+        return "Primary LLM providers (`codex`, `zai`) are currently quota-held on hub; deferring until holds clear."
+    return None
+
+
+def _intake_needs_feed(state: dict) -> bool:
+    flows = state.get("flows") or {}
+    m = state["metrics"]
+    return (
+        bool(flows.get("triage", True))
+        and m.get("unlabeled_leaf", 0) > 0
+        and m.get("active_triage_labels", 0) < INTAKE_TRIAGE_LOW_WATER
+    )
+
+
+def _rule_pr_backlog_full(state: dict) -> str | None:
+    m = state["metrics"]
+    if (
+        m["open_agent_prs"] >= PR_BACKLOG_MAX
+        and len(state["stuck_agent_prs"]) == 0
+        and m["unpicked_p0"] == 0
+        and m.get("special_actionable", 0) == 0
+        and m.get("stalled_triage", 0) == 0
+        and not _intake_needs_feed(state)
+    ):
+        return (
+            f"Active `agent/*` PR backlog is already at capacity "
+            f"(`{m['open_agent_prs']}` / `{PR_BACKLOG_MAX}`) with `0` stuck PRs, `0` unpicked P0s, "
+            f"`0` stalled triage, `0` actionable `special` epic items, and no idle triage intake needed."
+        )
+    return None
+
+
+def _rule_pick_pool_healthy(state: dict) -> str | None:
+    m = state["metrics"]
+    if (
+        m["unblocked_pick"] >= PICK_WATERMARK
+        and len(state["stuck_agent_prs"]) == 0
+        and m["unpicked_p0"] == 0
+        and m.get("special_actionable", 0) == 0
+        and m.get("stalled_triage", 0) == 0
+        and not _intake_needs_feed(state)
+    ):
+        return (
+            f"Unblocked `status:pick` pool is already healthy (`{m['unblocked_pick']}` >= `{PICK_WATERMARK}`), "
+            f"with `0` stuck agent PRs, `0` unpicked `priority:p0` issues, `0` stalled triage, "
+            f"`0` actionable `special` epic items, "
+            f"and no idle triage intake needed (`unlabeled_leaf={m.get('unlabeled_leaf', 0)}`, "
+            f"`active_triage={m.get('active_triage_labels', 0)}`)."
+        )
+    return None
+
+
+PREFETCH_FAIL_FAST_RULES: list[tuple[str, Callable[[dict], str | None]]] = [
+    ("flows_paused", _rule_flows_paused),
+    ("providers_quota_held", _rule_providers_quota_held),
+]
+
+FAIL_FAST_RULES: list[tuple[str, Callable[[dict], str | None]]] = PREFETCH_FAIL_FAST_RULES + [
+    ("pr_backlog_full", _rule_pr_backlog_full),
+    ("pick_pool_healthy", _rule_pick_pool_healthy),
+]
+
+
+def evaluate_fail_fast(
+    state: dict,
+    rules: list[tuple[str, Callable[[dict], str | None]]] | None = None,
+) -> tuple[str, str] | None:
+    """Return (rule_name, reason) if any fail-fast rule fires, else None."""
+    if not state.get("timer_triggered", True) or state.get("force", False):
+        return None
+    for name, rule_fn in (FAIL_FAST_RULES if rules is None else rules):
+        reason = rule_fn(state)
+        if reason:
+            return name, reason
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Repo Snapshot Collection
+# ---------------------------------------------------------------------------
+
+def label_set(item: dict) -> set[str]:
+    return {lb["name"] for lb in (item.get("labels") or [])}
+
+
+def is_unruled_language(lbls: set[str]) -> bool:
+    return "language" in lbls and "language:ruled" not in lbls
+
+
+def has_peer_label(lbls: set[str]) -> bool:
+    return any(lb == "peer" or lb.startswith("peer:") for lb in lbls)
+
+
+def has_open_sub_issues(it: dict) -> bool:
+    subs = it.get("sub_issues_summary") or {}
+    return int(subs.get("total") or 0) > int(subs.get("completed") or 0)
+
+
+_CHECKLIST_ISSUE_RE = re.compile(
+    r"(?m)^\s*[-*]\s+\[[ xX]\]\s+[\[`*_]*(?:https://github\.com/([^/\s]+/[^/\s]+)/issues/|#)(\d+)\b"
+)
+
+
+def parse_checklist_issue_nums(body: str, self_num: int = 0) -> list[int]:
+    """Extract same-repo issue numbers from Markdown task-list lines (`- [ ] #1234`) in an issue body."""
+    if not body:
+        return []
+    out: list[int] = []
+    seen: set[int] = set()
+    for m in _CHECKLIST_ISSUE_RE.finditer(body):
+        repo_part, num_s = m.group(1), m.group(2)
+        if repo_part and REPO and repo_part.lower() != REPO.lower():
+            continue
+        num = int(num_s)
+        if num <= 0 or num == self_num or num in seen:
+            continue
+        seen.add(num)
+        out.append(num)
+    return out
+
+
+def effective_sub_summary(it: dict, by_num: dict[int, dict] | None = None) -> dict[str, int]:
+    """Return native sub_issues_summary when populated, else derive counts from Markdown checklist children."""
+    subs = it.get("sub_issues_summary") or {}
+    tot = int(subs.get("total") or 0)
+    done = int(subs.get("completed") or 0)
+    if tot > 0:
+        return {"total": tot, "completed": done}
+    cnums = parse_checklist_issue_nums(it.get("body") or "", int(it.get("number") or 0))
+    if not cnums or by_num is None:
+        return {"total": 0, "completed": 0}
+    open_cnt = sum(1 for c in cnums if c in by_num and by_num[c].get("state", "open") == "open")
+    return {"total": len(cnums), "completed": max(0, len(cnums) - open_cnt)}
+
+
+P0_LABELS = {"priority:p0", "remediate:p0"}
+P1_LABELS = {"priority:p1", "remediate:p1"}
+P2_LABELS = {"priority:p2", "remediate:p2"}
+P3_LABELS = {"priority:p3"}
+
+
+def prio_key(it: dict) -> tuple:
+    lbls = label_set(it)
+    if lbls & P0_LABELS:
+        p = 4
+    elif lbls & P1_LABELS:
+        p = 3
+    elif lbls & P2_LABELS:
+        p = 2
+    elif lbls & P3_LABELS:
+        p = 0
+    else:
+        p = 1
+    unb = int((it.get("issue_dependencies_summary") or {}).get("blocking") or 0)
+    ruled = 1 if "language:ruled" in lbls else 0
+    return (-p, -unb, -ruled, -it["number"])
+
+
+def fetch_open_issues(is_public: bool) -> list[dict]:
+    issues = []
+    page = 1
+    while True:
+        data = gh_json("api", f"repos/{REPO}/issues?state=open&per_page=100&page={page}") or []
+        if not data:
+            break
+        for it in data:
+            if "pull_request" in it:
+                continue
+            if it["number"] == ISSUE:
+                continue
+            lbls = label_set(it)
+            if lbls & PROTECTED_LABELS:
+                continue
+            if is_public and not is_trusted(it):
+                continue
+            issues.append(it)
+        if len(data) < 100:
+            break
+        page += 1
+    return issues
+
+
+def fetch_open_prs() -> list[dict]:
+    prs = []
+    page = 1
+    while True:
+        data = gh_json("api", f"repos/{REPO}/pulls?state=open&per_page=100&page={page}") or []
+        if not data:
+            break
+        prs.extend(data)
+        if len(data) < 100:
+            break
+        page += 1
+    return prs
+
+
+def fetch_active_runs() -> dict:
+    counts: dict[str, int] = collections.Counter()
+    busy_issues: set[int] = set()
+    seen_ids: set[int] = set()
+    for st in ("in_progress", "queued", "pending"):
+        resp = gh_json("api", f"repos/{REPO}/actions/runs?status={st}&per_page=100", check=False) or {}
+        for r in resp.get("workflow_runs") or []:
+            rid = r.get("id")
+            if rid in seen_ids:
+                continue
+            seen_ids.add(rid)
+            wf = Path(r.get("path") or r.get("name") or "").name
+            counts[wf] += 1
+            if wf in ("agent.yml", "status-claimed.yml"):
+                m = re.search(r"#(\d+)", (r.get("display_title") or "") + " " + (r.get("name") or ""))
+                if m:
+                    busy_issues.add(int(m.group(1)))
+    return {"by_workflow": dict(counts), "agent_busy_issues": busy_issues}
+
+
+def summarize_check_rollup(checks: list[dict]) -> dict[str, int]:
+    summary: dict[str, int] = collections.Counter()
+    for c in checks:
+        tname = c.get("__typename") or ""
+        if tname == "StatusContext" or ("state" in c and "conclusion" not in c):
+            val = (c.get("state") or "UNKNOWN").upper()
+        else:
+            val = (c.get("conclusion") or c.get("status") or "UNKNOWN").upper()
+        summary[val] += 1
+    return dict(summary)
+
+
+def _parse_iso_ts(raw: str | None) -> float:
+    if not raw:
+        return 0.0
+    try:
+        return datetime.datetime.fromisoformat(str(raw).replace("Z", "+00:00")).timestamp()
+    except (ValueError, TypeError):
+        return 0.0
+
+
+def _fetch_pr_view_resolved(
+    pr_num: int,
+    fields: str,
+    *,
+    max_retries: int = PR_MERGEABLE_RETRIES,
+    retry_delay: float = PR_MERGEABLE_RETRY_DELAY_S,
+) -> dict:
+    """Query `gh pr view` and briefly retry when GitHub lazily returns UNKNOWN mergeability."""
+    info = gh_json("pr", "view", str(pr_num), "-R", REPO, "--json", fields, check=False) or {}
+    for _ in range(max_retries):
+        if info.get("state") != "OPEN":
+            break
+        if (info.get("mergeable") or "") not in ("", "UNKNOWN") and (info.get("mergeStateStatus") or "") not in ("", "UNKNOWN"):
+            break
+        if retry_delay > 0:
+            time.sleep(retry_delay)
+        refreshed = gh_json("pr", "view", str(pr_num), "-R", REPO, "--json", fields, check=False) or {}
+        if refreshed:
+            info = refreshed
+    return info
+
+
+def _summarize_comment_body(body: str, max_len: int = 240) -> str:
+    """Extract the most informative 1-2 lines from a comment, skipping boilerplate headers."""
+    raw_lines = [ln.strip() for ln in (body or "").splitlines() if ln.strip() and not ln.strip().startswith("<!--")]
+    if not raw_lines:
+        return ""
+    picked: list[str] = []
+    for ln in raw_lines:
+        # Skip pure italic run-attribution headers (e.g. `_CTO (main ...)`) when more lines follow.
+        if not picked and ln.startswith("_") and ln.endswith("_") and len(raw_lines) > 1:
+            continue
+        if not picked and ln.startswith("`agent:") and len(raw_lines) > 1:
+            continue
+        cleaned = ln.lstrip("> ").strip()
+        if not cleaned or cleaned.startswith("|---"):
+            continue
+        picked.append(cleaned)
+        if len(" | ".join(picked)) >= max_len or len(picked) >= 2:
+            break
+    out = " | ".join(picked) if picked else raw_lines[0]
+    return out[:max_len]
+
+
+def inspect_stuck_pr(
+    pr_num: int,
+    linked_num: int | None,
+    by_num: dict[int, dict] | None = None,
+    *,
+    is_public: bool = False,
+    retry_delay: float = PR_MERGEABLE_RETRY_DELAY_S,
+) -> dict:
+    fields = "number,title,state,isDraft,isCrossRepository,headRefName,headRefOid,mergeable,mergeStateStatus,labels,createdAt,updatedAt,statusCheckRollup"
+    info = _fetch_pr_view_resolved(pr_num, fields, retry_delay=retry_delay)
+    checks = info.get("statusCheckRollup") or []
+    linked_state = ""
+    linked_labels: list[str] = []
+    if linked_num:
+        li = (by_num or {}).get(linked_num)
+        if li is None:
+            li = gh_json("api", f"repos/{REPO}/issues/{linked_num}", check=False) or {}
+        linked_state = li.get("state") or ""
+        linked_labels = sorted(lb["name"] for lb in (li.get("labels") or []) if lb["name"].startswith(("status:", "needs:")))
+    now_s = time.time()
+    created_ts = _parse_iso_ts(info.get("createdAt"))
+    updated_ts = _parse_iso_ts(info.get("updatedAt"))
+    age_hours = round(max(0.0, (now_s - created_ts) / 3600.0), 1) if created_ts else 0.0
+    updated_hours = round(max(0.0, (now_s - updated_ts) / 3600.0), 1) if updated_ts else 0.0
+    pr_comments: list[dict] = []
+    for page in range(1, 6):
+        batch = gh_json("api", f"repos/{REPO}/issues/{pr_num}/comments?per_page=100&page={page}", check=False)
+        if not isinstance(batch, list) or not batch:
+            break
+        pr_comments.extend(batch)
+        if len(batch) < 100:
+            break
+    if is_public:
+        pr_comments = [c for c in pr_comments if is_trusted(c)]
+    recent_notes: list[str] = []
+    for c in pr_comments[-6:]:
+        body = (c.get("body") or "").strip()
+        if "<!-- reconciler" in body:
+            continue
+        snippet = _summarize_comment_body(body, max_len=180)
+        if snippet:
+            recent_notes.append(f"{(c.get('created_at') or '')[:16]} {snippet}")
+    return {
+        "number": pr_num,
+        "title": info.get("title") or "",
+        "head": info.get("headRefName") or "",
+        "head_sha": info.get("headRefOid") or "",
+        "is_draft": bool(info.get("isDraft")),
+        "is_cross_repo": bool(info.get("isCrossRepository")),
+        "mergeable": info.get("mergeable") or "",
+        "merge_state": info.get("mergeStateStatus") or "",
+        "age_hours": age_hours,
+        "updated_hours": updated_hours,
+        "pr_labels": sorted(lb["name"] for lb in (info.get("labels") or [])),
+        "checks": summarize_check_rollup(checks),
+        "linked_issue": linked_num,
+        "linked_state": linked_state,
+        "linked_labels": linked_labels,
+        "notes": recent_notes[-2:],
+    }
+
+
+class GraphCache:
+    """Thread-safe per-run memo cache for sub-issues, blocked_by, and comments.
+
+    Uses `sub_issues_summary` and `issue_dependencies_summary` already present on open issues
+    from `fetch_open_issues()` to skip REST calls entirely for leaves and unblocked issues.
+    """
+
+    def __init__(self, by_num: dict[int, dict], is_public: bool):
+        self.by_num = by_num
+        self.nodes: dict[int, dict] = dict(by_num)
+        self.is_public = is_public
+        self._lock = threading.Lock()
+        self._subs: dict[int, list[dict]] = {}
+        self._closed_sub_max_ts: dict[int, float | None] = {}
+        self._blockers: dict[int, list[dict]] = {}
+        self._comments: dict[int, list[dict]] = {}
+
+    def _get_node(self, num: int) -> dict | None:
+        with self._lock:
+            return self.nodes.get(num)
+
+    def _put_node(self, item: dict) -> dict:
+        num = item["number"]
+        richer = self.by_num.get(num)
+        chosen = richer if richer is not None else item
+        with self._lock:
+            if num not in self.nodes or richer is not None:
+                self.nodes[num] = chosen
+        return chosen
+
+    def _is_same_repo(self, item: dict) -> bool:
+        if not REPO:
+            return True
+        repo_url = (item.get("repository_url") or "").rstrip("/")
+        if repo_url:
+            return repo_url.endswith(f"/repos/{REPO}")
+        html_url = (item.get("html_url") or "").rstrip("/")
+        if html_url:
+            return f"/{REPO}/issues/" in html_url or f"/{REPO}/pull/" in html_url
+        return True
+
+    def get_sub_issues(self, num: int) -> list[dict]:
+        with self._lock:
+            if num in self._subs:
+                return self._subs[num]
+        it = self._get_node(num)
+        out: list[dict] = []
+        seen_nums: set[int] = set()
+        need_api = True
+        if it is not None and "sub_issues_summary" in it:
+            subs = it.get("sub_issues_summary") or {}
+            if int(subs.get("total") or 0) <= int(subs.get("completed") or 0):
+                need_api = False
+        if need_api:
+            for page in range(1, 4):
+                data = gh_json("api", f"repos/{REPO}/issues/{num}/sub_issues?per_page=100&page={page}", check=False) or []
+                if not isinstance(data, list) or not data:
+                    break
+                for s in data:
+                    if s.get("state") == "open" and self._is_same_repo(s) and (not self.is_public or is_trusted(s)):
+                        node = self._put_node(s)
+                        if node["number"] not in seen_nums:
+                            seen_nums.add(node["number"])
+                            out.append(node)
+                if len(data) < 100:
+                    break
+        # Supplement with Markdown task-list children (`- [ ] #1234`) from issue body at 0 API cost.
+        if it is not None:
+            for cnum in parse_checklist_issue_nums(it.get("body") or "", num):
+                if cnum in seen_nums:
+                    continue
+                child = self.by_num.get(cnum)
+                if child is not None and child.get("state", "open") == "open":
+                    seen_nums.add(cnum)
+                    out.append(self._put_node(child))
+        with self._lock:
+            self._subs[num] = out
+        return out
+
+    def get_closed_sub_issue_max_ts(self, num: int) -> float | None:
+        """Return latest closed_at epoch timestamp across all closed sub-issues, or None (fail-closed).
+
+        Includes cross-repo sub-issues (matching GitHub's `sub_issues_summary`) and fails closed
+        (`None`) on API errors, truncated pagination, missing `closed_at`, or zero closed children.
+        """
+        with self._lock:
+            if num in self._closed_sub_max_ts:
+                return self._closed_sub_max_ts[num]
+        max_ts: float | None = 0.0
+        saw_closed = False
+        max_pages = 3
+        for page in range(1, max_pages + 1):
+            data = gh_json("api", f"repos/{REPO}/issues/{num}/sub_issues?per_page=100&page={page}", check=False)
+            if not isinstance(data, list):
+                max_ts = None
+                break
+            if not data:
+                break
+            for s in data:
+                if s.get("state") == "closed":
+                    saw_closed = True
+                    cts = _parse_iso_ts(s.get("closed_at"))
+                    if cts <= 0.0:
+                        max_ts = None
+                        break
+                    if max_ts is not None and cts > max_ts:
+                        max_ts = cts
+            if max_ts is None:
+                break
+            if len(data) < 100:
+                break
+            if page == max_pages:
+                max_ts = None
+                break
+        if not saw_closed or (max_ts is not None and max_ts <= 0.0):
+            max_ts = None
+        with self._lock:
+            self._closed_sub_max_ts[num] = max_ts
+        return max_ts
+
+    def get_blockers(self, num: int) -> list[dict]:
+        with self._lock:
+            if num in self._blockers:
+                return self._blockers[num]
+        it = self._get_node(num)
+        if it is not None and "issue_dependencies_summary" in it:
+            deps = it.get("issue_dependencies_summary") or {}
+            if int(deps.get("blocked_by") or 0) == 0:
+                with self._lock:
+                    self._blockers[num] = []
+                return []
+        data = gh_json("api", f"repos/{REPO}/issues/{num}/dependencies/blocked_by?per_page=100", check=False) or []
+        out: list[dict] = []
+        if isinstance(data, list):
+            for b in data:
+                if b.get("state") == "open" and self._is_same_repo(b) and (not self.is_public or is_trusted(b)):
+                    out.append(self._put_node(b))
+        with self._lock:
+            self._blockers[num] = out
+        return out
+
+    def get_comments(self, num: int) -> list[dict]:
+        with self._lock:
+            if num in self._comments:
+                return self._comments[num]
+        it = self._get_node(num)
+        if it is not None and "comments" in it and int(it.get("comments") or 0) == 0:
+            with self._lock:
+                self._comments[num] = []
+            return []
+        out: list[dict] = []
+        for page in range(1, 6):
+            cs = gh_json("api", f"repos/{REPO}/issues/{num}/comments?per_page=100&page={page}", check=False) or []
+            if not isinstance(cs, list) or not cs:
+                break
+            out.extend(cs)
+            if len(cs) < 100:
+                break
+        with self._lock:
+            self._comments[num] = out
+        return out
+
+    def get_recent_notes(self, num: int) -> list[str]:
+        cs = self.get_comments(num)
+        if self.is_public:
+            cs = [c for c in cs if is_trusted(c)]
+        notes = []
+        for c in cs[-8:]:
+            body = (c.get("body") or "").strip()
+            if "<!-- reconciler" in body or SPECIAL_PROGRESS_MARKER in body:
+                continue
+            snippet = _summarize_comment_body(body, max_len=240)
+            if snippet:
+                notes.append(f"{(c.get('created_at') or '')[:16]} {snippet}")
+        return notes[-3:]
+
+    def get_body_decision_hint(self, num: int) -> str:
+        """Return a short body excerpt when the issue body flags a reopen/decision/compaction clue."""
+        it = self._get_node(num)
+        if not it:
+            return ""
+        if self.is_public and not is_trusted(it):
+            return ""
+        body = it.get("body") or ""
+        if not body:
+            return ""
+        m = re.search(r"(?im)^###\s*Open Human Decision\s*\n+([^\n]+)", body)
+        if m:
+            return f"body Open Human Decision: {m.group(1).strip()[:200]}"
+        m = re.search(r"(?i)\b(reopen\s+#\d+[^\n.;]{0,160})", body)
+        if m:
+            return f"body hint: {m.group(1).strip()[:200]}"
+        return ""
+
+
+SPECIAL_ACTIONABLE_CLASSES = frozenset({
+    "done_parent",
+    "stale_claimed",
+    "assigned_no_human",
+    "ready_unblocked",
+    "pick_needs_p1",
+    "parked_actionable",
+    "unlabeled_actionable",
+})
+
+
+def classify_special_node(
+    it: dict,
+    busy_issues: set[int],
+    by_num: dict[int, dict] | None = None,
+) -> str:
+    """Classify an open issue in a `special` epic tree into a concise operational bucket."""
+    n = it["number"]
+    lbls = label_set(it)
+    if (
+        "needs:human" in lbls
+        or "needs-human" in lbls
+        or is_unruled_language(lbls)
+        or "other-repo" in lbls
+        or has_peer_label(lbls)
+        or bool(lbls & ({"status:releasing", "status:bundled", "status:plan-review"} | PROTECTED_LABELS))
+    ):
+        return "hands_off"
+    if n in busy_issues or bool(lbls & ({"status:triage", "status:plan", "status:reject", "needs:judge", "needs:cto"} | HW_GATE_LABELS)):
+        return "in_flight"
+    if "status:claimed" in lbls and "status:pick" not in lbls:
+        return "stale_claimed"
+    if it.get("assignees"):
+        return "assigned_no_human"
+    subs = effective_sub_summary(it, by_num)
+    sub_tot = subs["total"]
+    sub_done = subs["completed"]
+    if sub_tot > 0 and sub_done < sub_tot:
+        return "parent_open"
+    deps = it.get("issue_dependencies_summary") or {}
+    if int(deps.get("blocked_by") or 0) > 0:
+        return "blocked"
+    if sub_tot > 0 and sub_done == sub_tot and "status:pick" not in lbls:
+        return "done_parent"
+    if "epic" in lbls and sub_tot == 0:
+        return "epic_empty"
+    if "status:parked" in lbls:
+        return "parked_actionable"
+    if "status:pick" in lbls:
+        if lbls & (P0_LABELS | P1_LABELS):
+            return "pick_p1"
+        return "pick_needs_p1"
+    if "status:ready" in lbls:
+        return "ready_unblocked"
+    if not any(lb.startswith(("status:", "needs:")) for lb in lbls):
+        return "unlabeled_actionable"
+    return "other"
+
+
+def trace_special_epics(
+    special_roots: list[dict],
+    by_num: dict[int, dict],
+    busy_issues: set[int],
+    cache: GraphCache,
+) -> tuple[list[dict], set[int]]:
+    """Trace open sub-issues + open blocked_by DAG for each open `special` epic.
+
+    Does NOT fetch comments (keeps fail-fast runs minimal). Returns (epic_trees, all_node_nums).
+    """
+    if not special_roots:
+        return [], set()
+
+    roots_sorted = sorted(special_roots, key=prio_key)[:MAX_SPECIAL_EPICS]
+    all_special_nums: set[int] = set()
+    trees: list[dict] = []
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+        for root in roots_sorted:
+            rnum = root["number"]
+            visited: set[int] = {rnum}
+            descendants: set[int] = set()
+            sub_edges: dict[int, list[int]] = {}
+            blocker_edges: dict[int, list[int]] = {}
+
+            frontier = [rnum]
+            depth = 0
+            while frontier and depth < MAX_SPECIAL_DEPTH and len(visited) < MAX_SPECIAL_TREE_NODES:
+                # Only issue API calls for nodes whose summaries indicate open subs/blockers.
+                sub_futs = {n: ex.submit(cache.get_sub_issues, n) for n in frontier}
+                blk_futs = {n: ex.submit(cache.get_blockers, n) for n in frontier}
+                nxt: list[int] = []
+                for n in frontier:
+                    subs = sub_futs[n].result()
+                    blks = blk_futs[n].result()
+                    sub_edges[n] = [s["number"] for s in subs]
+                    blocker_edges[n] = [b["number"] for b in blks]
+                    is_epic_branch = (n == rnum or n in descendants)
+                    for s in subs:
+                        sn = s["number"]
+                        if is_epic_branch:
+                            descendants.add(sn)
+                        if sn not in visited and len(visited) < MAX_SPECIAL_TREE_NODES:
+                            visited.add(sn)
+                            nxt.append(sn)
+                    for b in blks:
+                        bn = b["number"]
+                        if bn not in visited and len(visited) < MAX_SPECIAL_TREE_NODES:
+                            visited.add(bn)
+                            nxt.append(bn)
+                frontier = nxt
+                depth += 1
+
+            all_special_nums.update(visited)
+
+            node_entries = []
+            actionable_nums: list[int] = []
+            for num in sorted(visited):
+                it = cache.nodes.get(num) or by_num.get(num)
+                if not it or it.get("state") != "open":
+                    continue
+                cls = classify_special_node(it, busy_issues, by_num)
+                if cls in SPECIAL_ACTIONABLE_CLASSES:
+                    actionable_nums.append(num)
+                node_entries.append({
+                    "number": num,
+                    "role": "epic" if num == rnum else ("descendant" if num in descendants else "blocker"),
+                    "cls": cls,
+                    "blocked_by": blocker_edges.get(num, []),
+                    "sub_issues": sub_edges.get(num, []),
+                    "notes": [],
+                })
+
+            trees.append({
+                "epic": rnum,
+                "title": (root.get("title") or "")[:95],
+                "sub_issues_summary": effective_sub_summary(root, by_num),
+                "nodes": node_entries,
+                "actionable_nums": actionable_nums,
+                "truncated": len(visited) >= MAX_SPECIAL_TREE_NODES or bool(frontier),
+            })
+
+    return trees, all_special_nums
+
+
+def attach_special_notes(special_epics: list[dict], cache: GraphCache) -> None:
+    """Fetch recent comments only for stuck/actionable/blocked-root nodes in special epics (called post-fail-fast)."""
+    note_classes = {"parked_actionable", "stale_claimed", "assigned_no_human", "done_parent", "unlabeled_actionable"}
+    targets: list[int] = []
+    seen: set[int] = set()
+    for tree in special_epics:
+        for nd in tree["nodes"]:
+            n = nd["number"]
+            if n in seen:
+                continue
+            if nd["cls"] in note_classes or (nd["role"] == "blocker" and nd["cls"] in SPECIAL_ACTIONABLE_CLASSES):
+                seen.add(n)
+                targets.append(n)
+                if len(targets) >= MAX_SPECIAL_COMMENT_NOTES:
+                    break
+        if len(targets) >= MAX_SPECIAL_COMMENT_NOTES:
+            break
+    if not targets:
+        return
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+        notes_map = dict(zip(targets, ex.map(cache.get_recent_notes, targets)))
+    for tree in special_epics:
+        for nd in tree["nodes"]:
+            n = nd["number"]
+            if n in notes_map:
+                notes = list(notes_map[n])
+                hint = cache.get_body_decision_hint(n)
+                if hint:
+                    notes.append(hint)
+                nd["notes"] = notes
+
+
+_TRIAGE_READY_RE = re.compile(r"<!--\s*triage-outcome:\s*ready\b")
+
+
+def filter_unaudited_done_parents(
+    done_parents: list[dict],
+    actionable_ready: list[dict],
+    gcache: GraphCache,
+    is_public: bool,
+) -> tuple[list[dict], list[dict], set[int]]:
+    """Separate genuinely unaudited 100%-done parents from parents already audited to `status:ready`.
+
+    When `status-triage` has already audited a `status:ready` parent *after* its last sub-issue
+    closed and returned `triage-outcome: ready` (confirming remaining work on `main`), keep it in
+    `actionable_ready` (as an implementable issue to promote/plan) and exclude it from `done_parents`
+    so the CEO stops ping-ponging it back to `status:triage` every hour.
+
+    Conversely, remove genuinely unaudited `done_parents` from `actionable_ready` so the snapshot
+    does not simultaneously ask the CEO to promote and triage-audit the same issue.
+    """
+    if not done_parents:
+        return [], list(actionable_ready), set()
+
+    # Filter status:ready parents BEFORE slicing so non-ready done parents (status:split/parked)
+    # do not consume the bounded audit-check slice.
+    ready_done = [it for it in done_parents if "status:ready" in label_set(it)]
+    to_check = ready_done[:MAX_DONE_PARENT_AUDIT_CHECK]
+
+    def check_parent(it: dict) -> tuple[int, bool]:
+        num = it["number"]
+        comments = gcache.get_comments(num)
+        latest_ready_triage_ts = 0.0
+        for c in comments:
+            if is_public and not is_trusted(c):
+                continue
+            body = c.get("body") or ""
+            if _TRIAGE_READY_RE.search(body):
+                cts = _parse_iso_ts(c.get("created_at"))
+                if cts > latest_ready_triage_ts:
+                    latest_ready_triage_ts = cts
+        if latest_ready_triage_ts <= 0.0:
+            return num, False
+        max_closed_sub_ts = gcache.get_closed_sub_issue_max_ts(num)
+        if max_closed_sub_ts is None or max_closed_sub_ts <= 0.0:
+            return num, False
+        return num, (latest_ready_triage_ts >= max_closed_sub_ts)
+
+    audited_ready_parents: set[int] = set()
+    if to_check:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+            for num, is_audited in ex.map(check_parent, to_check):
+                if is_audited:
+                    audited_ready_parents.add(num)
+
+    unaudited = [it for it in done_parents if it["number"] not in audited_ready_parents]
+    unaudited_nums = {it["number"] for it in unaudited}
+    filtered_ready = [it for it in actionable_ready if it["number"] not in unaudited_nums]
+    return unaudited, filtered_ready, audited_ready_parents
+
+
+def _is_operator_held_node(it: dict | None) -> bool:
+    if not it:
+        return False
+    lbls = label_set(it)
+    return "needs:human" in lbls or "needs-human" in lbls or is_unruled_language(lbls)
+
+
+def find_human_blocked_picks(
+    blocked_picks: list[dict],
+    root_blockers: list[dict],
+    by_num: dict[int, dict],
+    busy_issues: set[int],
+) -> list[dict]:
+    """Return non-P0/P1 blocked `status:pick` issues whose open root blockers are all operator-held.
+
+    Excludes `priority:p0`/`priority:p1` issues because `status-ready.yml` would immediately
+    re-promote them back to `status:pick` if demoted to `status:ready`.
+    """
+    if not blocked_picks or not root_blockers:
+        return []
+    pick_to_roots: dict[int, list[dict]] = collections.defaultdict(list)
+    for rb in root_blockers:
+        for pnum in rb.get("all_blocked_picks") or rb.get("blocked_picks") or []:
+            pick_to_roots[pnum].append(rb)
+    out: list[dict] = []
+    for it in blocked_picks:
+        n = it["number"]
+        if n in busy_issues:
+            continue
+        lbls = label_set(it)
+        if lbls & (P0_LABELS | P1_LABELS):
+            continue
+        roots = pick_to_roots.get(n)
+        if not roots:
+            continue
+        if all(_is_operator_held_node(by_num.get(r["number"])) or bool(set(r.get("labels") or []) & {"needs:human", "needs-human"}) or ("language" in set(r.get("labels") or []) and "language:ruled" not in set(r.get("labels") or [])) for r in roots):
+            out.append({
+                "number": n,
+                "title": (it.get("title") or "")[:90],
+                "labels": sorted(lb for lb in lbls if lb.startswith(("status:", "priority:", "needs:"))),
+                "human_roots": [r["number"] for r in roots[:5]],
+            })
+    return out
+
+
+def trace_pick_root_blockers(
+    blocked_picks: list[dict],
+    by_num: dict[int, dict],
+    is_public: bool,
+    cache: GraphCache | None = None,
+    blocked_ready: list[dict] | None = None,
+) -> list[dict]:
+    """Trace blocked_by DAG for blocked status:pick (and optionally blocked status:ready) issues."""
+    gcache = cache if cache is not None else GraphCache(by_num, is_public)
+    blocked_by: dict[int, list[int]] = {}
+    sub_issues_map: dict[int, list[dict]] = {}
+
+    def fetch_blockers(num: int):
+        return num, gcache.get_blockers(num)
+
+    def fetch_subs(num: int):
+        return num, gcache.get_sub_issues(num)
+
+    def fetch_recent_notes(num: int):
+        notes = list(gcache.get_recent_notes(num))
+        hint = gcache.get_body_decision_hint(num)
+        if hint:
+            notes.append(hint)
+        return num, notes
+
+    pick_seeds = [it["number"] for it in blocked_picks[:MAX_ROOT_BLOCKER_TRACE]]
+    ready_budget = max(0, MAX_ROOT_BLOCKER_TRACE - len(pick_seeds))
+    ready_seeds = [it["number"] for it in (blocked_ready or [])[:ready_budget]]
+    frontier = list(dict.fromkeys(pick_seeds + ready_seeds))
+    visited: set[int] = set()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+        while frontier:
+            batch = [n for n in frontier if n not in visited]
+            if not batch:
+                break
+            visited.update(batch)
+            nxt = []
+            for num, blockers in ex.map(fetch_blockers, batch):
+                blocked_by[num] = [b["number"] for b in blockers]
+                for b in blockers:
+                    bn = b["number"]
+                    if bn not in visited:
+                        nxt.append(bn)
+            frontier = list(dict.fromkeys(nxt))
+
+        root_to_picks: dict[int, set[int]] = collections.defaultdict(set)
+        root_to_ready: dict[int, set[int]] = collections.defaultdict(set)
+        for seed_list, target_map in ((pick_seeds, root_to_picks), (ready_seeds, root_to_ready)):
+            for start in seed_list:
+                stack = list(blocked_by.get(start, []))
+                seen = {start}
+                while stack:
+                    cur = stack.pop()
+                    if cur in seen:
+                        continue
+                    seen.add(cur)
+                    bs = blocked_by.get(cur, [])
+                    if not bs:
+                        target_map[cur].add(start)
+                    else:
+                        stack.extend(bs)
+
+        all_roots = set(root_to_picks.keys()) | set(root_to_ready.keys())
+        split_roots = [
+            r for r in all_roots
+            if "status:split" in label_set(gcache.nodes.get(r, {}))
+            or has_open_sub_issues(gcache.nodes.get(r, {}))
+        ]
+        for num, subs in ex.map(fetch_subs, split_roots):
+            sub_issues_map[num] = subs
+
+        note_targets = set(all_roots)
+        for subs in sub_issues_map.values():
+            for s in subs:
+                note_targets.add(s["number"])
+        notes_map = dict(ex.map(fetch_recent_notes, sorted(note_targets)))
+
+    results = []
+    for r in sorted(all_roots, key=lambda n: (-len(root_to_picks.get(n, ())), -len(root_to_ready.get(n, ())), n)):
+        pset = root_to_picks.get(r, set())
+        rset = root_to_ready.get(r, set())
+        it = gcache.nodes.get(r) or {}
+        lbls = sorted(lb for lb in label_set(it) if lb.startswith(("status:", "needs:", "language", "priority:", "remediate:")) or lb in ("kernel", "special", "regression"))
+        subs_info = []
+        for s in sub_issues_map.get(r, []):
+            slbls = sorted(lb for lb in label_set(s) if lb.startswith(("status:", "needs:", "language", "priority:", "remediate:")) or lb in ("kernel", "special", "regression"))
+            subs_info.append({
+                "number": s["number"],
+                "title": (s.get("title") or "")[:90],
+                "labels": slbls,
+                "assignees": [a["login"] for a in (s.get("assignees") or [])],
+                "notes": notes_map.get(s["number"], []),
+            })
+        results.append({
+            "number": r,
+            "title": (it.get("title") or "")[:95],
+            "unblocks_pick_count": len(pset),
+            "blocked_picks": sorted(pset)[:10],
+            "all_blocked_picks": sorted(pset),
+            "unblocks_ready_count": len(rset),
+            "blocked_ready": sorted(rset)[:10],
+            "labels": lbls,
+            "assignees": [a["login"] for a in (it.get("assignees") or [])],
+            "notes": notes_map.get(r, []),
+            "open_sub_issues": subs_info,
+        })
+    return results
+
+
+def collect_repo_state(ceo_issue: dict, is_public: bool, flows: dict) -> dict:
+    body = ceo_issue.get("body") or ""
+    telemetry = parse_telemetry_json(body)
+    issues = fetch_open_issues(is_public)
+    prs = fetch_open_prs()
+    runs_info = fetch_active_runs()
+    by_num = {it["number"]: it for it in issues}
+
+    pr_busy_issues: set[int] = set()
+    any_pr_issues: set[int] = set()
+    pr_by_issue: dict[int, int] = {}
+    open_agent_prs = 0
+    stuck_pr_candidates: list[tuple[int, int | None]] = []
+    for p in prs:
+        head = (p.get("head") or {}).get("ref") or ""
+        head_repo = ((p.get("head") or {}).get("repo") or {}).get("full_name") or ""
+        if is_public and head_repo and head_repo != REPO:
+            continue
+        plbls = label_set(p)
+        m_any = re.search(r"\bissue-(\d+)\b", head)
+        if m_any:
+            any_pr_issues.add(int(m_any.group(1)))
+        m = re.match(r"^(?:agent|peer)/issue-(\d+)\b", head)
+        linked = int(m.group(1)) if m else None
+        if linked:
+            pr_busy_issues.add(linked)
+            pr_by_issue.setdefault(linked, int(p["number"]))
+        if head.startswith("agent/") and not p.get("draft"):
+            if "status:stuck" in plbls:
+                stuck_pr_candidates.append((p["number"], linked))
+            else:
+                open_agent_prs += 1
+
+    stuck_agent_prs = []
+    if stuck_pr_candidates:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            stuck_agent_prs = list(ex.map(lambda pair: inspect_stuck_pr(pair[0], pair[1], by_num, is_public=is_public), stuck_pr_candidates[:15]))
+
+    unblocked_pick = []
+    blocked_pick = []
+    actionable_ready = []
+    blocked_ready = []
+    stale_claimed = []
+    stalled_triage = []
+    done_parents = []
+    legacy_parked_no_human = []
+    unlabeled_leaf = []
+    assigned_no_human = []
+    unpicked_p0 = []
+    needs_human_count = 0
+    unruled_language_count = 0
+    stage_counts: dict[str, int] = collections.Counter()
+
+    busy_issues = pr_busy_issues | runs_info["agent_busy_issues"]
+    triage_runs_active = int((runs_info.get("by_workflow") or {}).get("status-triage.yml", 0))
+    now_s = time.time()
+
+    for it in issues:
+        n = it["number"]
+        lbls = label_set(it)
+        deps = it.get("issue_dependencies_summary") or {}
+        blocked_cnt = int(deps.get("blocked_by") or 0)
+        subs = it.get("sub_issues_summary") or {}
+        sub_tot = int(subs.get("total") or 0)
+        sub_done = int(subs.get("completed") or 0)
+        assignees = [a["login"] for a in (it.get("assignees") or [])]
+
+        if "needs:human" in lbls:
+            needs_human_count += 1
+        elif assignees:
+            assigned_no_human.append(it)
+
+        if is_unruled_language(lbls):
+            unruled_language_count += 1
+
+        if "status:pick" in lbls:
+            stage_counts["status:pick"] += 1
+        elif "status:ready" in lbls:
+            stage_counts["status:ready"] += 1
+        elif "status:plan" in lbls:
+            stage_counts["status:plan"] += 1
+        elif "status:triage" in lbls:
+            stage_counts["status:triage"] += 1
+        elif "needs:judge" in lbls:
+            stage_counts["needs:judge"] += 1
+        elif "needs:cto" in lbls:
+            stage_counts["needs:cto"] += 1
+        elif "status:parked" in lbls:
+            stage_counts["status:parked"] += 1
+        elif "status:split" in lbls:
+            stage_counts["status:split"] += 1
+        else:
+            stage_counts["unlabeled/other"] += 1
+
+        if "status:claimed" in lbls and "status:pick" not in lbls and n not in busy_issues:
+            stale_claimed.append(it)
+
+        if (
+            "status:triage" in lbls
+            and bool(flows.get("triage", True))
+            and triage_runs_active == 0
+            and "needs:human" not in lbls
+            and "needs-human" not in lbls
+            and not is_unruled_language(lbls)
+            and not has_peer_label(lbls)
+            and not (lbls & ({"other-repo", "status:releasing", "status:bundled"} | PROTECTED_LABELS))
+            and not (sub_tot > 0 and sub_done < sub_tot)
+            and n not in busy_issues
+            and n not in any_pr_issues
+        ):
+            upd_ts = _parse_iso_ts(it.get("updated_at"))
+            if upd_ts > 0 and (now_s - upd_ts) >= STALLED_TRIAGE_MIN * 60:
+                stalled_triage.append(it)
+
+        if sub_tot > 0 and sub_done == sub_tot and "needs:human" not in lbls and "status:triage" not in lbls and "status:pick" not in lbls and not is_unruled_language(lbls):
+            done_parents.append(it)
+
+        if "status:pick" in lbls:
+            if blocked_cnt > 0:
+                blocked_pick.append(it)
+            elif (
+                n not in busy_issues
+                and not assignees
+                and not (lbls & PICK_EXCLUDED)
+                and not has_peer_label(lbls)
+                and not is_unruled_language(lbls)
+                and not (sub_tot > 0 and sub_done < sub_tot)
+            ):
+                unblocked_pick.append(it)
+        else:
+            if (
+                bool(lbls & P0_LABELS)
+                and "needs:human" not in lbls
+                and not is_unruled_language(lbls)
+                and blocked_cnt == 0
+                and not (lbls & {"status:triage", "status:plan", "status:reject", "needs:judge", "needs:cto"})
+            ):
+                unpicked_p0.append(it)
+
+        if (
+            "status:ready" in lbls
+            and "status:pick" not in lbls
+            and not assignees
+            and not (lbls & ({"epic", "status:parked", "status:reject", "status:triage", "status:plan", "status:bundled", "needs:human", "needs:judge", "needs:cto", "other-repo", "status:releasing"} | PROTECTED_LABELS))
+            and not has_peer_label(lbls)
+            and not is_unruled_language(lbls)
+            and not (sub_tot > 0 and sub_done < sub_tot)
+        ):
+            if blocked_cnt == 0:
+                actionable_ready.append(it)
+            else:
+                blocked_ready.append(it)
+
+        if (
+            "needs:human" not in lbls
+            and not is_unruled_language(lbls)
+            and not (lbls & ({"status:pick", "status:ready", "status:reject", "status:triage", "status:plan", "needs:judge", "needs:cto", "other-repo", "status:releasing", "status:bundled"} | PROTECTED_LABELS))
+            and not has_peer_label(lbls)
+            and not (sub_tot > 0 and sub_done < sub_tot)
+            and not ("epic" in lbls and sub_tot == 0)
+        ):
+            if "status:parked" in lbls:
+                legacy_parked_no_human.append(it)
+            elif not it.get("assignees") and not any(lb.startswith(("status:", "needs:")) for lb in lbls):
+                unlabeled_leaf.append(it)
+
+    actionable_ready.sort(key=prio_key)
+    blocked_ready.sort(key=prio_key)
+    stalled_triage.sort(key=prio_key)
+    legacy_parked_no_human.sort(key=prio_key)
+    unlabeled_leaf.sort(key=prio_key)
+    done_parents.sort(key=prio_key)
+
+    graph_cache = GraphCache(by_num, is_public)
+    special_roots = [it for it in issues if SPECIAL_LABEL in label_set(it)]
+    special_epics, special_issue_nums = trace_special_epics(special_roots, by_num, busy_issues, graph_cache)
+    special_actionable = len({n for t in special_epics for n in t["actionable_nums"]})
+
+    metrics = {
+        "total_open_issues": len(issues),
+        "unblocked_pick": len(unblocked_pick),
+        "blocked_pick": len(blocked_pick),
+        "actionable_ready": len(actionable_ready),
+        "blocked_ready": len(blocked_ready),
+        "open_agent_prs": open_agent_prs,
+        "stuck_agent_prs": len(stuck_agent_prs),
+        "stale_claimed": len(stale_claimed),
+        "stalled_triage": len(stalled_triage),
+        "done_parents": len(done_parents),
+        "legacy_parked_no_human": len(legacy_parked_no_human),
+        "unlabeled_leaf": len(unlabeled_leaf),
+        "assigned_no_human": len(assigned_no_human),
+        "unpicked_p0": len(unpicked_p0),
+        "special_epics": len(special_epics),
+        "special_actionable": special_actionable,
+        "needs_human": needs_human_count,
+        "unruled_language": unruled_language_count,
+        "active_triage_labels": stage_counts.get("status:triage", 0),
+        "active_runs_by_workflow": runs_info["by_workflow"],
+        "stage_counts": dict(stage_counts),
+    }
+
+    return {
+        "is_public": is_public,
+        "timer_triggered": is_timer_issue(body),
+        "force": is_force_issue(body),
+        "flows": flows,
+        "telemetry": telemetry,
+        "metrics": metrics,
+        "by_num": by_num,
+        "busy_issues": busy_issues,
+        "pr_by_issue": pr_by_issue,
+        "graph_cache": graph_cache,
+        "special_epics": special_epics,
+        "special_issue_nums": special_issue_nums,
+        "stuck_agent_prs": stuck_agent_prs,
+        "unblocked_pick": unblocked_pick,
+        "blocked_pick": blocked_pick,
+        "actionable_ready": actionable_ready,
+        "blocked_ready": blocked_ready,
+        "stale_claimed": stale_claimed,
+        "stalled_triage": stalled_triage,
+        "done_parents": done_parents,
+        "audited_done_parents": set(),
+        "legacy_parked_no_human": legacy_parked_no_human,
+        "unlabeled_leaf": unlabeled_leaf,
+        "assigned_no_human": assigned_no_human,
+        "unpicked_p0": unpicked_p0,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Prompt Builder
+# ---------------------------------------------------------------------------
+
+def fmt_issue_line(it: dict, *, audited_done_parents: set[int] | None = None) -> str:
+    lbls = sorted(lb for lb in label_set(it) if lb.startswith(("status:", "needs:", "priority:", "remediate:", "language")) or lb in ("kernel", "special", "regression", "peer:candidate"))
+    deps = it.get("issue_dependencies_summary") or {}
+    unb = int(deps.get("blocking") or 0)
+    asg = [a["login"] for a in (it.get("assignees") or [])]
+    extra = []
+    if unb > 0:
+        extra.append(f"unblocks:{unb}")
+    if audited_done_parents and it["number"] in audited_done_parents:
+        extra.append("audited-parent-ready")
+    if asg:
+        extra.append(f"assigned:{','.join(asg)}")
+    ex_s = f" ({', '.join(extra)})" if extra else ""
+    return f"- #{it['number']} [{', '.join(lbls) or 'unlabeled'}]{ex_s}: {(it.get('title') or '')[:95]}"
+
+
+def build_board_prompt(
+    ceo_issue: dict,
+    state: dict,
+    root_blockers: list[dict],
+    sha_main: str,
+    human_blocked_picks: list[dict] | None = None,
+) -> str:
+    m = state["metrics"]
+    by_num = state["by_num"]
+    gcache: GraphCache | None = state.get("graph_cache")
+    pr_by_issue: dict[int, int] = state.get("pr_by_issue") or {}
+    audited_done_parents: set[int] = state.get("audited_done_parents") or set()
+    pick_headroom = max(0, PICK_WATERMARK - m["unblocked_pick"])
+    triage_headroom = max(0, min(MAX_TRIAGE_PER_CYCLE, MAX_ACTIVE_TRIAGE_TOTAL - m["active_triage_labels"]))
+
+    special_lines = []
+    for tree in (state.get("special_epics") or []):
+        subs = tree.get("sub_issues_summary") or {}
+        sub_tot = int(subs.get("total") or 0)
+        sub_done = int(subs.get("completed") or 0)
+        trunc = " (truncated)" if tree.get("truncated") else ""
+        special_lines.append(
+            f"### Epic #{tree['epic']} ({sub_done}/{sub_tot} direct sub-issues closed, "
+            f"{len(tree['actionable_nums'])} actionable){trunc}: {tree['title']}"
+        )
+        cls_order = {
+            "ready_unblocked": 0,
+            "pick_needs_p1": 1,
+            "done_parent": 2,
+            "stale_claimed": 3,
+            "assigned_no_human": 4,
+            "parked_actionable": 5,
+            "unlabeled_actionable": 6,
+            "in_flight": 7,
+            "pick_p1": 8,
+            "blocked": 9,
+            "parent_open": 10,
+            "hands_off": 11,
+            "epic_empty": 12,
+            "other": 13,
+        }
+        sorted_nodes = sorted(
+            tree["nodes"],
+            key=lambda nd: (cls_order.get(nd["cls"], 99), 0 if nd["role"] == "blocker" else 1, nd["number"]),
+        )
+        for nd in sorted_nodes[:45]:
+            num = nd["number"]
+            if num == tree["epic"] and nd["cls"] == "parent_open":
+                continue
+            it = (gcache.nodes.get(num) if gcache else None) or by_num.get(num) or {"number": num, "title": "", "labels": []}
+            lbls = sorted(
+                lb for lb in label_set(it)
+                if lb.startswith(("status:", "needs:", "priority:", "remediate:", "language"))
+                or lb in ("kernel", "epic", "regression")
+            )
+            extras = [f"role={nd['role']}", f"state={nd['cls']}"]
+            if num in pr_by_issue:
+                extras.append(f"PR #{pr_by_issue[num]}")
+            if nd["blocked_by"]:
+                extras.append("blocked_by=" + ",".join(f"#{b}" for b in nd["blocked_by"][:5]))
+            asg = [a["login"] for a in (it.get("assignees") or [])]
+            if asg:
+                extras.append(f"assigned={','.join(asg)}")
+            unb = int((it.get("issue_dependencies_summary") or {}).get("blocking") or 0)
+            if unb > 0:
+                extras.append(f"unblocks={unb}")
+            special_lines.append(
+                f"- #{num} [{', '.join(lbls) or 'unlabeled'}] ({'; '.join(extras)}): {(it.get('title') or '')[:90]}"
+            )
+            for note in nd.get("notes") or []:
+                special_lines.append(f"    note: {note}")
+
+    stuck_lines = []
+    for p in state["stuck_agent_prs"]:
+        age_s = f" age={p.get('age_hours', 0.0)}h/upd={p.get('updated_hours', 0.0)}h" if p.get("age_hours") or p.get("updated_hours") else ""
+        stuck_lines.append(
+            f"- PR #{p['number']} (`{p['head']}`) draft={p['is_draft']} mergeable={p['mergeable']}/{p['merge_state']}{age_s} "
+            f"labels={p['pr_labels']} checks={p['checks']} linked=#{p['linked_issue']}({p['linked_state']}, {p['linked_labels']}): {p['title'][:85]}"
+        )
+        for note in p.get("notes") or []:
+            stuck_lines.append(f"    note: {note}")
+
+    blocker_lines = []
+    for rb in root_blockers[:25]:
+        asg = f" assigned={rb['assignees']}" if rb["assignees"] else ""
+        unb_parts = []
+        if rb.get("unblocks_pick_count", 0) > 0:
+            unb_parts.append(f"{rb['unblocks_pick_count']} pick(s): {rb['blocked_picks']}")
+        if rb.get("unblocks_ready_count", 0) > 0:
+            unb_parts.append(f"{rb['unblocks_ready_count']} ready: {rb.get('blocked_ready', [])}")
+        unb_str = "; ".join(unb_parts) or "0"
+        blocker_lines.append(
+            f"- #{rb['number']} (unblocks {unb_str}) "
+            f"[{', '.join(rb['labels']) or 'unlabeled'}]{asg}: {rb['title']}"
+        )
+        for note in rb["notes"]:
+            blocker_lines.append(f"    note: {note}")
+        for sub in rb["open_sub_issues"][:5]:
+            sasg = f" assigned={sub['assignees']}" if sub["assignees"] else ""
+            blocker_lines.append(
+                f"    sub-issue #{sub['number']} [{', '.join(sub['labels']) or 'unlabeled'}]{sasg}: {sub['title']}"
+            )
+            for sn in sub["notes"]:
+                blocker_lines.append(f"      note: {sn}")
+
+    human_blocked_lines = []
+    for hb in (human_blocked_picks or [])[:25]:
+        roots_s = ", ".join(f"#{r}" for r in hb.get("human_roots") or [])
+        human_blocked_lines.append(
+            f"- #{hb['number']} [{', '.join(hb['labels'])}] (blocked solely on operator-held {roots_s}): {hb['title']}"
+        )
+
+    body_excerpt = (ceo_issue.get("body") or "")[:6000]
+
+    return f"""You are the **CEO** for `{REPO}` (checked out read-only at `main` `{sha_main}`).
+Your job is **proactive repo-wide process orchestration** — you NEVER write code or implement fixes yourself; instead, you **fix the process**: unblocking dependency chains, relabeling, unassigning non-human owners, posting concise coordination comments, promoting ready work, demoting human-blocked non-P0/P1 picks, re-triggering stalled workflows, closing verified duplicates/obsolete issues, reopening falsely closed dependencies when CTO/compaction evidence proves they never landed, wiring missing `blocked_by` edges, and resolving stuck `agent/*` PRs.
+
+# Bias Toward Process Action (Never Just Complain)
+- **Fix process problems directly using your structured ops instead of writing complaints about them.** Do NOT note a solvable process problem in `diagnosis` or `next_focus` (a stuck `agent/*` PR, a stalled `status:triage` issue, an already-audited parent, a falsely closed prerequisite cited by a CTO/compaction note, a duplicate follow-up, a stale claim, an unassigned/misrouted blocker, or a non-P0/P1 pick permanently blocked behind `needs:human`) and leave it untouched.
+- If a hard guardrail prevents acting (e.g., `needs:human` or unruled `language`), name the exact 1–5 root blocker issue numbers in `diagnosis` so the operator immediately sees which decisions unlock the largest fan-out.
+- **Stop parent-audit ping-pong:** Issues in Section 5 tagged `(audited-parent-ready)` already had `status-triage` verify after their children closed that remaining work still exists on `main`. **NEVER send `(audited-parent-ready)` issues back to `status:triage`** — promote them to `status:pick` (or route to `status:plan` if they need a fresh split). Only send *unaudited* parents in Section 4 (`Open parents with 100% closed sub-issues`) to `status:triage` (or close them via `close_ops` if notes prove 100% of acceptance criteria landed).
+
+# Hub Orchestration Mechanics (Live Architecture)
+1. **Event-driven label workflows (GitHub Actions on studios):**
+   - `status:triage` -> `faber-triage-01..08` (8 lanes): verifies premise on `main`, closes obsolete/done issues, routes to `status:ready`, `status:plan`, `needs:judge`, `needs:cto`, `language`, or `status:parked` + `needs:human`.
+   - `status:plan` -> `faber-plan-01..04` (4 lanes): single-pass spec clarification (`<!-- plan -->`) -> `status:ready`.
+   - `needs:judge` -> `faber-lang-review-01..02` (2 lanes, shared with CTO): T0 Sol binding adjudication on closed failed PRs (review/idiom/static-gates/HW-verify disagreements) -> `status:ready` or `status:parked` + `needs:human`.
+   - `needs:cto` -> `faber-lang-review-01..02` (2 lanes, shared with Judge): binding technical decision on agent no-ops, technical deadlocks, `MAX_PARTS`, or architecture conflicts -> `ready`/`plan`/`close`/`needs-human`/`blocked`.
+   - `status:ready` + (`status:auto` or `priority:p0`/`priority:p1`) -> `status-ready.yml` (deterministic, zero LLM): immediately promotes eligible unassigned issues to `status:pick`.
+   - `status:pick` -> `hub-status-pick.timer` (every 2m, cap `PR_BACKLOG_MAX = {PR_BACKLOG_MAX}` open agent PRs): skips assigned, blocked (`blocked_by > 0`), `status:claimed`, `peer:*`, and unruled `language`. Priority order: `priority:p0` -> `priority:p1` -> `unblocks` (highest fan-out) -> `language:ruled` -> `priority:p2` -> recent -> `priority:p3`/emitter. Adds `agent:<chosen>` + `status:claimed` -> `status-claimed.yml` (`faber-agent-01..20`, 20 lanes).
+   - Open PRs -> `reconciler` merges green PRs, retries failures (up to 3 rounds), or closes + bounces to `status:triage` + `status:auto`. Any `agent/issue-N` PR open >10m whose issue `N` is closed or not in `status:pick` gets labeled `status:stuck`.
+   - **`special` epic focus marker:** The operator places `special` on an epic to signal top-priority focus across its entire subtree (descendants + open blockers). `special` is strictly an operator marker on the epic — **NEVER** add `special` to child issues and **NEVER** remove `special` from an open epic. Instead, apply `priority:p1` to actionable children/blockers under a `special` epic when promoting or triaging them so the downstream pipeline prioritizes them.
+2. **Hard Boundaries (enforced by Python executor):**
+   - **NEVER touch `needs:human` issues** (that queue belongs exclusively to the operator).
+   - **NEVER add `language:ruled`**, remove `language`, or push unruled `language` issues into automated lanes.
+   - **NEVER add or remove `special`** (operator-only epic marker).
+   - **NEVER touch human PRs** — `pr_ops` may ONLY act on `status:stuck` `agent/*` PRs:
+     - `merge`: squash-merge all-green `MERGEABLE`/`CLEAN` orphaned PRs whose linked issue is already closed and that have no `needs:cuda`/`needs:metal` gate (unless superseded by another merged PR).
+     - `close`: close obsolete, superseded, conflicting, or repeatedly failing `status:stuck` `agent/*` PRs whose linked issue is already closed or no longer in `status:pick` (e.g., already back in `status:triage`/`status:plan`/`status:ready`/`status:parked`, or sitting stuck >2h with failing checks/conflicts); include a clear explanation comment so the branch remains recoverable if needed.
+   - **Re-triggering stalled `status:triage`:** To re-fire the `issues: [labeled]` webhook on a stalled `status:triage` issue (no active triage run, >{STALLED_TRIAGE_MIN}m idle), emit a `label_op` with `remove: ["status:triage"], add: ["status:triage"]` (does not consume net triage queue headroom).
+   - **Demoting human-blocked non-P0/P1 picks:** For non-`priority:p0`/non-`priority:p1` `status:pick` issues whose root blockers are all `needs:human` or unruled `language`, demote back to `status:ready` (`remove: ["status:pick", "status:auto"], add: ["status:ready"]`) with a brief comment naming the blocker; NEVER demote `priority:p0`/`priority:p1` blocked picks (because `status-ready.yml` would immediately re-promote them).
+   - **Unassigning:** any open issue assigned to `ianzepp` WITHOUT `needs:human` may be unassigned so lanes can work it.
+   - **Per-cycle pacing caps:**
+     - `status:pick` direct promotions headroom this cycle: **{pick_headroom}** (target watermark: `{PICK_WATERMARK}` unblocked `status:pick`). Issues inside an open `special` epic tree have a separate promotion budget of up to **{MAX_SPECIAL_PICK_PER_CYCLE}** per cycle even if general headroom is `0`.
+     - `status:triage` additions headroom this cycle: **{triage_headroom}** (keep `faber-triage-01..08` fed without flooding >{MAX_ACTIVE_TRIAGE_TOTAL} queued; `special` epic items have +{MAX_SPECIAL_TRIAGE_OVERFLOW} overflow).
+     - Combined `needs:judge` + `needs:cto` additions cap: **{MAX_JUDGE_CTO_PER_CYCLE}** (2 shared lanes).
+     - `status:plan` cap: **{MAX_PLAN_PER_CYCLE}**. `create_issue_ops` cap: **{MAX_CREATES_PER_CYCLE}**. `close_ops` cap: **{MAX_CLOSES_PER_CYCLE}**.
+   - **No-op / Fail-fast:** If after reading the board you conclude nothing actually needs intervention right now (e.g., lanes are already busy with plenty of work in flight and no bottlenecks to clear), return `decision: "noop"` with a clear `noop_reason` and empty action lists.
+
+# CEO Trigger Issue (#{ISSUE}) & Hub Telemetry
+{body_excerpt}
+
+# Live Repo Snapshot (`{REPO}`)
+- Total open issues: **{m['total_open_issues']}** | Stage counts: `{json.dumps(m['stage_counts'], sort_keys=True)}`
+- `status:pick`: **{m['unblocked_pick']} unblocked** (watermark {PICK_WATERMARK}) / **{m['blocked_pick']} blocked**
+- Special epics: **{m.get('special_epics', 0)}** open (**{m.get('special_actionable', 0)}** actionable tree items)
+- Open `agent/*` PRs: **{m['open_agent_prs']}** / {PR_BACKLOG_MAX} | `status:stuck` agent PRs: **{m['stuck_agent_prs']}**
+- Active workflow runs: `{json.dumps(m['active_runs_by_workflow'], sort_keys=True)}`
+- Actionable `status:ready`: **{m['actionable_ready']}** (blocked `status:ready`: **{m.get('blocked_ready', 0)}**) | Unpicked `priority:p0`: **{m['unpicked_p0']}**
+- Hygiene pools: stale `status:claimed`={m['stale_claimed']}, stalled `status:triage`={m.get('stalled_triage', 0)}, unaudited 100%-done parents={m['done_parents']}, assigned-without-`needs:human`={m['assigned_no_human']}, human-blocked non-P0/P1 picks={len(human_blocked_lines)}
+- Backlog pools: legacy `status:parked` (no `needs:human`)={m['legacy_parked_no_human']}, unlabeled leaf={m['unlabeled_leaf']}
+- Operator queues (hands off): `needs:human`={m['needs_human']}, unruled `language`={m['unruled_language']}
+
+## 0. Special Epics (Operator Focus — {m.get('special_epics', 0)} open, {m.get('special_actionable', 0)} actionable)
+{chr(10).join(special_lines) or '(none)'}
+
+## 1. Stuck `agent/*` PRs ({len(stuck_lines)})
+{chr(10).join(stuck_lines) or '(none)'}
+
+## 2. Root Blockers of Blocked `status:pick` / `status:ready` Issues ({len(root_blockers)} roots)
+{chr(10).join(blocker_lines) or '(none)'}
+
+## 3. Unpicked `priority:p0` ({len(state['unpicked_p0'])})
+{chr(10).join(fmt_issue_line(it) for it in state['unpicked_p0'][:15]) or '(none)'}
+
+## 4. Hygiene Candidates
+- **Stale `status:claimed` (not in `status:pick`, no active run/PR, {len(state['stale_claimed'])}):**
+{chr(10).join(fmt_issue_line(it) for it in state['stale_claimed'][:20]) or '  (none)'}
+- **Stalled `status:triage` (0 active triage runs, >{STALLED_TRIAGE_MIN}m idle — re-trigger via remove+add `status:triage`, {len(state.get('stalled_triage') or [])}):**
+{chr(10).join(fmt_issue_line(it) for it in (state.get('stalled_triage') or [])[:20]) or '  (none)'}
+- **Unaudited open parents with 100% closed sub-issues ({len(state['done_parents'])}):**
+{chr(10).join(fmt_issue_line(it) for it in state['done_parents'][:20]) or '  (none)'}
+- **Assigned without `needs:human` ({len(state['assigned_no_human'])}):**
+{chr(10).join(fmt_issue_line(it) for it in state['assigned_no_human'][:20]) or '  (none)'}
+- **Non-P0/P1 `status:pick` blocked solely on `needs:human`/unruled `language` (demote to `status:ready`, {len(human_blocked_lines)}):**
+{chr(10).join(human_blocked_lines) or '  (none)'}
+
+## 5. Top Actionable `status:ready` ({len(state['actionable_ready'])} total, showing top 50)
+{chr(10).join(fmt_issue_line(it, audited_done_parents=audited_done_parents) for it in state['actionable_ready'][:50]) or '(none)'}
+
+## 6. Untriaged Backlog Pools (candidates for paced `status:triage`, WITHOUT `status:auto`)
+- **Legacy `status:parked` without `needs:human` ({len(state['legacy_parked_no_human'])} total, top 25):**
+{chr(10).join(fmt_issue_line(it) for it in state['legacy_parked_no_human'][:25]) or '  (none)'}
+- **Unlabeled leaf issues ({len(state['unlabeled_leaf'])} total, top 25):**
+{chr(10).join(fmt_issue_line(it) for it in state['unlabeled_leaf'][:25]) or '  (none)'}
+
+# Action Strategy (Priority Order)
+0. **Shepherd `special` epics FIRST:** For every open `special` epic, check its open descendants and open blockers. Promote unblocked `status:ready` leaves (including `(audited-parent-ready)`) to `status:pick` + `priority:p1` (removing `status:ready`/`status:auto`), add `priority:p1` to unblocked `status:pick` leaves lacking `priority:p0`/`priority:p1`, route stuck/parked/unlabeled unblocked leaves or root blockers to `status:triage`/`status:plan`/`needs:cto`/`needs:judge` (with `status:auto` + `priority:p1` so cleared work enters `status:pick` right away), use `reopen_ops` if notes/CTO rulings/compaction hints prove a prerequisite was falsely closed without landing on `main`, and verify/close 100%-done sub-parents/epics. Never add `special` to children.
+1. **Resolve every stuck `agent/*` PR (`pr_ops`):** Do not leave stuck PRs rotting across cycles. Squash-merge all-green `MERGEABLE`/`CLEAN` orphaned PRs whose linked issue closed (unless superseded); close conflicting, failing, obsolete, or superseded stuck PRs whose linked issue is closed or no longer in `status:pick` (and fix any broken labels on the linked issue if still open).
+2. **Unblock stranded `status:pick` and `status:ready` chains:** Route non-human root blockers (or open sub-issues of `status:split` roots) using `status:auto` + the right stage (`needs:judge` for failed PR review/idiom/static-gates/HW disputes, `needs:cto` for agent no-op/technical deadlocks/`MAX_PARTS`, `status:plan` for missing PR / unclear spec; `reopen_ops` for falsely closed dependencies; `wire_blocked_by_ops` for missing dependency edges; `close_ops` for verified duplicates/obsolete issues). Demote non-P0/P1 `status:pick` issues blocked solely on `needs:human`/unruled `language` back to `status:ready`.
+3. **Clean mechanical hygiene:** Strip stale `status:claimed`, re-trigger stalled `status:triage` issues (`remove: ["status:triage"], add: ["status:triage"]`), unassign non-`needs:human` issues, and send only *unaudited* 100%-done parents (Section 4) to `status:triage` (never re-triage `(audited-parent-ready)` issues from Section 5).
+4. **Top up `status:pick` up to watermark ({PICK_WATERMARK}):** Promote highest-leverage `actionable_ready` items — including `(audited-parent-ready)` items whose remaining work was confirmed by triage (`priority:p0`/`priority:p1`/highest `unblocks`/`language:ruled`/`priority:p2`) — by adding `status:pick` and removing `status:ready`/`status:auto` (stay within headroom `{pick_headroom}`).
+5. **Keep `faber-triage` steadily draining intake & backlog:** Send a paced batch (up to headroom `{triage_headroom}`) of suitable legacy `status:parked` (no `needs:human`) and unassigned unlabeled leaf issues to `status:triage` (WITHOUT `status:auto`, removing `status:parked` if present); route clear language-design questions to `language`, close obvious duplicates via `close_ops`, and route operator-only notes to `status:parked` + `needs:human` so they don't keep waking intake.
+
+Return ONLY valid JSON matching the required schema.
+"""
+
+
+# ---------------------------------------------------------------------------
+# Guardrail-Enforced Action Executor
+# ---------------------------------------------------------------------------
+
+def _is_pr_all_green(
+    pr_info: dict,
+    pr_comments: list[dict] | None = None,
+    linked_issue: dict | None = None,
+) -> tuple[bool, str]:
+    if pr_info.get("state") != "OPEN":
+        return False, f"PR is {pr_info.get('state')}"
+    if pr_info.get("isDraft"):
+        return False, "PR is draft"
+    if pr_info.get("isCrossRepository"):
+        return False, "PR is from a fork (cross-repository)"
+    head = pr_info.get("headRefName") or ""
+    m_head = re.match(r"^agent/issue-(\d+)$", head)
+    if not m_head:
+        return False, f"head branch `{head}` is not `agent/issue-N`"
+    if not isinstance(linked_issue, dict) or linked_issue.get("state") != "closed":
+        st = (linked_issue or {}).get("state") or "missing"
+        return False, f"linked issue #{m_head.group(1)} is not closed (`{st}`)"
+    head_sha = pr_info.get("headRefOid") or ""
+    if not head_sha:
+        return False, "missing headRefOid"
+    lbls = {lb["name"] for lb in (pr_info.get("labels") or [])}
+    if "status:stuck" not in lbls:
+        return False, "PR is not labeled `status:stuck`"
+    hw_labels = sorted(lbls & HW_GATE_LABELS)
+    if hw_labels:
+        return False, f"PR still gated on hardware verification labels {hw_labels}"
+    fail_marker = f"<!-- hw-verify-fail sha:{head_sha[:12]}"
+    for c in (pr_comments or []):
+        if is_trusted(c) and fail_marker in (c.get("body") or ""):
+            return False, f"PR has trusted `{fail_marker}` comment for head SHA"
+    if pr_info.get("mergeable") != "MERGEABLE" or pr_info.get("mergeStateStatus") != "CLEAN":
+        return False, f"mergeable={pr_info.get('mergeable')}/{pr_info.get('mergeStateStatus')}"
+    checks = pr_info.get("statusCheckRollup") or []
+    if not checks:
+        return False, "no status checks present"
+    ok_checkrun = {"SUCCESS", "NEUTRAL", "SKIPPED"}
+    has_success = False
+    for c in checks:
+        tname = c.get("__typename") or ""
+        if tname == "StatusContext" or ("state" in c and "conclusion" not in c):
+            st = (c.get("state") or "").upper()
+            ctx = c.get("context") or c.get("name") or "status"
+            if st != "SUCCESS":
+                return False, f"status `{ctx}` is {st or 'UNKNOWN'}"
+            has_success = True
+        else:
+            st = (c.get("status") or "").upper()
+            concl = (c.get("conclusion") or "").upper()
+            cname = c.get("name") or "check"
+            if st and st != "COMPLETED":
+                return False, f"check `{cname}` is {st}"
+            if concl not in ok_checkrun:
+                return False, f"check `{cname}` concluded {concl or 'UNKNOWN'}"
+            if concl == "SUCCESS":
+                has_success = True
+    if not has_success:
+        return False, "no SUCCESS check run"
+    return True, "all checks green and CLEAN"
+
+
+def execute_plan(plan: dict, state: dict, *, dry_run: bool = False) -> tuple[list[str], list[str]]:
+    """Validate and execute the CEO's structured action plan with hard guardrails.
+    Returns (executed_lines, rejected_lines)."""
+    executed: list[str] = []
+    rejected: list[str] = []
+    if plan.get("decision") == "noop":
+        return executed, rejected
+
+    is_public = bool(state.get("is_public", False))
+    by_num: dict[int, dict] = state["by_num"]
+    busy_issues: set[int] = state.get("busy_issues") or set()
+    special_issue_nums: set[int] = state.get("special_issue_nums") or set()
+    audited_done_parents: set[int] = set(state.get("audited_done_parents") or ())
+    stalled_triage_nums: set[int] = {it["number"] for it in (state.get("stalled_triage") or [])}
+    pick_headroom = max(0, PICK_WATERMARK - state["metrics"]["unblocked_pick"])
+    triage_headroom = max(0, min(MAX_TRIAGE_PER_CYCLE, MAX_ACTIVE_TRIAGE_TOTAL - state["metrics"]["active_triage_labels"]))
+
+    used = {
+        "total": 0,
+        "triage": 0,
+        "triage_retrigger": 0,
+        "special_triage": 0,
+        "plan": 0,
+        "judge_cto": 0,
+        "pick_promote": 0,
+        "special_pick_promote": 0,
+        "create": 0,
+        "close": 0,
+    }
+
+    def check_total(tag: str) -> bool:
+        if used["total"] >= MAX_TOTAL_ACTIONS:
+            rejected.append(f"{tag}: skipped (hit MAX_TOTAL_ACTIONS={MAX_TOTAL_ACTIONS})")
+            return False
+        return True
+
+    def fetch_target(num: int) -> dict | None:
+        if num == ISSUE or num <= 0:
+            return None
+        it = by_num.get(num)
+        if it is None and not dry_run:
+            it = gh_json("api", f"repos/{REPO}/issues/{num}", check=False)
+            if isinstance(it, dict) and is_public and not is_trusted(it):
+                return None
+        return it
+
+    def check_caps_for_add(
+        tag: str,
+        add_l: list[str],
+        existing: set[str],
+        it: dict | None = None,
+        rem_l: list[str] | None = None,
+        *,
+        issue_num: int | None = None,
+        is_reopen: bool = False,
+    ) -> str | None:
+        add_s = set(add_l)
+        rem_s = set(rem_l or ())
+        after = (existing - rem_s) | add_s
+        is_special_item = issue_num is not None and issue_num in special_issue_nums
+        if "language:ruled" in add_s:
+            return "CEO cannot grant `language:ruled`"
+        if SPECIAL_LABEL in add_s:
+            return "CEO cannot add `special` (operator-only epic marker); apply `priority:p1` to actionable children instead"
+        if add_s & PROTECTED_LABELS:
+            return "cannot add protected CEO labels"
+        if is_unruled_language(after) and (add_s & (TRIGGER_LABELS | {"status:auto"})):
+            return "unruled `language` gate"
+        is_triage_retrigger = (
+            not is_reopen
+            and "status:triage" in add_s
+            and "status:triage" in rem_s
+            and "status:triage" in existing
+            and issue_num is not None
+            and issue_num in stalled_triage_nums
+        )
+        if "status:triage" in add_s:
+            if not is_reopen and issue_num is not None and issue_num in audited_done_parents and "status:ready" in existing:
+                return "already audited by triage after children closed (`audited-parent-ready`); promote to `status:pick` or route to `status:plan` instead of re-triaging"
+            if is_triage_retrigger:
+                if used["triage_retrigger"] >= MAX_TRIAGE_PER_CYCLE:
+                    return f"triage re-trigger cap reached ({MAX_TRIAGE_PER_CYCLE})"
+            elif used["triage"] >= triage_headroom:
+                if not (is_special_item and used["special_triage"] < MAX_SPECIAL_TRIAGE_OVERFLOW):
+                    return f"triage cap reached ({triage_headroom})"
+        if "status:plan" in add_s and used["plan"] >= MAX_PLAN_PER_CYCLE:
+            return f"plan cap reached ({MAX_PLAN_PER_CYCLE})"
+        if (add_s & {"needs:judge", "needs:cto"}) and used["judge_cto"] >= MAX_JUDGE_CTO_PER_CYCLE:
+            return f"judge/cto cap reached ({MAX_JUDGE_CTO_PER_CYCLE})"
+        # Promoting to status:pick directly OR via resulting status:ready + (status:auto | priority:p0/p1) counts against pick_headroom.
+        # Guard against demoting a priority:p0/p1/status:auto pick to status:ready (status-ready.yml would immediately re-promote it).
+        auto_prom_set = {"status:auto", "priority:p0", "priority:p1"}
+        is_pick_demotion = (
+            not is_reopen
+            and "status:pick" in existing
+            and "status:pick" in rem_s
+            and "status:ready" in add_s
+            and "status:pick" not in add_s
+        )
+        if is_pick_demotion:
+            if issue_num is not None and issue_num in busy_issues:
+                return "cannot demote `status:pick` while issue has active run/PR"
+            if bool(after & auto_prom_set):
+                return "cannot demote `priority:p0`/`priority:p1`/`status:auto` pick to `status:ready` (status-ready.yml would immediately re-promote it)"
+        promotes_pick = (
+            ("status:pick" in after and (is_reopen or "status:pick" not in existing))
+            or (not is_pick_demotion and "status:ready" in after and bool(after & auto_prom_set) and (is_reopen or bool(add_s & auto_prom_set) or "status:ready" in add_s))
+        )
+        if promotes_pick:
+            if is_special_item:
+                if used["special_pick_promote"] >= MAX_SPECIAL_PICK_PER_CYCLE:
+                    return f"special status:pick cap reached ({MAX_SPECIAL_PICK_PER_CYCLE})"
+            elif used["pick_promote"] >= pick_headroom:
+                return f"status:pick watermark headroom reached ({pick_headroom})"
+            if it is not None:
+                if it.get("assignees"):
+                    return "cannot promote assigned issue to status:pick"
+                if (after & ({"epic", "other-repo", "status:releasing", "status:bundled"} | PROTECTED_LABELS)) or has_peer_label(after):
+                    return "issue carries non-workable label for status:pick"
+                if has_open_sub_issues(it):
+                    return "cannot promote parent issue with open sub-issues to status:pick"
+        return None
+
+    def record_caps_for_add(
+        add_l: list[str],
+        existing_before: set[str],
+        rem_l: list[str] | None = None,
+        *,
+        issue_num: int | None = None,
+        is_reopen: bool = False,
+    ) -> None:
+        add_s = set(add_l)
+        rem_s = set(rem_l or ())
+        after = (existing_before - rem_s) | add_s
+        is_special_item = issue_num is not None and issue_num in special_issue_nums
+        is_triage_retrigger = (
+            not is_reopen
+            and "status:triage" in add_s
+            and "status:triage" in rem_s
+            and "status:triage" in existing_before
+            and issue_num is not None
+            and issue_num in stalled_triage_nums
+        )
+        if "status:triage" in add_s:
+            if is_triage_retrigger:
+                used["triage_retrigger"] += 1
+            elif used["triage"] < triage_headroom:
+                used["triage"] += 1
+            elif is_special_item:
+                used["special_triage"] += 1
+            else:
+                used["triage"] += 1
+        if "status:plan" in add_s:
+            used["plan"] += 1
+        if add_s & {"needs:judge", "needs:cto"}:
+            used["judge_cto"] += 1
+        auto_prom_set = {"status:auto", "priority:p0", "priority:p1"}
+        is_pick_demotion = (
+            not is_reopen
+            and "status:pick" in existing_before
+            and "status:pick" in rem_s
+            and "status:ready" in add_s
+            and "status:pick" not in add_s
+        )
+        if (
+            ("status:pick" in after and (is_reopen or "status:pick" not in existing_before))
+            or (not is_pick_demotion and "status:ready" in after and bool(after & auto_prom_set) and (is_reopen or bool(add_s & auto_prom_set) or "status:ready" in add_s))
+        ):
+            if is_special_item:
+                used["special_pick_promote"] += 1
+            else:
+                used["pick_promote"] += 1
+
+    # 1. Unassign ops (only when issue does NOT carry needs:human)
+    for op in plan.get("unassign_ops") or []:
+        try:
+            num = int(op["issue"])
+            reason = str(op.get("reason") or "")
+            tag = f"unassign #{num}"
+            if not check_total(tag):
+                continue
+            it = fetch_target(num)
+            if not it or "pull_request" in it or it.get("state") != "open":
+                rejected.append(f"{tag}: not an open trusted issue")
+                continue
+            lbls = label_set(it)
+            if lbls & PROTECTED_LABELS:
+                rejected.append(f"{tag}: protected CEO issue")
+                continue
+            if "needs:human" in lbls or "needs-human" in lbls:
+                rejected.append(f"{tag}: carries `needs:human` (hands off)")
+                continue
+            asg = [a["login"] for a in (it.get("assignees") or [])]
+            if not asg:
+                continue
+            if not dry_run:
+                cmd = ["api", "-X", "DELETE", f"repos/{REPO}/issues/{num}/assignees"]
+                for login in asg:
+                    cmd.extend(["-f", f"assignees[]={login}"])
+                gh(*cmd)
+                it["assignees"] = []
+            used["total"] += 1
+            executed.append(f"Unassigned `{', '.join(asg)}` from #{num} — {reason}")
+        except (KeyError, TypeError, ValueError, RuntimeError) as exc:
+            rejected.append(f"unassign op failed: {exc}")
+
+    # 2. Reopen ops
+    for op in plan.get("reopen_ops") or []:
+        try:
+            num = int(op["issue"])
+            reason = str(op.get("reason") or "")
+            tag = f"reopen #{num}"
+            if not check_total(tag):
+                continue
+            it = fetch_target(num)
+            if not it or "pull_request" in it:
+                rejected.append(f"{tag}: not a trusted issue")
+                continue
+            if it.get("state") != "closed":
+                rejected.append(f"{tag}: already open")
+                continue
+            existing = label_set(it)
+            if existing & PROTECTED_LABELS:
+                rejected.append(f"{tag}: protected CEO issue")
+                continue
+            if "needs:human" in existing or "needs-human" in existing:
+                rejected.append(f"{tag}: carries `needs:human` (hands off)")
+                continue
+            add_l = [str(lb) for lb in (op.get("add") or []) if lb]
+            rem_l = [str(lb) for lb in (op.get("remove") or []) if lb]
+            if set(rem_l) & FORBIDDEN_REMOVE_LABELS:
+                rejected.append(f"{tag}: cannot remove protected label(s) {sorted(set(rem_l) & FORBIDDEN_REMOVE_LABELS)}")
+                continue
+            # Auto-strip stale status labels before reopening so hub-status-pick cannot race.
+            if "status:claimed" in existing and "status:claimed" not in add_l and "status:claimed" not in rem_l:
+                rem_l.append("status:claimed")
+            if (set(add_l) & {"status:triage", "status:plan", "status:ready"}) and "status:pick" in existing and "status:pick" not in add_l and "status:pick" not in rem_l:
+                rem_l.append("status:pick")
+            if (set(add_l) & TRIGGER_LABELS) and "status:parked" in existing and "status:parked" not in add_l and "status:parked" not in rem_l:
+                rem_l.append("status:parked")
+            cap_err = check_caps_for_add(tag, add_l, existing, it, rem_l, issue_num=num, is_reopen=True)
+            if cap_err:
+                rejected.append(f"{tag}: {cap_err}")
+                continue
+            # Use REPLAN_NOTE_PREFIX (`Back to planning:`) at start of comment so reconciler resets
+            # stale `st["last"]` without tripping `triage-post`'s `<!-- bounced-to-triage -->` failed-PR auto-park.
+            comment_body = str(op.get("comment") or "").strip()
+            if not comment_body.startswith(REPLAN_NOTE_PREFIX):
+                comment_body = f"{REPLAN_NOTE_PREFIX} {comment_body}" if comment_body else f"{REPLAN_NOTE_PREFIX} Reopened by CEO."
+            existing_before = set(existing)
+            if not dry_run:
+                for lb in rem_l:
+                    delete_label(num, lb, existing)
+                gh("api", "-X", "PATCH", f"repos/{REPO}/issues/{num}", "-f", "state=open")
+                gh("api", f"repos/{REPO}/issues/{num}/comments", "-f", f"body={comment_body}")
+                non_trig = [lb for lb in add_l if lb not in TRIGGER_LABELS]
+                trig = [lb for lb in add_l if lb in TRIGGER_LABELS]
+                if non_trig:
+                    add_labels(num, non_trig, existing)
+                if trig:
+                    add_labels(num, trig, existing)
+                it["state"] = "open"
+                it["labels"] = [{"name": lb} for lb in sorted(existing)]
+                by_num[num] = it
+            used["total"] += 1
+            record_caps_for_add(add_l, existing_before, rem_l, issue_num=num, is_reopen=True)
+            executed.append(f"Reopened #{num} (+{add_l} -{rem_l}) — {reason}")
+        except (KeyError, TypeError, ValueError, RuntimeError) as exc:
+            rejected.append(f"reopen op failed: {exc}")
+
+    # 3. Wire blocked_by ops
+    for op in plan.get("wire_blocked_by_ops") or []:
+        try:
+            num = int(op["issue"])
+            blk = int(op["blocker"])
+            reason = str(op.get("reason") or "")
+            tag = f"wire #{num} blocked_by #{blk}"
+            if not check_total(tag):
+                continue
+            if num == blk or num == ISSUE or blk == ISSUE:
+                rejected.append(f"{tag}: invalid self/CEO reference")
+                continue
+            it = fetch_target(num)
+            bit = fetch_target(blk)
+            if not it or not bit or "pull_request" in it or "pull_request" in bit:
+                rejected.append(f"{tag}: target or blocker is not a trusted issue")
+                continue
+            if (label_set(it) | label_set(bit)) & PROTECTED_LABELS:
+                rejected.append(f"{tag}: protected CEO issue")
+                continue
+            if not dry_run:
+                try:
+                    gh("api", f"repos/{REPO}/issues/{num}/dependencies/blocked_by", "-F", f"issue_id={bit['id']}")
+                except RuntimeError as exc:
+                    existing_deps = gh_json("api", f"repos/{REPO}/issues/{num}/dependencies/blocked_by?per_page=100", check=False) or []
+                    if not any(d.get("number") == blk for d in existing_deps):
+                        rejected.append(f"{tag}: {exc}")
+                        continue
+            used["total"] += 1
+            executed.append(f"Wired #{num} blocked by #{blk} — {reason}")
+        except (KeyError, TypeError, ValueError, RuntimeError) as exc:
+            rejected.append(f"wire_blocked_by op failed: {exc}")
+
+    # 4. Label ops
+    for op in plan.get("label_ops") or []:
+        try:
+            num = int(op["issue"])
+            reason = str(op.get("reason") or "")
+            tag = f"labels #{num}"
+            if not check_total(tag):
+                continue
+            it = fetch_target(num)
+            if not it or "pull_request" in it or it.get("state") != "open":
+                rejected.append(f"{tag}: not an open trusted issue")
+                continue
+            existing = label_set(it)
+            if existing & PROTECTED_LABELS:
+                rejected.append(f"{tag}: protected CEO issue")
+                continue
+            if "needs:human" in existing or "needs-human" in existing:
+                rejected.append(f"{tag}: carries `needs:human` (hands off)")
+                continue
+            add_l = [str(lb) for lb in (op.get("add") or []) if lb]
+            rem_l = [str(lb) for lb in (op.get("remove") or []) if lb]
+
+            if set(rem_l) & FORBIDDEN_REMOVE_LABELS:
+                rejected.append(f"{tag}: cannot remove protected label(s) {sorted(set(rem_l) & FORBIDDEN_REMOVE_LABELS)}")
+                continue
+            if "status:claimed" in rem_l and num in busy_issues:
+                rejected.append(f"{tag}: cannot strip `status:claimed` while issue has active run/PR")
+                continue
+            cap_err = check_caps_for_add(tag, add_l, existing, it, rem_l, issue_num=num)
+            if cap_err:
+                rejected.append(f"{tag}: {cap_err}")
+                continue
+
+            # Ensure clean hold-label removal before adding trigger labels
+            if set(add_l) & TRIGGER_LABELS:
+                if "status:parked" in existing and "status:parked" not in add_l and "status:parked" not in rem_l:
+                    rem_l.append("status:parked")
+            if "status:pick" in add_l:
+                for h in ("status:ready", "status:auto"):
+                    if h in existing and h not in add_l and h not in rem_l:
+                        rem_l.append(h)
+                if "status:claimed" in existing and num not in busy_issues and "status:claimed" not in rem_l:
+                    rem_l.append("status:claimed")
+
+            existing_before = set(existing)
+            if not dry_run:
+                if op.get("comment"):
+                    gh("api", f"repos/{REPO}/issues/{num}/comments", "-f", f"body={op['comment']}")
+                for lb in rem_l:
+                    delete_label(num, lb, existing)
+                non_trig = [lb for lb in add_l if lb not in TRIGGER_LABELS]
+                trig = [lb for lb in add_l if lb in TRIGGER_LABELS]
+                if non_trig:
+                    add_labels(num, non_trig, existing)
+                if trig:
+                    add_labels(num, trig, existing)
+                it["labels"] = [{"name": lb} for lb in sorted(existing)]
+
+            used["total"] += 1
+            record_caps_for_add(add_l, existing_before, rem_l, issue_num=num)
+            executed.append(f"#{num} labels +{add_l} -{rem_l} — {reason}")
+        except (KeyError, TypeError, ValueError, RuntimeError) as exc:
+            rejected.append(f"label op failed: {exc}")
+
+    # 5. Close ops
+    for op in plan.get("close_ops") or []:
+        try:
+            num = int(op["issue"])
+            state_reason = str(op.get("state_reason") or "")
+            reason = str(op.get("reason") or "")
+            tag = f"close #{num}"
+            if state_reason not in ("completed", "not_planned"):
+                rejected.append(f"{tag}: invalid state_reason {state_reason!r}")
+                continue
+            if not check_total(tag):
+                continue
+            if used["close"] >= MAX_CLOSES_PER_CYCLE:
+                rejected.append(f"{tag}: close cap reached ({MAX_CLOSES_PER_CYCLE})")
+                continue
+            it = fetch_target(num)
+            if not it or "pull_request" in it or it.get("state") != "open":
+                rejected.append(f"{tag}: not an open trusted issue")
+                continue
+            existing = label_set(it)
+            if existing & PROTECTED_LABELS:
+                rejected.append(f"{tag}: protected CEO issue")
+                continue
+            if "needs:human" in existing or "needs-human" in existing:
+                rejected.append(f"{tag}: carries `needs:human` (hands off)")
+                continue
+            if is_unruled_language(existing):
+                rejected.append(f"{tag}: carries unruled `language` label")
+                continue
+            if num in busy_issues:
+                rejected.append(f"{tag}: issue has an active run or open PR")
+                continue
+            eff_subs = effective_sub_summary(it, by_num)
+            if has_open_sub_issues(it) or (eff_subs["total"] > eff_subs["completed"]):
+                rejected.append(f"{tag}: still has open sub-issues")
+                continue
+            if SPECIAL_LABEL in existing and "epic" in existing and eff_subs["total"] == 0:
+                rejected.append(f"{tag}: empty `special` epic (0 sub-issues); hands off until populated or unmarked by operator")
+                continue
+            if not dry_run:
+                if op.get("comment"):
+                    gh("api", f"repos/{REPO}/issues/{num}/comments", "-f", f"body={op['comment']}")
+                gh("api", "-X", "PATCH", f"repos/{REPO}/issues/{num}", "-f", "state=closed", "-f", f"state_reason={state_reason}")
+                for lb in ("status:pick", "status:ready", "status:auto", "status:claimed", "status:triage", "status:plan"):
+                    delete_label(num, lb, existing)
+                it["state"] = "closed"
+            used["total"] += 1
+            used["close"] += 1
+            executed.append(f"Closed #{num} (`{state_reason}`) — {reason}")
+        except (KeyError, TypeError, ValueError, RuntimeError) as exc:
+            rejected.append(f"close op failed: {exc}")
+
+    # 6. Create issue ops (splits/rewrites) — create non-trigger first, wire parent & deps, then trigger
+    for op in plan.get("create_issue_ops") or []:
+        try:
+            title = str(op["title"]).strip()
+            body = str(op.get("body") or "")
+            reason = str(op.get("reason") or "")
+            tag = f"create '{title[:40]}'"
+            if not title:
+                rejected.append(f"{tag}: empty title")
+                continue
+            if not check_total(tag):
+                continue
+            if used["create"] >= MAX_CREATES_PER_CYCLE:
+                rejected.append(f"{tag}: create cap reached ({MAX_CREATES_PER_CYCLE})")
+                continue
+            lbls = [str(lb) for lb in (op.get("labels") or []) if lb]
+            parent = op.get("parent")
+            if parent is not None:
+                pnum = int(parent)
+                pit = fetch_target(pnum)
+                if not pit or "pull_request" in pit or pit.get("state") != "open" or (label_set(pit) & PROTECTED_LABELS):
+                    rejected.append(f"{tag}: invalid or non-open parent #{pnum}")
+                    continue
+            else:
+                pnum = None
+            cap_err = check_caps_for_add(tag, lbls, set(), None, issue_num=pnum)
+            if cap_err:
+                rejected.append(f"{tag}: {cap_err}")
+                continue
+
+            blocker_ids: list[tuple[int, int]] = []
+            blocker_err = ""
+            for blk_num in dict.fromkeys(int(b) for b in (op.get("blocked_by") or [])):
+                bit = fetch_target(blk_num)
+                if not bit or not bit.get("id") or "pull_request" in bit:
+                    blocker_err = f"blocker #{blk_num}: not found or untrusted"
+                    break
+                blocker_ids.append((blk_num, bit["id"]))
+            if blocker_err:
+                rejected.append(f"{tag}: {blocker_err}")
+                continue
+
+            non_trig = [lb for lb in lbls if lb not in TRIGGER_LABELS]
+            trig = [lb for lb in lbls if lb in TRIGGER_LABELS]
+
+            if not dry_run:
+                cmd = ["api", f"repos/{REPO}/issues", "-f", f"title={title}", "-f", f"body={body}"]
+                for lb in non_trig:
+                    cmd.extend(["-f", f"labels[]={lb}"])
+                created = gh_json(*cmd)
+                new_num = int(created["number"])
+                new_id = created["id"]
+                wire_errors: list[str] = []
+                if pnum is not None:
+                    try:
+                        gh("api", f"repos/{REPO}/issues/{pnum}/sub_issues", "-F", f"sub_issue_id={new_id}")
+                    except RuntimeError as wexc:
+                        wire_errors.append(f"parent #{pnum}: {wexc}")
+                for blk_num, blk_id in blocker_ids:
+                    try:
+                        gh("api", f"repos/{REPO}/issues/{new_num}/dependencies/blocked_by", "-F", f"issue_id={blk_id}")
+                    except RuntimeError as wexc:
+                        existing_deps = gh_json("api", f"repos/{REPO}/issues/{new_num}/dependencies/blocked_by?per_page=100", check=False) or []
+                        if not any(d.get("number") == blk_num for d in existing_deps):
+                            wire_errors.append(f"blocker #{blk_num}: {wexc}")
+                if wire_errors:
+                    rejected.append(
+                        f"{tag}: created #{new_num} without trigger labels {trig} because dependency wiring failed: {'; '.join(wire_errors)}"
+                    )
+                    used["total"] += 1
+                    used["create"] += 1
+                    continue
+                if trig:
+                    add_labels(new_num, trig)
+                created_tag = f"#{new_num}"
+            else:
+                created_tag = "#(dry)"
+            used["total"] += 1
+            used["create"] += 1
+            record_caps_for_add(lbls, set(), issue_num=pnum)
+            executed.append(f"Created {created_tag} `{title[:70]}` ({lbls}) — {reason}")
+        except (KeyError, TypeError, ValueError, RuntimeError) as exc:
+            rejected.append(f"create_issue op failed: {exc}")
+
+    # 7. Stuck agent PR ops (head-SHA pinned REST merge; branch cleanup only after merge succeeds)
+    for op in plan.get("pr_ops") or []:
+        try:
+            pr_num = int(op["pr"])
+            act = str(op.get("action") or "")
+            reason = str(op.get("reason") or "")
+            tag = f"pr {act} #{pr_num}"
+            if act not in ("merge", "close"):
+                rejected.append(f"{tag}: invalid PR action {act!r}")
+                continue
+            if not check_total(tag):
+                continue
+            if dry_run:
+                used["total"] += 1
+                executed.append(f"PR #{pr_num} `{act}` (dry-run) — {reason}")
+                continue
+            pr_fields = "number,state,isDraft,isCrossRepository,headRefName,headRefOid,mergeable,mergeStateStatus,labels,statusCheckRollup"
+            if act == "merge":
+                pr_info = _fetch_pr_view_resolved(pr_num, pr_fields)
+            else:
+                pr_info = gh_json("pr", "view", str(pr_num), "-R", REPO, "--json", pr_fields, check=False) or {}
+            head = pr_info.get("headRefName") or ""
+            head_sha = pr_info.get("headRefOid") or ""
+            plbls = {lb["name"] for lb in (pr_info.get("labels") or [])}
+            if pr_info.get("state") != "OPEN" or pr_info.get("isCrossRepository") or not head.startswith("agent/") or "status:stuck" not in plbls:
+                rejected.append(f"{tag}: must be an open same-repo `status:stuck` `agent/*` PR")
+                continue
+            if act == "merge":
+                m_head = re.match(r"^agent/issue-(\d+)$", head)
+                linked_issue = None
+                if m_head:
+                    linked_issue = gh_json("api", f"repos/{REPO}/issues/{int(m_head.group(1))}", check=False)
+                pr_comments = gh_json("api", f"repos/{REPO}/issues/{pr_num}/comments?per_page=100", check=False) or []
+                ok, why = _is_pr_all_green(pr_info, pr_comments, linked_issue)
+                if not ok:
+                    rejected.append(f"{tag}: refused merge ({why})")
+                    continue
+                gh(
+                    "api", "-X", "PUT", f"repos/{REPO}/pulls/{pr_num}/merge",
+                    "-f", "merge_method=squash",
+                    "-f", f"sha={head_sha}",
+                )
+                try:
+                    delete_label(pr_num, "status:stuck")
+                except RuntimeError:
+                    pass
+                gh("api", "-X", "DELETE", f"repos/{REPO}/git/refs/heads/{quote(head, safe='')}", check=False)
+                used["total"] += 1
+                executed.append(f"Squash-merged green stuck PR #{pr_num} (`{head}` @ `{head_sha[:10]}`) — {reason}")
+            elif act == "close":
+                if op.get("comment"):
+                    gh("api", f"repos/{REPO}/issues/{pr_num}/comments", "-f", f"body={op['comment']}")
+                gh("pr", "close", str(pr_num), "-R", REPO)
+                try:
+                    delete_label(pr_num, "status:stuck")
+                except RuntimeError:
+                    pass
+                used["total"] += 1
+                executed.append(f"Closed stuck PR #{pr_num} (`{head}`) — {reason}")
+        except (KeyError, TypeError, ValueError, RuntimeError) as exc:
+            rejected.append(f"pr op failed: {exc}")
+
+    return executed, rejected
+
+
+def render_special_progress(
+    tree: dict,
+    by_num: dict[int, dict],
+    busy_issues: set[int],
+    pr_by_issue: dict[int, int],
+    gcache: GraphCache | None = None,
+) -> tuple[str, str]:
+    """Render deterministic progress markdown for one open `special` epic.
+
+    Returns (state_hash_12, full_comment_body). Identical tree state yields the exact
+    same hash so unchanged epics incur zero write API calls.
+    """
+    epic_num = tree["epic"]
+    epic_it = by_num.get(epic_num) or (gcache.nodes.get(epic_num) if gcache else None) or {}
+    subs = effective_sub_summary(epic_it, by_num) if epic_it else (tree.get("sub_issues_summary") or {})
+    if subs.get("total", 0) == 0 and (tree.get("sub_issues_summary") or {}).get("total", 0) > 0:
+        subs = tree["sub_issues_summary"]
+    sub_tot = int(subs.get("total") or 0)
+    sub_done = int(subs.get("completed") or 0)
+
+    buckets: dict[str, list[str]] = {
+        "in_flight": [],
+        "queued": [],
+        "actionable": [],
+        "blocked": [],
+        "waiting_human": [],
+        "open_parents": [],
+        "other": [],
+    }
+    open_tracked = 0
+    for nd in tree["nodes"]:
+        num = nd["number"]
+        it = by_num.get(num) or (gcache.nodes.get(num) if gcache else None)
+        if not it or it.get("state") != "open":
+            continue
+        cls = classify_special_node(it, busy_issues, by_num)
+        if num == epic_num and cls == "parent_open":
+            continue
+        open_tracked += 1
+        title = (it.get("title") or "")[:80]
+        lbls = sorted(
+            lb for lb in label_set(it)
+            if lb.startswith(("status:", "needs:", "priority:", "language"))
+        )
+        tag_s = f"`{', '.join(lbls)}`" if lbls else "`unlabeled`"
+        pr_s = f" (PR #{pr_by_issue[num]})" if num in pr_by_issue else ""
+        role_s = " _(blocker)_" if nd["role"] == "blocker" else ""
+        blk_open = [
+            b for b in nd.get("blocked_by", [])
+            if ((by_num.get(b) or (gcache.nodes.get(b) if gcache else None) or {}).get("state", "open") == "open")
+        ]
+        blk_s = f" — blocked by {', '.join(f'#{b}' for b in blk_open[:4])}" if blk_open else ""
+        line = f"- #{num}{role_s} {tag_s}{pr_s}{blk_s}: {title}"
+
+        if cls == "hands_off":
+            buckets["waiting_human"].append(line)
+        elif cls == "in_flight":
+            buckets["in_flight"].append(line)
+        elif cls == "pick_p1":
+            buckets["queued"].append(line)
+        elif cls in SPECIAL_ACTIONABLE_CLASSES:
+            buckets["actionable"].append(line)
+        elif cls == "blocked":
+            buckets["blocked"].append(line)
+        elif cls == "parent_open":
+            buckets["open_parents"].append(line)
+        else:
+            buckets["other"].append(line)
+
+    canonical_lines = [
+        f"### Special Epic Progress ({sub_done}/{sub_tot} direct sub-issues closed · {open_tracked} open in tree)",
+        f"- **In flight:** `{len(buckets['in_flight'])}` | **Queued (`status:pick` P1):** `{len(buckets['queued'])}` "
+        f"| **Actionable:** `{len(buckets['actionable'])}` | **Blocked:** `{len(buckets['blocked'])}` "
+        f"| **Waiting on operator:** `{len(buckets['waiting_human'])}`",
+    ]
+    sections = [
+        ("Waiting on Operator (`needs:human` / `language` / held)", buckets["waiting_human"]),
+        ("In Flight", buckets["in_flight"]),
+        ("Queued (`status:pick`)", buckets["queued"]),
+        ("Actionable / Needs Routing", buckets["actionable"]),
+        ("Blocked", buckets["blocked"]),
+        ("Open Sub-Parents", buckets["open_parents"]),
+        ("Other", buckets["other"]),
+    ]
+    for heading, lines in sections:
+        if not lines:
+            continue
+        canonical_lines.append(f"\n**{heading} ({len(lines)})**")
+        canonical_lines.extend(lines[:20])
+        if len(lines) > 20:
+            canonical_lines.append(f"- _...and {len(lines) - 20} more_")
+    if tree.get("truncated"):
+        canonical_lines.append("\n_Note: tree view capped at 80 open nodes._")
+
+    canonical = "\n".join(canonical_lines)
+    state_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
+    footer = f"\n\n_Updated by CEO · [run]({RUN_URL})_" if RUN_URL else "\n\n_Updated by CEO_"
+    body = f"{SPECIAL_PROGRESS_MARKER} hash:{state_hash} -->\n{canonical}{footer}\n"
+    return state_hash, body
+
+
+def sync_special_progress_comments(state: dict, *, dry_run: bool = False) -> list[str]:
+    """Maintain one in-place `<!-- special-progress -->` comment per open `special` epic.
+
+    Only writes when the deterministic state hash changed; skips closed epics.
+    """
+    special_epics = state.get("special_epics") or []
+    if not special_epics:
+        return []
+    by_num: dict[int, dict] = state["by_num"]
+    busy_issues: set[int] = state.get("busy_issues") or set()
+    pr_by_issue: dict[int, int] = state.get("pr_by_issue") or {}
+    gcache: GraphCache | None = state.get("graph_cache")
+    is_public = bool(state.get("is_public", False))
+    updated: list[str] = []
+
+    for tree in special_epics:
+        epic_num = tree["epic"]
+        epic_it = by_num.get(epic_num)
+        if not epic_it or epic_it.get("state") != "open":
+            continue
+        state_hash, body = render_special_progress(tree, by_num, busy_issues, pr_by_issue, gcache)
+        if dry_run:
+            updated.append(f"#{epic_num}: dry-run hash:{state_hash}")
+            continue
+        try:
+            comments = gcache.get_comments(epic_num) if gcache is not None else (
+                gh_json("api", f"repos/{REPO}/issues/{epic_num}/comments?per_page=100", check=False) or []
+            )
+            existing_comment = None
+            existing_hash = ""
+            for c in reversed(comments):
+                cbody = c.get("body") or ""
+                author = (c.get("user") or {}).get("login") or ""
+                if not (author in TRUSTED_BOTS or author.endswith("[bot]")):
+                    continue
+                m_hash = re.search(r"<!--\s*special-progress\s+hash:([0-9a-f]{12})\s*-->", cbody)
+                if m_hash and (not is_public or is_trusted(c)):
+                    existing_comment = c
+                    existing_hash = m_hash.group(1)
+                    break
+            if existing_comment is not None:
+                if existing_hash == state_hash:
+                    continue
+                cid = existing_comment.get("id")
+                if cid:
+                    try:
+                        gh("api", "-X", "PATCH", f"repos/{REPO}/issues/comments/{cid}", "-f", f"body={body}")
+                        updated.append(f"#{epic_num}: patched comment {cid} (hash:{state_hash})")
+                        continue
+                    except RuntimeError:
+                        pass
+            gh("api", f"repos/{REPO}/issues/{epic_num}/comments", "-f", f"body={body}")
+            updated.append(f"#{epic_num}: posted progress (hash:{state_hash})")
+        except RuntimeError as exc:
+            print(f"warning: failed to sync special progress comment on #{epic_num}: {exc}", file=sys.stderr)
+    return updated
+
+
+def finalize_issue(
+    comment_body: str,
+    summary_line: str,
+    *,
+    state_reason: str = "completed",
+    existing_labels: set[str] | None = None,
+) -> None:
+    gh("api", f"repos/{REPO}/issues/{ISSUE}/comments", "-f", f"body={comment_body}")
+    if existing_labels is None:
+        fresh = gh_json("api", f"repos/{REPO}/issues/{ISSUE}", check=False) or {}
+        existing = label_set(fresh)
+    else:
+        existing = set(existing_labels)
+    if REPORT_LABEL not in existing:
+        try:
+            add_labels(ISSUE, [REPORT_LABEL], existing)
+        except RuntimeError:
+            pass
+    delete_label(ISSUE, LABEL, existing)
+    gh("api", "-X", "PATCH", f"repos/{REPO}/issues/{ISSUE}", "-f", "state=closed", "-f", f"state_reason={state_reason}")
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a") as sf:
+            sf.write(summary_line + "\n")
+
+
+def main() -> int:
+    if not REPO or not ISSUE:
+        print("REPO and ISSUE env vars are required", file=sys.stderr)
+        return 2
+
+    flows: dict = {}
+    if MODELS_TOML.exists():
+        cfg = tomllib.loads(MODELS_TOML.read_text())
+        flows = cfg.get("flows", {})
+        if not flows.get("needs_ceo", True):
+            print("needs_ceo flow is paused in models.toml; skipping")
+            return 0
+
+    repo_info = gh_json("api", f"repos/{REPO}") or {}
+    is_public = not bool(repo_info.get("private", False))
+    if is_public and not has_write_access(ACTOR):
+        print(f"skipping {REPO}#{ISSUE}: triggering actor {ACTOR!r} lacks write access on public repo")
+        return 0
+
+    ceo_issue = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
+    if "pull_request" in ceo_issue:
+        print(f"skipping {REPO}#{ISSUE}: pull request, not an issue")
+        return 0
+    if ceo_issue.get("state") != "open":
+        print(f"skipping {REPO}#{ISSUE}: issue is {ceo_issue.get('state')}")
+        return 0
+    existing = label_set(ceo_issue)
+    if EVENT_NAME == "issues" and LABEL not in existing:
+        print(f"skipping {REPO}#{ISSUE}: {LABEL} already cleared")
+        return 0
+    if is_public and not is_trusted(ceo_issue):
+        print(f"skipping {REPO}#{ISSUE}: untrusted issue author on public repo")
+        delete_label(ISSUE, LABEL, existing)
+        return 0
+
+    # 0. Pre-fetch fail-fast check (0 board API calls when paused or quota-held)
+    ceo_body = ceo_issue.get("body") or ""
+    pre_ff = evaluate_fail_fast(
+        {
+            "timer_triggered": is_timer_issue(ceo_body),
+            "force": is_force_issue(ceo_body),
+            "flows": flows,
+            "telemetry": parse_telemetry_json(ceo_body),
+        },
+        rules=PREFETCH_FAIL_FAST_RULES,
+    )
+    if pre_ff is not None:
+        rule_name, reason = pre_ff
+        body = (
+            f"<!-- ceo-report status:fail-fast rule:{rule_name} -->\n"
+            f"_CEO fail-fast · [run]({RUN_URL})_\n\n"
+            f"**Nothing done (`{rule_name}`):** {reason}\n"
+        )
+        finalize_issue(body, f"**Needs CEO #{ISSUE}:** fail-fast (`{rule_name}`)", existing_labels=existing)
+        print(f"needs-ceo: pre-fetch fail-fast ({rule_name}) on {REPO}#{ISSUE}")
+        return 0
+
+    state = collect_repo_state(ceo_issue, is_public, flows)
+    m = state["metrics"]
+
+    # 1. Extensible fail-fast check BEFORE invoking LLM
+    ff = evaluate_fail_fast(state)
+    if ff is not None:
+        rule_name, reason = ff
+        sync_special_progress_comments(state)
+        body = (
+            f"<!-- ceo-report status:fail-fast rule:{rule_name} -->\n"
+            f"_CEO fail-fast · [run]({RUN_URL})_\n\n"
+            f"**Nothing done (`{rule_name}`):** {reason}\n\n"
+            f"- `status:pick`: `{m['unblocked_pick']}` unblocked / `{m['blocked_pick']}` blocked "
+            f"| open `agent/*` PRs: `{m['open_agent_prs']}` (`{m['stuck_agent_prs']}` stuck) "
+            f"| `status:ready`: `{m['actionable_ready']}` | `special` epics: `{m['special_epics']}` (`{m['special_actionable']}` actionable) "
+            f"| `needs:human`: `{m['needs_human']}`\n"
+        )
+        finalize_issue(body, f"**Needs CEO #{ISSUE}:** fail-fast (`{rule_name}`)", existing_labels=existing)
+        print(f"needs-ceo: fail-fast ({rule_name}) on {REPO}#{ISSUE}")
+        return 0
+
+    # 2. Separate unaudited done parents from already-audited ready parents, trace root blockers
+    # (for blocked picks AND blocked ready issues when actionable ready is empty/thin), & build prompt.
+    gcache: GraphCache = state["graph_cache"]
+    unaudited_done, filtered_ready, audited_done_parents = filter_unaudited_done_parents(
+        state["done_parents"], state["actionable_ready"], gcache, is_public
+    )
+    state["done_parents"] = unaudited_done
+    state["actionable_ready"] = filtered_ready
+    state["audited_done_parents"] = audited_done_parents
+    m["done_parents"] = len(unaudited_done)
+    m["actionable_ready"] = len(filtered_ready)
+    if audited_done_parents:
+        for tree in state.get("special_epics") or []:
+            for nd in tree["nodes"]:
+                if nd["cls"] == "done_parent" and nd["number"] in audited_done_parents:
+                    nd["cls"] = "ready_unblocked"
+    attach_special_notes(state["special_epics"], gcache)
+    trace_ready = state.get("blocked_ready") if (m["actionable_ready"] == 0 or len(state["blocked_pick"]) < 10) else None
+    root_blockers = (
+        trace_pick_root_blockers(state["blocked_pick"], state["by_num"], is_public, cache=gcache, blocked_ready=trace_ready)
+        if (state["blocked_pick"] or trace_ready)
+        else []
+    )
+    human_blocked_picks = find_human_blocked_picks(state["blocked_pick"], root_blockers, state["by_num"], state["busy_issues"])
+    sha_main = subprocess.check_output(["git", "rev-parse", "--short=10", "HEAD"], text=True).strip()
+
+    with tempfile.TemporaryDirectory(prefix=f"needs-ceo-{ISSUE}-", dir=os.environ.get("RUNNER_TEMP") or None) as td:
+        tdir = Path(td)
+        prompt_path = tdir / "prompt.md"
+        out_path = tdir / "plan.json"
+        schema_path = ORG_TOOLS / "ceo" / "schema.json"
+        prompt_path.write_text(build_board_prompt(ceo_issue, state, root_blockers, sha_main, human_blocked_picks))
+
+        pi_json = ORG_TOOLS / "agent" / "pi-json"
+        llm_env = gh_tokens.scrub_env()
+        proc = subprocess.run(
+            ["python3", str(pi_json), "--max-seconds", "1500", "--role", "ceo", str(prompt_path), str(schema_path), str(out_path)],
+            capture_output=True, text=True, env=llm_env,
+        )
+        if proc.stderr:
+            print(proc.stderr[-1000:], file=sys.stderr)
+
+        err_msg = ""
+        plan = None
+        if proc.returncode != 0 or not out_path.exists():
+            err_msg = (proc.stderr or proc.stdout or f"pi-json exited {proc.returncode}").strip()[-800:]
+        else:
+            try:
+                plan = unwrap_pi_json(out_path.read_text())
+            except Exception as exc:
+                err_msg = f"invalid structured output from pi-json: {exc}"
+
+        if err_msg or plan is None:
+            print(f"::error title=Needs CEO failed::{err_msg}", file=sys.stderr)
+            if state["timer_triggered"]:
+                err_body = (
+                    f"<!-- ceo-report status:error -->\n"
+                    f"_CEO (`main` `{sha_main}` · [run]({RUN_URL}))_\n\n"
+                    f"**CEO cycle failed (closing timer issue so future cycles are not blocked):**\n"
+                    f"```\n{err_msg[:1000]}\n```\n"
+                )
+                try:
+                    finalize_issue(err_body, f"**Needs CEO #{ISSUE}:** failed", state_reason="not_planned")
+                except Exception as fexc:
+                    print(f"warning: failed to finalize errored timer issue: {fexc}", file=sys.stderr)
+            return 2
+
+        fresh = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
+        fresh_labels = label_set(fresh)
+        if fresh.get("state") != "open" or (EVENT_NAME == "issues" and LABEL not in fresh_labels):
+            print(f"skipping post-ceo mutation on {REPO}#{ISSUE}: closed or label removed while running")
+            return 0
+
+        if plan.get("decision") == "noop":
+            sync_special_progress_comments(state)
+            body = (
+                f"<!-- ceo-report status:noop -->\n"
+                f"_CEO (`main` `{sha_main}` · [run]({RUN_URL}))_\n\n"
+                f"**Nothing done:** {plan.get('noop_reason') or 'Pipeline healthy; no intervention needed.'}\n\n"
+                f"### Diagnosis\n{plan.get('diagnosis') or '(none)'}\n\n"
+                f"- `status:pick`: `{m['unblocked_pick']}` unblocked / `{m['blocked_pick']}` blocked "
+                f"| open `agent/*` PRs: `{m['open_agent_prs']}` (`{m['stuck_agent_prs']}` stuck) "
+                f"| `special` epics: `{m['special_epics']}` (`{m['special_actionable']}` actionable) "
+                f"| `needs:human`: `{m['needs_human']}`\n"
+            )
+            finalize_issue(body, f"**Needs CEO #{ISSUE}:** noop", existing_labels=fresh_labels)
+            print(f"needs-ceo: noop on {REPO}#{ISSUE}")
+            return 0
+
+        executed, rejected = execute_plan(plan, state)
+        sync_special_progress_comments(state)
+        exec_block = "\n".join(f"- {line}" for line in executed) or "- *(none)*"
+        rej_block = ("\n\n### Skipped / Guardrail-Rejected\n" + "\n".join(f"- {line}" for line in rejected)) if rejected else ""
+        body = (
+            f"<!-- ceo-report status:done executed:{len(executed)} rejected:{len(rejected)} -->\n"
+            f"_CEO (`main` `{sha_main}` · [run]({RUN_URL}))_\n\n"
+            f"### Diagnosis\n{plan.get('diagnosis') or '(none)'}\n\n"
+            f"### Actions Executed ({len(executed)})\n{exec_block}{rej_block}\n\n"
+            f"### Snapshot & Next Focus\n"
+            f"- Pre-pass: `status:pick` `{m['unblocked_pick']}` unblocked / `{m['blocked_pick']}` blocked "
+            f"| open `agent/*` PRs `{m['open_agent_prs']}` (`{m['stuck_agent_prs']}` stuck) "
+            f"| `status:ready` `{m['actionable_ready']}` | `special` epics `{m['special_epics']}` (`{m['special_actionable']}` actionable) "
+            f"| `needs:human` `{m['needs_human']}`\n"
+            f"- Next focus: {plan.get('next_focus') or '(none)'}\n"
+        )
+        if len(body) > 60000:
+            body = body[:59800] + "\n\n[...truncated]\n"
+        finalize_issue(body, f"**Needs CEO #{ISSUE}:** executed {len(executed)}, rejected {len(rejected)}", existing_labels=fresh_labels)
+        print(f"needs-ceo: completed on {REPO}#{ISSUE} (executed={len(executed)}, rejected={len(rejected)})")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

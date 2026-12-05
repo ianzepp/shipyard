@@ -1,0 +1,382 @@
+#!/bin/bash
+# run-review: LLM review of one pull request (the pr-review job in .github/workflows/pr-review.yml),
+# on a dedicated faber-review lane. Runs pi via pi-json (--role pr-review, resolved from hub's
+# synced models.toml) with read-only tools (read, grep, find, ls) and posts one review via post-review.
+set -u
+WORK=$(git rev-parse --show-toplevel) || exit 2
+cd "$WORK" || exit 2
+TOOLS=${ORG_TOOLS:-$WORK/.github}
+HERE=${REVIEW_TOOLS:-$TOOLS/review}   # main's copy in CI (see the workflow)
+OUT=$RUNNER_TEMP/review-$PR
+mkdir -p "$OUT" "$WORK/.review"
+trap 'rm -rf "$WORK/.review"' EXIT
+
+# The material: the diff (also as a file in the checkout, so Claude can read all of it even
+# when it is too long for the prompt), the pull request, and the issue it fixes.
+# GitHub's diff API refuses pull requests over 20,000 lines (HTTP 406), and deleting a whole
+# emitter is that big; then the diff comes from git itself: the checkout is the pull request
+# merged into its base, so the merge commit's first parent is the base it was built on (not
+# the base branch's tip, which may have moved since) and HEAD^1..HEAD is exactly the change.
+# On a faber-review lane (.github/lane/prepare) origin is the LAN mirror, which holds no
+# refs/pull/* commits — but prepare fetched refs/pull/<N>/merge from GitHub, so both merge
+# parents are already local: fetch from origin only when HEAD^1 is somehow missing.
+if ! gh pr diff "$PR" -R "$REPO" > "$WORK/.review/pr.diff" 2>"$OUT/diff.err"; then
+  { git rev-parse -q --verify HEAD^1 >/dev/null || git fetch -q --depth 2 origin "$(git rev-parse HEAD)"; } \
+    && git diff HEAD^1 HEAD > "$WORK/.review/pr.diff" \
+    || { echo "cannot read the diff: $(cat "$OUT/diff.err")"; exit 2; }
+  echo "diff taken from git ($(wc -l < "$WORK/.review/pr.diff") lines): the API refused it"
+fi
+# A large diff is condensed so the review can read all of the real change: pure moves become one
+# line each, deleted files a list with their sizes (their old text is not under review; that nothing
+# still uses them is), and every other change stays in full. A deleted test file is the exception: what
+# it tested is under review, and the prompt sends the review to the raw diff for it. The raw diff stays in
+# .review/pr-full.diff. (11-23: a 2,114-file PR gave a 36,817-line diff, 24,699 of them deleted
+# files' text; the review read "only part" of it in 40 s and blocked on what it happened to see.)
+CONDENSED=0
+if [ "$(wc -l < "$WORK/.review/pr.diff")" -gt 6000 ] \
+   && { git rev-parse -q --verify HEAD^1 >/dev/null || git fetch -q --depth 2 origin "$(git rev-parse HEAD)"; } \
+   && git rev-parse -q --verify HEAD^1 >/dev/null; then
+  mv "$WORK/.review/pr.diff" "$WORK/.review/pr-full.diff"
+  {
+    echo "# Condensed diff of this pull request (the raw diff is .review/pr-full.diff)"
+    git -c diff.renameLimit=0 diff -M --shortstat HEAD^1 HEAD
+    echo
+    echo "## Deleted files (path, lines removed)"
+    git diff --diff-filter=D --numstat HEAD^1 HEAD | awk '{print "- " $3 " (" $2 " lines)"}'
+    echo
+    echo "## Every added, modified and edited-on-move file, in full"
+    git -c diff.renameLimit=0 diff -M --diff-filter=AMRTC HEAD^1 HEAD \
+      | awk '/^diff --git /{ if (blk != "" && !pure) printf "%s", blk; blk=""; pure=0 }
+             /^similarity index 100%/{ pure=1 }
+             { blk = blk $0 "\n" }
+             END { if (blk != "" && !pure) printf "%s", blk }'
+    echo
+    echo "## Moved without change (old -> new)"
+    git -c diff.renameLimit=0 diff -M --name-status HEAD^1 HEAD | awk '$1 == "R100" {print "- " $2 " -> " $3}'
+  } > "$WORK/.review/pr.diff"
+  CONDENSED=1
+  echo "diff condensed: $(wc -l < "$WORK/.review/pr-full.diff") raw lines -> $(wc -l < "$WORK/.review/pr.diff")"
+fi
+gh pr view "$PR" -R "$REPO" --json title,body,closingIssuesReferences > "$OUT/pr.json"
+TITLE=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['title'])" "$OUT/pr.json")
+BODY=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['body'] or '')" "$OUT/pr.json")
+ISSUES=$(python3 -c "import json,sys; print(' '.join(str(i['number']) for i in json.load(open(sys.argv[1]))['closingIssuesReferences']))" "$OUT/pr.json")
+# A progress pull request says "Refs #n" (it does not close the issue): judge it against that issue too.
+for n in $(printf '%s\n' "$BODY" | grep -oE '[Rr]efs #[0-9]+' | grep -oE '[0-9]+' | sort -u); do
+  case " $ISSUES " in *" $n "*) ;; *) ISSUES="$ISSUES $n" ;; esac
+done
+# The whole issue, body and every comment, as the agent was given it (read via $TOOLS, outside PR checkout).
+ISSUE_TEXT=""
+for n in $ISSUES; do
+  if [ -f "$TOOLS/agent/issue-thread" ] && T=$(python3 "$TOOLS/agent/issue-thread" "$REPO" "$n" 2>"$OUT/thread.err"); then
+    ISSUE_TEXT="$ISSUE_TEXT
+$T
+"
+  else
+    [ -f "$TOOLS/agent/issue-thread" ] && echo "could not read #$n whole ($(tail -c 300 "$OUT/thread.err")): its body only"
+    ISSUE_TEXT="$ISSUE_TEXT
+# Issue #$n: $(gh issue view "$n" -R "$REPO" --json title -q .title)
+
+$(gh issue view "$n" -R "$REPO" --json body -q .body)
+"
+  fi
+done
+[ -n "$ISSUE_TEXT" ] || ISSUE_TEXT="(This pull request names no issue it fixes; judge it against its own description.)"
+# Operator rulings (`language:ruled` or repo-configured gate ruled label) govern implementation and review.
+RULED=""
+RULINGS=""
+for n in $ISSUES; do
+  [ -f "$TOOLS/agent/ruling" ] || break
+  R=$(python3 "$TOOLS/agent/ruling" "$REPO" "$n" 2>"$OUT/ruling.err"); RC_RULING=$?
+  if [ $RC_RULING -gt 1 ]; then
+    echo "::error title=PR review did not run::could not read the labels of #$n (infrastructure, not a verdict). Re-run the job."
+    echo "**PR review did not run**: could not read the labels of #$n: $(tail -c 300 "$OUT/ruling.err"). This is infrastructure, not a finding; re-run the job." >> "$GITHUB_STEP_SUMMARY"
+    exit 2
+  fi
+  if [ $RC_RULING -eq 0 ]; then
+    RULED="$RULED #$n"
+    RULINGS="$RULINGS
+# The operator's ruling on #$n
+
+${R:-(No comment begins with Ruling: the issue body is what was ruled.)}
+"
+  fi
+done
+LANGUAGE_RULE=""
+[ -n "$RULED" ] && LANGUAGE_RULE="Issue${RULED} carries an operator ruling (shown under the issue above). A change that follows the ruling is approved; one that goes beyond it or contradicts it is blocking."
+[ -n "$RULINGS" ] && ISSUE_TEXT="$ISSUE_TEXT
+$RULINGS"
+# An issue that went through status:plan carries a plan its review cleared (read via $TOOLS, outside PR checkout).
+for n in $ISSUES; do
+  [ -f "$TOOLS/agent/approved-plan" ] || break
+  PLAN=$(python3 "$TOOLS/agent/approved-plan" "$REPO" "$n" 2>"$OUT/plan.err") \
+    || { echo "could not look up an approved plan for #$n: $(tail -c 300 "$OUT/plan.err")"; PLAN=""; }
+  [ -n "$PLAN" ] && ISSUE_TEXT="$ISSUE_TEXT
+# The approved plan for #$n
+
+The agent was told to follow this plan, and to say in its commit message where the code proved a
+step wrong. Departing from it with a stated reason is not a finding; departing silently is.
+
+$PLAN
+"
+done
+# The earlier review rounds on this pull request, each with its findings. Without them every
+# round judged afresh, and one round could block what the round before had accepted (11-22: PR 727
+# reverted a boundedness test its issue prescribed, on a round-2 finding against round 1's
+# judgment, and ran out of rounds).
+HISTORY=$(python3 "$HERE/review-history.py" "$PR" "$REPO") || { echo "review-history.py failed" >&2; exit 2; }
+
+# Latest trusted T0 multi-repo judge adjudication comment on this PR or its linked issue (if any).
+# Fail as infrastructure (exit 2) if the GitHub lookup fails, so binding rulings are never silently skipped.
+JUDGE_VERDICT=$(python3 - "$PR" "$REPO" "$TOOLS/lib" "$ISSUES" <<'PY' 2>"$OUT/judge.err"
+import json, re, subprocess, sys
+pr, repo, lib_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+linked_issues = [x for x in (sys.argv[4] if len(sys.argv) > 4 else "").split() if x.isdigit()]
+sys.path.insert(0, lib_dir)
+import config as shipyard_config
+trusted_bots = shipyard_config.trusted_bots()
+# Use the checked-out PR head SHA (HEAD^2 on GitHub's merge commit, else HEAD) so the
+# verdict comparison always matches the exact tree being reviewed.
+r_head = subprocess.run(["git", "rev-parse", "-q", "--verify", "HEAD^2"], capture_output=True, text=True)
+if r_head.returncode != 0 or not r_head.stdout.strip():
+    r_head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True)
+if r_head.returncode != 0 or not r_head.stdout.strip():
+    sys.exit("could not determine checked-out PR head SHA")
+pr_sha = r_head.stdout.strip()
+r_cm = subprocess.run(["gh", "api", "--paginate", f"repos/{repo}/issues/{pr}/comments", "-q", ".[]"], capture_output=True, text=True)
+if r_cm.returncode != 0:
+    sys.exit(f"issues/{pr}/comments: {(r_cm.stderr or r_cm.stdout).strip()[-200:]}")
+trusted = ("OWNER", "MEMBER", "COLLABORATOR")
+perm_cache = {}
+def is_trusted(c):
+    if c.get("author_association") in trusted:
+        return True
+    login = (c.get("user") or {}).get("login", "")
+    if not login:
+        return False
+    if login in trusted_bots:
+        return True
+    if login not in perm_cache:
+        r_p = subprocess.run(["gh", "api", f"repos/{repo}/collaborators/{login}/permission"], capture_output=True, text=True)
+        if r_p.returncode != 0:
+            sys.exit(f"collaborators/{login}/permission: {(r_p.stderr or r_p.stdout).strip()[-200:]}")
+        perm_cache[login] = json.loads(r_p.stdout).get("permission", "") in ("admin", "maintain", "write")
+    return perm_cache[login]
+
+pr_verdicts = []
+for line in r_cm.stdout.splitlines():
+    if not line.strip():
+        continue
+    c = json.loads(line)
+    body = (c.get("body") or "").strip()
+    if body.startswith("<!-- judge-verdict") and is_trusted(c):
+        pr_verdicts.append(body)
+
+pr_result = None
+pr_binding = False
+if pr_verdicts:
+    latest = pr_verdicts[-1]
+    m = re.search(r"<!-- judge-verdict sha:([0-9a-f]+)", latest)
+    v_sha = m.group(1) if m else ""
+    if not v_sha:
+        pr_result = f"NONBINDING\n_Status: verdict has no commit SHA (non-binding context only)_\n\n{latest}"
+    else:
+        chk = subprocess.run(["git", "merge-base", "--is-ancestor", v_sha, pr_sha], capture_output=True)
+        if chk.returncode != 0:
+            pr_result = f"NONBINDING\n_Status: judge commit `{v_sha}` is not an ancestor of PR head `{pr_sha[:12]}` (non-binding for OVERRULE; cannot verify intervening changes)_\n\n{latest}"
+        else:
+            # Diff against HEAD (the actual merged tree under review, capturing both PR and base changes).
+            r_diff = subprocess.run(["git", "diff", "--no-renames", "--name-only", "-z", v_sha, "HEAD"], capture_output=True, text=True)
+            if r_diff.returncode != 0:
+                sys.exit(f"git diff {v_sha} HEAD failed: {(r_diff.stderr or r_diff.stdout).strip()[-200:]}")
+            changed = [p for p in r_diff.stdout.split("\0") if p]
+            clist = ", ".join(f"`{p}`" for p in changed) if changed else "(none)"
+            pr_result = f"BINDING\n_Status: judge commit `{v_sha}` vs reviewed tree `HEAD` (`{pr_sha[:12]}`). Files changed since ruling ({len(changed)}): {clist}_\n\n{latest}"
+            pr_binding = True
+
+issue_verdicts = []
+if not pr_binding:
+    for iss_n in linked_issues:
+        r_ic = subprocess.run(["gh", "api", "--paginate", f"repos/{repo}/issues/{iss_n}/comments", "-q", ".[]"], capture_output=True, text=True)
+        if r_ic.returncode != 0:
+            sys.exit(f"issues/{iss_n}/comments: {(r_ic.stderr or r_ic.stdout).strip()[-200:]}")
+        for line in r_ic.stdout.splitlines():
+            if not line.strip():
+                continue
+            c = json.loads(line)
+            body = (c.get("body") or "").strip()
+            if body.startswith("<!-- judge-verdict") and is_trusted(c):
+                issue_verdicts.append(body)
+
+if pr_binding:
+    print(pr_result)
+elif issue_verdicts:
+    print(f"BINDING\n_Status: binding issue-level T0 Judge guidance posted on linked issue before this PR attempt._\n\n{issue_verdicts[-1]}")
+elif pr_result:
+    print(pr_result)
+PY
+) || {
+  echo "::error title=PR review did not run::could not read PR judge comments ($(tail -c 300 "$OUT/judge.err"))"
+  exit 2
+}
+JUDGE_MODE=$(printf '%s\n' "$JUDGE_VERDICT" | head -n 1)
+JUDGE_BODY=$(printf '%s\n' "$JUDGE_VERDICT" | tail -n +2)
+DIFF_LINES=$(wc -l < "$WORK/.review/pr.diff" | tr -d ' ')
+DIFF_BYTES=$(wc -c < "$WORK/.review/pr.diff" | tr -d ' ')
+DIFF_STAT=""
+if git rev-parse -q --verify HEAD^1 >/dev/null 2>&1; then
+  DIFF_STAT=$(git diff --stat HEAD^1 HEAD 2>/dev/null || true)
+fi
+# Strip Cargo.lock hunks from the inline diff (stat line above already shows it changed).
+python3 - "$WORK/.review/pr.diff" "$OUT/pr-inline.diff" <<'PY'
+import sys
+src, dst = sys.argv[1], sys.argv[2]
+out, skip = [], False
+for line in open(src, errors="replace"):
+    if line.startswith("diff --git "):
+        skip = line.startswith("diff --git a/Cargo.lock ")
+    if not skip:
+        out.append(line)
+open(dst, "w").write("".join(out))
+PY
+INLINE_CAP=50000
+DIFF_INLINE=$(python3 -c 'import sys; sys.stdout.write(sys.stdin.buffer.read(int(sys.argv[1])).decode("utf-8", "ignore"))' "$INLINE_CAP" < "$OUT/pr-inline.diff")
+TRUNC_NOTE=""
+if [ "$(wc -c < "$OUT/pr-inline.diff" | tr -d ' ')" -gt "$INLINE_CAP" ]; then
+  SHOWN_LINES=$(printf '%s' "$DIFF_INLINE" | wc -l | tr -d ' ')
+  TRUNC_NOTE="
+[TRUNCATED at ~50 KB (~$SHOWN_LINES lines shown of $DIFF_LINES total; $DIFF_BYTES bytes in .review/pr.diff, Cargo.lock hunks omitted inline) — read the remainder in .review/pr.diff]"
+fi
+
+REVIEW_ADDENDUM=$(python3 - "$TOOLS/lib" "$WORK" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import config as shipyard_config
+print(shipyard_config.prompt_addendum("review", sys.argv[2]))
+PY
+)
+cat > "$OUT/prompt.md" <<EOF
+You are reviewing a pull request to repository "$REPO". You have read-only
+tools (read, grep, find, ls) at the pull request's merged state; you cannot run anything.
+
+# Pull request: $TITLE
+
+$BODY
+
+# What it is meant to do
+
+The issue(s) below, whole: judge the pull request against all of each, the comments included.
+**CTO rulings (\`_CTO:\` / \`<!-- cto-opinion -->\` / \`<!-- cto-outcome: -->\`) are binding technical authority:** never override a CTO decision, never re-open a settled design choice, and never block a PR for following a CTO ruling unless a newer commit on \`main\` demonstrably invalidates its factual premise (cite the exact conflicting SHA).
+
+$ISSUE_TEXT
+$( [ -n "$HISTORY" ] && printf '\n# Earlier review rounds on this pull request\n\nEach round below was already given to the agent, which changed the code to follow it. Your review continues them; it does not start over:\n- Do not block what an earlier round accepted, and do not ask for the opposite of a fix an earlier round asked for.\n- Check every earlier blocking finding: one still unfixed stays blocking; a fixed one is not repeated.\n- A new blocking finding is ONLY allowed if it is a concrete bug introduced in code changed since the last reviewed commit — NEVER raise new findings on code that already existed in an earlier round.\n\n%s\n' "$HISTORY" )
+$( [ "$JUDGE_MODE" = BINDING ] && printf '\n# T0 Judge Ruling (binding)\n\nA T0 Judge has inspected this PR and issued the adjudication below:\n- Any finding the Judge ruled **`OVERRULE REVIEWER`** is **binding** for all files not listed in "Files changed since ruling" above — do NOT re-raise it as blocking.\n- Any finding the Judge ruled **`UPHOLD REVIEWER`** remains blocking until fixed (check whether the current diff fixes it).\n- Do not second-guess cross-repo coverage the Judge verified in sibling repos you cannot see.\n\n%s\n' "$JUDGE_BODY" )
+$( [ "$JUDGE_MODE" = NONBINDING ] && printf '\n# T0 Multi-Repo Judge Ruling (OVERRULE non-binding — commit not a verified ancestor)\n\nThe judge comment below could not be verified as an ancestor of the reviewed tree:\n- Its `OVERRULE REVIEWER` rulings are NOT binding; review those normally.\n- Any finding the Judge ruled **`UPHOLD REVIEWER`** STILL remains blocking until fixed (verify against the current diff).\n\n%s\n' "$JUDGE_BODY" )
+
+# Diff summary
+$( [ -n "$DIFF_STAT" ] && printf '\`\`\`\n%s\n\`\`\`\n' "$DIFF_STAT" )
+# The diff ($DIFF_LINES lines; full copy in .review/pr.diff; Cargo.lock hunks omitted inline)
+$( [ "$CONDENSED" = 1 ] && printf 'This diff is large and was condensed: read every added, modified, and edited-on-move file; pure moves need no reading beyond their list. The raw diff is .review/pr-full.diff if you need deleted test text.\n' )
+
+\`\`\`diff
+$DIFF_INLINE
+\`\`\`$TRUNC_NOTE
+
+# Scope (strict)
+
+Review ONLY the diff and the immediately enclosing functions or callers needed to verify correctness.
+- Do NOT survey the repository, audit untouched files, or hunt for pre-existing nearby problems.
+- Do NOT grep the tree for Rust references to deleted \`.rs\` files (CI's \`build\` check catches dead Rust references).
+  For deleted non-\`.rs\` files (scripts, workflows, locale/corpus paths), do a quick grep to ensure nothing still invokes them.
+- \`AGENTS.md\` (if present in the repository) applies.
+- You may consult the installed Shipyard skills \`correctness\` (behavioral/invariant bugs) and
+  \`poker-face\` (requirement and \`Ruling\` truth) as advisory checklists only; this prompt, its JSON
+  schema, and \`AGENTS.md\` strictly override them (read-only; never require disallowed builds or
+  workspace-wide test runs).
+
+# How to judge it
+
+A pull request should normally complete the whole issue ("Fixes"); a partial progress PR ("Refs")
+is a last resort (when near budget or blocked outside the lane) and must be a cohesive, substantive
+part that builds, breaks nothing, and leaves nothing half-built reachable by a program. **"Done when" describes expectations; tests
+and the corpus represent verified outcomes.** Put exact validation in the tests and corpus files
+rather than micromanaging verbatim checklist wording:
+- **Every expectation of the issue is addressed:** a substantive expectation (functional, compatibility, performance, or docs) missing or shrunk is open -> blocking under "Fixes".
+- **Verify the actual tests:** check that tests in the diff exist, assert real behavior, and actually verify the fix. "Met" needs evidence that ran — not unrun fixtures, skipped, failed, or self-compared checks -> blocking under "Fixes".
+- **Do NOT block on fork-PR self-hosted runner guards:** Public repos must gate self-hosted runner jobs with \`github.event.pull_request.head.repo.full_name == github.repository\` so external fork PRs never execute on self-hosted lanes.
+- **Do NOT block on over-specified, lane-prohibited, or ignored verification commands:** Never block on overly prescriptive "done when" items asking for workspace-wide test suites, ignored external-toolchain tests, timing/speedup gates, or pre-existing unrelated failures on \`main\`. Focused tests covering the changed behavior and green CI satisfy those expectations.
+
+Classify findings strictly into two severities (omit minor nits, style opinions, or formatting — return \`findings: []\` on clean PRs):
+- **\`blocking\`** (holds the merge — reserve strictly for critical showstoppers that **must not** land on \`main\`):
+  - breaks compilation, CI, or an existing test;
+  - corrupts data/memory or leaves a reachable path panicking/broken in normal usage;
+  - misses or violates an explicit requirement or \`Ruling\` of the issue;
+  - deletes, skips, or weakens a test without justification;
+  - hands in a zero-progress, busywork, or premature micro-slice \`Refs\` (partial) PR:
+    - test-only bug-pinning scratchpads (\`.expect_err(...)\` asserting the bug is still broken with
+      zero production fix), unwired dead scaffolding (\`#[allow(dead_code)]\` items, unused
+      parameters, or dispatch arms that unconditionally return \`Err(NotYetImplemented)\` with
+      unreachable tails), or duplicate test padding while deferring the issue's actual fix;
+    - premature micro-slicing on a fresh round-1 agent PR: ONLY when the PR body carries a
+      non-resumed \`_Agent: ... · round 1 (\`implement\`|\`part\`) · X/Y min_\` header well under
+      budget (e.g. under half the budget, without \`· resumed\`) and hands in a small \`Refs\`
+      fragment while straightforward, unblocked in-lane requirements from the issue remain
+      untouched. Never apply this fresh block to human PRs (no \`_Agent:\` header), \`fix\`/\`merge\`
+      rounds, \`· resumed\` runs, \`Refs\` PRs that spent most of their budget on substantial
+      progress, or \`Refs\` PRs whose only remaining items are blocked outside the lane
+      (unavailable hardware, another repo, or an operator ruling).
+  - raises a frozen file-size/hygiene ceiling or strips localization templates without justification.
+- **\`follow-up\`** (does **not** hold the merge — automatically filed as a new \`status:triage\` issue referencing this PR):
+  - real bugs, edge cases, missing secondary target parity/tests, or residual technical debt that should be tracked and fixed later, but are **not** critical enough to block landing this PR.
+Report only what you verified. Do not report formatting. Empty findings is expected for clean PRs. Never block on code you did not read.
+
+**Stop multi-round nitpicking & goalpost-moving:**
+- **Proportionality:** Speculative "what if" edge cases or minor heuristic imperfections in
+  non-gating developer/reporting scripts are never blocking — omit them (\`findings: []\`).
+- **On round 2+:** verify ONLY that the prior blocking findings were resolved and that the commits
+  since the last reviewed SHA did not introduce a real new bug. Do **not** invent new blockers on
+  code that was already present in an earlier round, never demand extra runtime/toolchain test runs
+  beyond Studio CI, and never ping-pong on style/ordering when the author reasonably implemented
+  what an earlier review asked for.
+
+The issue decides the approach: following its prescribed design or ruling is not blocking.
+
+**Test changes:** list every test this change deletes, marks \`#[ignore]\`, or weakens (assertion removed,
+tolerance widened, expectation changed, corpus case removed). Read deleted or weakened test changes in full
+(in \`.review/pr.diff\`, or \`.review/pr-full.diff\` when condensed) — a deleted test file is never skipped.
+Each needs justification shown by the change
+(code under test removed/retired, coverage moved to a named replacement, wrong old expectation with evidence,
+or \`#[ignore]\` for real external hardware/tool). Unjustified test weakening is blocking. Mention in the
+summary how many tests were deleted/ignored/weakened.
+
+Repository rules (blocking when broken):
+- Tests are never weakened or removed to get green.
+- Commit messages and code never name internal work handles or branches.
+$( [ -n "$LANGUAGE_RULE" ] && printf -- '- %s\n' "$LANGUAGE_RULE" )
+$( [ -n "$REVIEW_ADDENDUM" ] && printf '\n# Repository-specific review rules\n\n%s\n' "$REVIEW_ADDENDUM" )
+EOF
+
+# The review: read-only tools via pi-json (resolves `pr-review` role from hub's models.toml).
+# GH_TOKEN is stripped inside pi-json; throttling is retried with backoff.
+PI_JSON="$HERE/pi-json"
+[ -x "$PI_JSON" ] || PI_JSON="$TOOLS/agent/pi-json"
+python3 "$PI_JSON" --max-seconds 1440 --role pr-review "$OUT/prompt.md" "$HERE/schema.json" "$OUT/claude.json" 2> "$OUT/claude.err"
+RC=$?
+rm -rf "$WORK/.review"
+if [ $RC -ne 0 ]; then
+  tail -c 2000 "$OUT/claude.err"
+  echo "::error title=LLM review did not run::Review exited $RC (infrastructure, not a verdict). Re-run the job."
+  echo "**LLM review did not run** (exited $RC). This is infrastructure, not a finding; re-run the job." >> "$GITHUB_STEP_SUMMARY"
+  exit 2
+fi
+# The verdict comes only from the file post-review writes last; any other ending (a crash, an
+# invalid answer) is a review that did not complete, never blocking findings.
+export VERDICT_FILE=$OUT/verdict
+rm -f "$VERDICT_FILE"
+python3 "$HERE/post-review" "$OUT/claude.json" "$PR"
+case "$(cat "$VERDICT_FILE" 2>/dev/null)" in
+  clear)    echo "**PR review: no blocking findings.**" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"; exit 0 ;;
+  blocking) echo "::error title=PR review: blocking findings::See the review on the pull request."; exit 1 ;;
+  *)        echo "::error title=PR review did not run::The review did not complete (infrastructure, not a verdict). Re-run the job."
+            echo "**PR review did not run** (no verdict was written). Re-run the job." >> "${GITHUB_STEP_SUMMARY:-/dev/null}"; exit 2 ;;
+esac

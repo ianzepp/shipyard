@@ -1,0 +1,335 @@
+#!/usr/bin/env python3
+"""run-status-plan: event-driven status:plan runner invoked by org-status-plan.yml.
+
+Triggered immediately when `status:plan` is applied to an issue (or via workflow_dispatch).
+Clarifies WHAT is being asked and DONE WHEN (without deep codebase mapping), replaces/appends a
+single fenced `<!-- plan --> ... <!-- /plan -->` section in place in the issue body, posts a 1-line
+`<!-- agent-plan -->` marker comment, and transitions `status:plan` -> `status:ready` (letting
+event-driven `status-ready.yml` promote to `status:pick` when `status:auto` is set).
+
+Env: REPO, ISSUE, GH_TOKEN, RUN_ID, RUN_URL, ORG_TOOLS, optional ACTOR, EVENT_NAME, MODELS_TOML.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+from urllib.parse import quote
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import config as shipyard_config
+import gh_tokens
+
+REPO = os.environ["REPO"]
+ISSUE = int(os.environ["ISSUE"])
+ACTOR = os.environ.get("ACTOR", "")
+EVENT_NAME = os.environ.get("EVENT_NAME", "issues")
+RUN_ID = os.environ.get("RUN_ID", "0")
+RUN_URL = os.environ.get("RUN_URL", "")
+ORG_TOOLS = Path(os.environ.get("ORG_TOOLS") or Path(__file__).resolve().parents[1])
+MODELS_TOML = shipyard_config.resolve_models_toml()
+LABEL = "status:plan"
+TRUSTED_ASSOC = {"OWNER", "MEMBER", "COLLABORATOR"}
+TRUSTED_BOTS = shipyard_config.trusted_bots()
+SKIP_LABELS = shipyard_config.skip_labels()
+_PERM_CACHE: dict[str, bool] = {}
+
+
+def gh(*args: str, check: bool = True) -> str:
+    return gh_tokens.run_gh(args, timeout=90, check=check)
+
+
+def gh_json(*args: str, check: bool = True):
+    out = gh(*args, check=check)
+    if not out.strip():
+        return None
+    return json.loads(out)
+
+
+def has_write_access(login: str) -> bool:
+    if not login:
+        return False
+    if login in TRUSTED_BOTS:
+        return True
+    if login not in _PERM_CACHE:
+        resp = gh_json("api", f"repos/{REPO}/collaborators/{quote(login, safe='')}/permission", check=False) or {}
+        _PERM_CACHE[login] = resp.get("permission", "") in ("admin", "maintain", "write")
+    return _PERM_CACHE[login]
+
+
+def is_trusted(item: dict) -> bool:
+    if item.get("author_association") in TRUSTED_ASSOC:
+        return True
+    login = (item.get("user") or {}).get("login") or ""
+    return has_write_access(login)
+
+
+def never_worked(labels: set[str]) -> bool:
+    skip = set(SKIP_LABELS)
+    if "language:ruled" in labels:
+        skip.discard("language")
+    return bool(skip & labels) or any(lb == "peer" or lb.startswith("peer:") for lb in labels)
+
+
+def add_labels(names: list[str], existing: set[str]) -> None:
+    to_add = [lb for lb in names if lb not in existing]
+    if not to_add:
+        return
+    cmd = ["api", f"repos/{REPO}/issues/{ISSUE}/labels"]
+    for lb in to_add:
+        cmd.extend(["-f", f"labels[]={lb}"])
+    gh(*cmd)
+
+
+def delete_label(lb: str) -> None:
+    proc = subprocess.run(
+        ["gh", "api", "-X", "DELETE", f"repos/{REPO}/issues/{ISSUE}/labels/{quote(lb, safe='')}"],
+        capture_output=True, text=True, timeout=90,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout).strip()
+        if "404" in err or "Not Found" in err:
+            return
+        raise RuntimeError(f"DELETE label {lb}: {err[:300]}")
+
+
+def trigger_label(lb: str, existing: set[str]) -> None:
+    """Apply a workflow-triggering label, re-applying it if already present so GitHub emits `labeled`."""
+    if lb in existing:
+        delete_label(lb)
+    for attempt in (1, 2):
+        try:
+            gh("api", f"repos/{REPO}/issues/{ISSUE}/labels", "-f", f"labels[]={lb}")
+            return
+        except RuntimeError:
+            if attempt == 2:
+                raise
+
+
+def remove_labels(names: tuple[str, ...], existing: set[str]) -> None:
+    for lb in names:
+        if lb in existing:
+            delete_label(lb)
+
+
+def clear_label() -> None:
+    gh("api", "-X", "DELETE", f"repos/{REPO}/issues/{ISSUE}/labels/{quote(LABEL, safe='')}", check=False)
+
+
+def issue_of(branch: str) -> int | None:
+    m = re.search(r"(?:^|/)issue-(\d+)(?:$|[^0-9])", branch or "")
+    return int(m.group(1)) if m else None
+
+
+def has_open_pr() -> bool:
+    pages = gh_json("api", "--paginate", "--slurp", f"repos/{REPO}/pulls?state=open&per_page=100", check=False) or []
+    prs = [p for pg in pages for p in (pg if isinstance(pg, list) else [pg])]
+    for p in prs:
+        head_repo = ((p.get("head") or {}).get("repo") or {}).get("full_name") or ""
+        if head_repo != REPO:
+            continue
+        if issue_of((p.get("head") or {}).get("ref") or "") == ISSUE:
+            return True
+    return False
+
+
+def post_infra_failure(reason: str) -> int:
+    print(f"::error title=Status Plan did not complete::{reason}", file=sys.stderr)
+    body = (
+        f"<!-- agent-plan-failed run:{RUN_ID} round:1 -->\n"
+        f"**Plan did not complete:** {reason} This is infrastructure, not a verdict on the issue. ([run]({RUN_URL}))"
+    )
+    gh("api", f"repos/{REPO}/issues/{ISSUE}/comments", "-f", f"body={body}", check=False)
+    return 2
+
+
+def apply_labels() -> str:
+    fresh = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
+    existing = {lb["name"] for lb in (fresh.get("labels") or [])}
+    if "language" in existing and "language:ruled" not in existing:
+        add_labels(["status:parked", "needs:human"], existing)
+        remove_labels((LABEL, "status:reject", "status:plan-review", "status:auto", "status:ready", "status:pick", "status:claimed"), existing)
+        return "parked (unruled language)"
+
+    drop = (LABEL, "status:plan-review", "status:parked", "status:reject", "needs:human", "needs-human", "status:triage", "status:pick", "status:claimed")
+    if "status:auto" in existing:
+        # Remove hold labels before emitting status:ready so status-ready.yml sees clean state.
+        remove_labels(drop, existing)
+        trigger_label("status:ready", existing)
+    else:
+        add_labels(["status:ready"], existing)
+        remove_labels(drop, existing)
+    return "ready"
+
+
+def main() -> int:
+    if MODELS_TOML.exists():
+        cfg = tomllib.loads(MODELS_TOML.read_text())
+        if not cfg.get("flows", {}).get("plan", True):
+            print("plan flow is paused in models.toml; skipping")
+            return 0
+
+    repo_info = gh_json("api", f"repos/{REPO}") or {}
+    is_public = not bool(repo_info.get("private", False))
+    if is_public and not has_write_access(ACTOR):
+        print(f"skipping {REPO}#{ISSUE}: triggering actor {ACTOR!r} lacks write access on public repo")
+        return 0
+
+    iss = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
+    if "pull_request" in iss:
+        print(f"skipping {REPO}#{ISSUE}: this workflow handles issues, not pull requests")
+        return 0
+    if iss.get("state") != "open":
+        print(f"skipping {REPO}#{ISSUE}: issue is {iss.get('state')}")
+        return 0
+    existing = {lb["name"] for lb in (iss.get("labels") or [])}
+    if EVENT_NAME == "issues" and LABEL not in existing:
+        print(f"skipping {REPO}#{ISSUE}: {LABEL} already cleared")
+        return 0
+    if is_public and not is_trusted(iss):
+        print(f"skipping {REPO}#{ISSUE}: untrusted issue author on public repo")
+        clear_label()
+        return 0
+    if existing & (shipyard_config.skip_labels() - {"epic", "other-repo", "language"}):
+        print(f"skipping {REPO}#{ISSUE}: orchestration/tracking issue")
+        clear_label()
+        return 0
+
+    if any(lb == "peer" or lb.startswith("peer:") for lb in existing):
+        print(f"skipping {REPO}#{ISSUE}: peer-labelled issue")
+        return 0
+
+    if "language" in existing and "language:ruled" not in existing:
+        gh("api", f"repos/{REPO}/issues/{ISSUE}/comments", "-f",
+           f"body=Plan skipped: it is labelled `language` (the operator's). `{LABEL}` removed.")
+        remove_labels((LABEL, "status:auto"), existing)
+        print(f"status-plan: skipped {REPO}#{ISSUE} (unruled language)")
+        return 0
+
+    if "other-repo" in existing:
+        gh("api", f"repos/{REPO}/issues/{ISSUE}/comments", "-f",
+           f"body=Plan skipped: it is labelled `other-repo`. `{LABEL}` removed.")
+        remove_labels((LABEL,), existing)
+        print(f"status-plan: skipped {REPO}#{ISSUE} (other-repo)")
+        return 0
+
+    if has_open_pr():
+        print(f"skipping {REPO}#{ISSUE}: issue has an open PR")
+        return 0
+
+    sha = subprocess.check_output(["git", "rev-parse", "--short=10", "HEAD"], text=True).strip()
+    issue_thread = ORG_TOOLS / "agent" / "issue-thread"
+    ruling_script = ORG_TOOLS / "agent" / "ruling"
+    pi_json = ORG_TOOLS / "agent" / "pi-json"
+    plan_post = ORG_TOOLS / "plan" / "plan-post"
+
+    with tempfile.TemporaryDirectory(prefix=f"status-plan-{ISSUE}-", dir=os.environ.get("RUNNER_TEMP") or None) as td:
+        out = Path(td)
+        r_thread = subprocess.run(["python3", str(issue_thread), REPO, str(ISSUE)], capture_output=True, text=True, timeout=90)
+        if r_thread.returncode != 0:
+            return post_infra_failure("could not read the issue.")
+        issue_md = r_thread.stdout
+
+        r_ruling = subprocess.run(["python3", str(ruling_script), REPO, str(ISSUE)], capture_output=True, text=True, timeout=90)
+        if r_ruling.returncode > 1:
+            return post_infra_failure(f"could not read the issue's labels: {r_ruling.stderr.strip()[-300:]}")
+        if r_ruling.returncode == 0:
+            ruling_body = r_ruling.stdout.strip() or "(No comment begins with Ruling: the issue body is what was ruled.)"
+            plan_rule = (
+                "This issue carries `language:ruled`: the operator has ruled on its language change (below). "
+                "Treat the ruling as settled; only note questions the ruling explicitly leaves open.\n\n"
+                "The operator's ruling on this language change (it governs the issue body where they differ):\n\n"
+                f"{ruling_body}\n"
+            )
+        else:
+            plan_rule = "If a design/policy decision requires the operator, list it under Open Questions instead of settling it."
+
+        plan_addendum = shipyard_config.prompt_addendum("plan")
+        addendum_line = f"\n- Repository-specific rules:\n{plan_addendum}" if plan_addendum else ""
+        prompt = f"""You clarify the specification for one GitHub issue in repository "{REPO}" at commit `{sha}` (`main`).
+Your output will be placed in a `## Plan` section at the bottom of the issue body right underneath
+the original description.
+
+**Time & scope budget (CRITICAL):**
+- Finish in **1–2 minutes** (hard cap 5 minutes). Do NOT do a deep codebase research tour.
+- Your job is **WHAT** is being asked and **DONE WHEN** — NOT **HOW** to implement it.
+- Do **NOT** map out files, line numbers, function names, or step-by-step code edits. Finding
+  the right files and writing the code is the implementing agent's job.
+- Do **NOT** repeat or paraphrase what is already stated clearly in the original issue body.
+  Only write the **delta**: missing requirements, edge cases, out-of-scope boundaries, corrections
+  to obviously drifted premises (e.g., a renamed flag/attribute/module if you notice one in a quick
+  check), and crisp observable acceptance criteria.
+
+**Rules:**
+- **CTO rulings (`_CTO:` / `<!-- cto-opinion -->`) are binding technical authority.** Never override or reopen a settled CTO decision.
+- {plan_rule}
+- Only include verifiable, in-lane executable acceptance criteria in Done when.{addendum_line}
+- Output pure Markdown only (no preamble, no closing remarks, no `<!-- plan -->` wrapper — the wrapper is added automatically). Keep it under ~200 words.
+
+Use only the sections that actually add new information (omit empty sections):
+- **Corrections** — Only if the original description has a stale/wrong premise; one bullet each.
+- **Clarifications & Boundaries** — Ambiguities resolved, key edge cases, and what is explicitly out of scope (1–4 short bullets).
+- **Done when** — 1–4 crisp, observable acceptance checks (behavior or test outcomes, not file checklists).
+- **Open Questions** — Only if a genuine human-only product/language decision is missing; otherwise omit.
+
+{issue_md}
+"""
+        prompt_path = out / "plan-prompt.md"
+        plan_md_path = out / "plan.md"
+        plan_json_path = out / "plan.json"
+        validated_plan_path = out / "validated-plan.md"
+        prompt_path.write_text(prompt)
+
+        llm_env = gh_tokens.scrub_env()
+        proc = subprocess.run(
+            ["python3", str(pi_json), "--max-seconds", "300", "--role", "plan", "--raw", str(prompt_path), str(plan_md_path)],
+            capture_output=True, text=True, env=llm_env,
+        )
+        if proc.stderr:
+            print(proc.stderr[-1500:], file=sys.stderr)
+        if proc.returncode != 0 or not plan_md_path.exists():
+            return post_infra_failure("the planner exited non-zero.")
+
+        plan_json_path.write_text(json.dumps({"structured_output": {"plan": plan_md_path.read_text()}}))
+        r_val = subprocess.run(["python3", str(plan_post), "plan", str(plan_json_path)], capture_output=True, text=True)
+        if r_val.returncode != 0 or not r_val.stdout.strip():
+            return post_infra_failure("the planner gave no valid plan.")
+        validated_plan_path.write_text(r_val.stdout)
+
+        # Re-verify issue state/label and fetch fresh body right before mutating so concurrent edits or cancels win.
+        fresh_iss = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
+        fresh_labels = {lb["name"] for lb in (fresh_iss.get("labels") or [])}
+        if fresh_iss.get("state") != "open":
+            print(f"skipping post-plan mutation on {REPO}#{ISSUE}: issue is now {fresh_iss.get('state')}")
+            return 0
+        if EVENT_NAME == "issues" and LABEL not in fresh_labels:
+            print(f"skipping post-plan mutation on {REPO}#{ISSUE}: {LABEL} was removed while running")
+            return 0
+        body_path = out / "issue-body.md"
+        body_path.write_text(fresh_iss.get("body") or "")
+        r_upd = subprocess.run(
+            ["python3", str(plan_post), "update-body", str(body_path), str(validated_plan_path), sha],
+            capture_output=True, text=True,
+        )
+        if r_upd.returncode != 0 or not r_upd.stdout.strip():
+            return post_infra_failure("could not render updated issue body.")
+
+        new_body_path = out / "new-body.md"
+        new_body_path.write_text(r_upd.stdout)
+        gh("api", "-X", "PATCH", f"repos/{REPO}/issues/{ISSUE}", "-F", f"body=@{new_body_path}")
+        marker_body = f"<!-- agent-plan run:{RUN_ID} round:1 -->\n_Plan section updated in issue body at `{sha}` ([run]({RUN_URL}))._"
+        plan_url = gh("api", f"repos/{REPO}/issues/{ISSUE}/comments", "-f", f"body={marker_body}", "-q", ".html_url").strip()
+        outcome = apply_labels()
+        print(f"status-plan: #{ISSUE} updated issue body ({plan_url}) -> {outcome}")
+        summary = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary:
+            with open(summary, "a") as sf:
+                sf.write(f"**Status Plan #{ISSUE}:** `{outcome}` ({plan_url})\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

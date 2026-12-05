@@ -1,0 +1,429 @@
+"""Unit tests for scripts/ceo/run-needs-ceo proactive process-fixing logic and guardrails."""
+import importlib.machinery
+import importlib.util
+import unittest
+from pathlib import Path
+from unittest import mock
+
+SCRIPT_PATH = Path(__file__).resolve().parent / "run-needs-ceo"
+
+
+def _load_ceo():
+    loader = importlib.machinery.SourceFileLoader("run_needs_ceo_mod", str(SCRIPT_PATH))
+    spec = importlib.util.spec_from_loader("run_needs_ceo_mod", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+ceo = _load_ceo()
+
+
+def _issue(num: int, labels: list[str], *, blocked_by: int = 0, sub_total: int = 0, sub_done: int = 0,
+           state: str = "open", title: str = "", body: str = "", assignees: list[str] | None = None,
+           updated_at: str = "2026-12-05T10:00:00Z") -> dict:
+    return {
+        "id": 10000 + num,
+        "number": num,
+        "title": title or f"Issue {num}",
+        "body": body,
+        "state": state,
+        "updated_at": updated_at,
+        "labels": [{"name": lb} for lb in labels],
+        "assignees": [{"login": a} for a in (assignees or [])],
+        "issue_dependencies_summary": {"blocked_by": blocked_by, "blocking": 0},
+        "sub_issues_summary": {"total": sub_total, "completed": sub_done},
+        "author_association": "MEMBER",
+        "comments": 2,
+    }
+
+
+def _base_state(by_num: dict[int, dict], **overrides) -> dict:
+    state = {
+        "is_public": False,
+        "timer_triggered": True,
+        "force": False,
+        "flows": {"status_pick": True, "triage": True, "needs_ceo": True},
+        "telemetry": {"quota_holds": []},
+        "metrics": {
+            "total_open_issues": len(by_num),
+            "unblocked_pick": 5,
+            "blocked_pick": 0,
+            "actionable_ready": 10,
+            "blocked_ready": 0,
+            "open_agent_prs": 5,
+            "stuck_agent_prs": 0,
+            "stale_claimed": 0,
+            "stalled_triage": 0,
+            "done_parents": 0,
+            "legacy_parked_no_human": 0,
+            "unlabeled_leaf": 0,
+            "assigned_no_human": 0,
+            "unpicked_p0": 0,
+            "special_epics": 0,
+            "special_actionable": 0,
+            "needs_human": 0,
+            "unruled_language": 0,
+            "active_triage_labels": 0,
+            "active_runs_by_workflow": {},
+            "stage_counts": {},
+        },
+        "by_num": by_num,
+        "busy_issues": set(),
+        "pr_by_issue": {},
+        "special_epics": [],
+        "special_issue_nums": set(),
+        "stuck_agent_prs": [],
+        "unblocked_pick": [],
+        "blocked_pick": [],
+        "actionable_ready": [],
+        "blocked_ready": [],
+        "stale_claimed": [],
+        "stalled_triage": [],
+        "done_parents": [],
+        "audited_done_parents": set(),
+        "legacy_parked_no_human": [],
+        "unlabeled_leaf": [],
+        "assigned_no_human": [],
+        "unpicked_p0": [],
+    }
+    state.update(overrides)
+    return state
+
+
+class DoneParentPingPongTests(unittest.TestCase):
+    def test_already_audited_ready_parent_excluded_from_done_parents(self):
+        audited = _issue(3471, ["status:ready"], sub_total=2, sub_done=2)
+        unaudited_ready = _issue(4001, ["status:ready"], sub_total=2, sub_done=2)
+        stale_triage_ready = _issue(4002, ["status:ready"], sub_total=2, sub_done=2)
+        api_err_ready = _issue(4004, ["status:ready"], sub_total=2, sub_done=2)
+        unaudited_split = _issue(4003, ["status:split"], sub_total=2, sub_done=2)
+        leaf_ready = _issue(5000, ["status:ready"])
+
+        by_num = {it["number"]: it for it in [audited, unaudited_ready, stale_triage_ready, api_err_ready, unaudited_split, leaf_ready]}
+        gcache = ceo.GraphCache(by_num, is_public=False)
+
+        comments_by_num = {
+            3471: [{"created_at": "2026-12-05T10:20:00Z", "body": "<!-- triage-outcome: ready run:1 -->\nready", "author_association": "MEMBER"}],
+            4001: [{"created_at": "2026-12-05T08:00:00Z", "body": "Some regular comment", "author_association": "MEMBER"}],
+            4002: [{"created_at": "2026-12-05T08:00:00Z", "body": "<!-- triage-outcome: ready run:2 -->\nready", "author_association": "MEMBER"}],
+            4004: [{"created_at": "2026-12-05T10:20:00Z", "body": "<!-- triage-outcome: ready run:3 -->\nready", "author_association": "MEMBER"}],
+            4003: [],
+        }
+        closed_sub_max_by_num = {
+            3471: ceo._parse_iso_ts("2026-12-05T09:00:00Z"),  # child closed BEFORE triage -> already audited
+            4001: ceo._parse_iso_ts("2026-12-05T09:00:00Z"),
+            4002: ceo._parse_iso_ts("2026-12-05T10:00:00Z"),  # child closed AFTER triage -> needs re-audit
+            4004: None,                                        # API error / fail-closed -> NOT marked audited
+            4003: ceo._parse_iso_ts("2026-12-05T09:00:00Z"),
+        }
+
+        with mock.patch.object(gcache, "get_comments", side_effect=lambda n: comments_by_num[n]), \
+             mock.patch.object(gcache, "get_closed_sub_issue_max_ts", side_effect=lambda n: closed_sub_max_by_num[n]):
+            unaudited, filtered_ready, audited_set = ceo.filter_unaudited_done_parents(
+                [audited, unaudited_ready, stale_triage_ready, api_err_ready, unaudited_split],
+                [audited, unaudited_ready, stale_triage_ready, api_err_ready, leaf_ready],
+                gcache,
+                is_public=False,
+            )
+
+        self.assertEqual(audited_set, {3471})
+        self.assertEqual([it["number"] for it in unaudited], [4001, 4002, 4004, 4003])
+        self.assertEqual([it["number"] for it in filtered_ready], [3471, 5000])
+
+    def test_filter_ready_before_slice_prevents_split_parents_crowding_out_ready_parents(self):
+        # 30 non-ready split parents precede 1 audited status:ready parent
+        split_parents = [_issue(1000 + i, ["status:split"], sub_total=1, sub_done=1) for i in range(30)]
+        audited = _issue(3471, ["status:ready"], sub_total=1, sub_done=1)
+        by_num = {it["number"]: it for it in split_parents + [audited]}
+        gcache = ceo.GraphCache(by_num, is_public=False)
+
+        with mock.patch.object(
+            gcache,
+            "get_comments",
+            return_value=[{"created_at": "2026-12-05T10:20:00Z", "body": "<!-- triage-outcome: ready run:1 -->", "author_association": "MEMBER"}],
+        ), mock.patch.object(
+            gcache,
+            "get_closed_sub_issue_max_ts",
+            return_value=ceo._parse_iso_ts("2026-12-05T09:00:00Z"),
+        ):
+            unaudited, filtered_ready, audited_set = ceo.filter_unaudited_done_parents(
+                split_parents + [audited],
+                [audited],
+                gcache,
+                is_public=False,
+            )
+
+        self.assertEqual(audited_set, {3471})
+        self.assertEqual([it["number"] for it in filtered_ready], [3471])
+        self.assertNotIn(3471, {it["number"] for it in unaudited})
+
+    def test_get_closed_sub_issue_max_ts_fails_closed_and_includes_cross_repo(self):
+        gcache = ceo.GraphCache({}, is_public=False)
+        # API error (None) -> fail-closed None
+        with mock.patch.object(ceo, "REPO", "faberlang/radix"), mock.patch.object(ceo, "gh_json", return_value=None):
+            self.assertIsNone(gcache.get_closed_sub_issue_max_ts(10))
+
+        # Missing closed_at -> fail-closed None
+        with mock.patch.object(ceo, "REPO", "faberlang/radix"), \
+             mock.patch.object(ceo, "gh_json", return_value=[{"state": "closed", "closed_at": None}]):
+            self.assertIsNone(gcache.get_closed_sub_issue_max_ts(11))
+
+        # Cross-repo sub-issue closing later IS counted
+        subs = [
+            {"state": "closed", "closed_at": "2026-12-05T08:00:00Z", "repository_url": "https://api.github.com/repos/faberlang/radix"},
+            {"state": "closed", "closed_at": "2026-12-05T11:00:00Z", "repository_url": "https://api.github.com/repos/faberlang/gradus"},
+        ]
+        with mock.patch.object(ceo, "REPO", "faberlang/radix"), mock.patch.object(ceo, "gh_json", return_value=subs):
+            ts = gcache.get_closed_sub_issue_max_ts(12)
+        self.assertEqual(ts, ceo._parse_iso_ts("2026-12-05T11:00:00Z"))
+
+    def test_executor_blocks_retriaging_audited_done_parent(self):
+        parent = _issue(3471, ["status:ready"], sub_total=2, sub_done=2)
+        state = _base_state({3471: parent}, audited_done_parents={3471})
+        plan = {
+            "decision": "act",
+            "label_ops": [
+                {"issue": 3471, "add": ["status:triage"], "remove": ["status:ready"], "comment": "", "reason": "audit again"},
+                {"issue": 3471, "add": ["status:pick"], "remove": ["status:ready"], "comment": "", "reason": "promote audited parent"},
+            ],
+        }
+        executed, rejected = ceo.execute_plan(plan, state, dry_run=True)
+        self.assertEqual(len(rejected), 1)
+        self.assertIn("audited-parent-ready", rejected[0])
+        self.assertEqual(len(executed), 1)
+        self.assertIn("#3471 labels +['status:pick']", executed[0])
+
+
+class StuckPrRetryTests(unittest.TestCase):
+    def test_inspect_stuck_pr_retries_unknown_mergeability_and_filters_untrusted_on_public(self):
+        pr_unknown = {
+            "number": 10690,
+            "title": "Fix imports",
+            "state": "OPEN",
+            "isDraft": False,
+            "isCrossRepository": False,
+            "headRefName": "agent/issue-10573",
+            "headRefOid": "abcdef123456",
+            "mergeable": "UNKNOWN",
+            "mergeStateStatus": "UNKNOWN",
+            "labels": [{"name": "status:stuck"}],
+            "createdAt": "2026-12-05T08:00:00Z",
+            "updatedAt": "2026-12-05T08:30:00Z",
+            "statusCheckRollup": [{"name": "build", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+        }
+        pr_resolved = dict(pr_unknown, mergeable="MERGEABLE", mergeStateStatus="CLEAN")
+
+        call_count = {"pr_view": 0}
+        # 1 trusted comment followed by 6 untrusted comments (must not crowd out trusted note!)
+        pr_comments = [
+            {"created_at": "2026-12-05T08:40:00Z", "body": "Stuck after linked issue closed.", "author_association": "MEMBER"},
+        ] + [
+            {"created_at": f"2026-12-05T08:5{i}:00Z", "body": f"Untrusted spam {i}", "author_association": "NONE", "user": {"login": "outsider"}}
+            for i in range(6)
+        ]
+
+        def fake_gh_json(*args, **kwargs):
+            if args[0] == "pr" and args[1] == "view":
+                call_count["pr_view"] += 1
+                return pr_unknown if call_count["pr_view"] == 1 else pr_resolved
+            if args[0] == "api" and "/issues/10573" in args[1]:
+                return {"number": 10573, "state": "closed", "labels": [{"name": "status:claimed"}]}
+            if args[0] == "api" and "/issues/10690/comments" in args[1]:
+                return pr_comments if "page=1" in args[1] else []
+            return None
+
+        with mock.patch.object(ceo, "REPO", "faberlang/gradus"), \
+             mock.patch.object(ceo, "gh_json", side_effect=fake_gh_json), \
+             mock.patch.object(ceo, "has_write_access", return_value=False):
+            res = ceo.inspect_stuck_pr(10690, 10573, is_public=True, retry_delay=0.0)
+
+        self.assertEqual(call_count["pr_view"], 2)
+        self.assertEqual(res["mergeable"], "MERGEABLE")
+        self.assertEqual(res["merge_state"], "CLEAN")
+        self.assertEqual(len(res["notes"]), 1)
+        self.assertIn("Stuck after linked issue closed", res["notes"][0])
+
+
+class BlockedReadyAndHumanDemotionTests(unittest.TestCase):
+    def test_trace_root_blockers_includes_blocked_ready_when_pick_empty(self):
+        ready_child = _issue(269, ["status:ready"], blocked_by=1)
+        human_root = _issue(266, ["status:parked", "needs:human", "priority:p0"], blocked_by=0)
+        by_num = {269: ready_child, 266: human_root}
+        gcache = ceo.GraphCache(by_num, is_public=False)
+
+        with mock.patch.object(gcache, "get_blockers", side_effect=lambda n: [human_root] if n == 269 else []), \
+             mock.patch.object(gcache, "get_comments", return_value=[]):
+            roots = ceo.trace_pick_root_blockers([], by_num, is_public=False, cache=gcache, blocked_ready=[ready_child])
+
+        self.assertEqual(len(roots), 1)
+        self.assertEqual(roots[0]["number"], 266)
+        self.assertEqual(roots[0]["unblocks_pick_count"], 0)
+        self.assertEqual(roots[0]["unblocks_ready_count"], 1)
+        self.assertEqual(roots[0]["blocked_ready"], [269])
+
+    def test_demotion_guards_prevent_bypass_and_p1_bounce_and_busy_demotion(self):
+        p2_pick = _issue(100, ["status:pick", "priority:p2"], blocked_by=1)
+        unblocked_p1_pick = _issue(101, ["status:pick", "priority:p1"], blocked_by=0)
+        busy_pick = _issue(102, ["status:pick", "priority:p2"], blocked_by=1)
+        parked_p1 = _issue(103, ["status:parked", "priority:p1"], blocked_by=0)
+        by_num = {100: p2_pick, 101: unblocked_p1_pick, 102: busy_pick, 103: parked_p1}
+
+        state = _base_state(by_num, busy_issues={102})
+        state["metrics"]["unblocked_pick"] = ceo.PICK_WATERMARK  # pick_headroom = 0
+        plan = {
+            "decision": "act",
+            "label_ops": [
+                # Valid demotion of non-P0/P1 pick (allowed even at pick_headroom=0)
+                {"issue": 100, "add": ["status:ready"], "remove": ["status:pick"], "comment": "", "reason": "human-blocked"},
+                # Unblocked P1 demotion MUST be rejected (status-ready.yml would immediately re-promote)
+                {"issue": 101, "add": ["status:ready"], "remove": ["status:pick"], "comment": "", "reason": "would bounce"},
+                # Busy pick demotion MUST be rejected
+                {"issue": 102, "add": ["status:ready"], "remove": ["status:pick"], "comment": "", "reason": "busy"},
+                # Bypass attempt: removing status:pick on an issue that isn't in status:pick must NOT bypass pick_headroom
+                {"issue": 103, "add": ["status:ready", "status:auto"], "remove": ["status:pick", "status:parked"], "comment": "", "reason": "bypass"},
+            ],
+        }
+        executed, rejected = ceo.execute_plan(plan, state, dry_run=True)
+        self.assertEqual(len(executed), 1)
+        self.assertIn("#100 labels +['status:ready'] -['status:pick']", executed[0])
+        self.assertEqual(len(rejected), 3)
+        self.assertTrue(any("#101" in r and "status-ready.yml" in r for r in rejected))
+        self.assertTrue(any("#102" in r and "active run/PR" in r for r in rejected))
+        self.assertTrue(any("#103" in r and "headroom reached" in r for r in rejected))
+
+
+class StalledTriageAndReopenTests(unittest.TestCase):
+    def test_stalled_triage_retrigger_uses_separate_cap_and_rejects_non_stalled(self):
+        stalled = _issue(777, ["status:triage"])
+        in_flight = _issue(778, ["status:triage"])
+        normal_intake = _issue(779, [])
+        state = _base_state({777: stalled, 778: in_flight, 779: normal_intake}, stalled_triage=[stalled])
+        state["metrics"]["active_triage_labels"] = ceo.MAX_ACTIVE_TRIAGE_TOTAL - 1  # triage_headroom = 1
+        plan = {
+            "decision": "act",
+            "label_ops": [
+                # Stalled re-trigger does NOT consume triage_headroom
+                {"issue": 777, "add": ["status:triage"], "remove": ["status:triage"], "comment": "", "reason": "re-trigger stalled"},
+                # Normal triage intake still gets the 1 slot of triage_headroom
+                {"issue": 779, "add": ["status:triage"], "remove": [], "comment": "", "reason": "intake"},
+                # Non-stalled issue cannot bypass triage_headroom via remove+add
+                {"issue": 778, "add": ["status:triage"], "remove": ["status:triage"], "comment": "", "reason": "not stalled"},
+            ],
+        }
+        executed, rejected = ceo.execute_plan(plan, state, dry_run=True)
+        self.assertEqual(len(executed), 2)
+        self.assertEqual(len(rejected), 1)
+        self.assertIn("#778", rejected[0])
+        self.assertIn("triage cap reached", rejected[0])
+
+    def test_collect_repo_state_skips_stalled_triage_when_flow_paused_or_peer(self):
+        old_triage = _issue(801, ["status:triage"], updated_at="2026-12-05T01:00:00Z")
+        peer_triage = _issue(802, ["status:triage", "peer:candidate"], updated_at="2026-12-05T01:00:00Z")
+        ceo_iss = _issue(999, ["needs:ceo"], body="<!-- ceo-timer -->")
+
+        with mock.patch.object(ceo, "fetch_open_issues", return_value=[old_triage, peer_triage]), \
+             mock.patch.object(ceo, "fetch_open_prs", return_value=[]), \
+             mock.patch.object(ceo, "fetch_active_runs", return_value={"by_workflow": {}, "agent_busy_issues": set()}):
+            st_active = ceo.collect_repo_state(ceo_iss, is_public=False, flows={"triage": True, "status_pick": True})
+            st_paused = ceo.collect_repo_state(ceo_iss, is_public=False, flows={"triage": False, "status_pick": True})
+
+        self.assertEqual([it["number"] for it in st_active["stalled_triage"]], [801])
+        self.assertEqual(st_paused["stalled_triage"], [])
+
+    def test_reopen_ops_strips_stale_labels_before_reopen_and_uses_replan_note(self):
+        closed_iss = _issue(10118, ["status:claimed", "status:pick"], state="closed")
+        state = _base_state({})
+        plan = {
+            "decision": "act",
+            "reopen_ops": [
+                {"issue": 10118, "add": ["status:triage"], "remove": [], "comment": "Driver wiring never landed.", "reason": "false inspected close"},
+            ],
+        }
+        events = []
+
+        def fake_gh(*args, **kwargs):
+            events.append(("gh", args))
+            return ""
+
+        def fake_del(n, lb, ex=None):
+            events.append(("del", n, lb))
+            if ex is not None:
+                ex.discard(lb)
+            return True
+
+        def fake_add(n, lbs, ex=None):
+            events.append(("add", n, list(lbs)))
+            return list(lbs)
+
+        with mock.patch.object(ceo, "REPO", "faberlang/radix"), \
+             mock.patch.object(ceo, "gh_json", return_value=closed_iss), \
+             mock.patch.object(ceo, "gh", side_effect=fake_gh), \
+             mock.patch.object(ceo, "delete_label", side_effect=fake_del), \
+             mock.patch.object(ceo, "add_labels", side_effect=fake_add):
+            executed, rejected = ceo.execute_plan(plan, state, dry_run=False)
+
+        self.assertEqual(rejected, [])
+        self.assertEqual(len(executed), 1)
+        # Verify stale status:claimed & status:pick deleted BEFORE PATCH state=open
+        del_idx_claimed = events.index(("del", 10118, "status:claimed"))
+        del_idx_pick = events.index(("del", 10118, "status:pick"))
+        patch_idx = next(i for i, e in enumerate(events) if e[0] == "gh" and "state=open" in e[1])
+        self.assertLess(del_idx_claimed, patch_idx)
+        self.assertLess(del_idx_pick, patch_idx)
+        # Verify comment starts with REPLAN_NOTE_PREFIX (and does NOT emit BOUNCE_MARK)
+        comment_ev = next(e[1] for e in events if e[0] == "gh" and any("/comments" in str(x) for x in e[1]))
+        body_arg = [x for x in comment_ev if str(x).startswith("body=")][0][5:]
+        self.assertTrue(body_arg.startswith(ceo.REPLAN_NOTE_PREFIX))
+        self.assertNotIn("bounced-to-triage", body_arg)
+
+    def test_reopen_closed_issue_with_stale_pick_still_enforces_pick_headroom(self):
+        closed_iss = _issue(10119, ["status:pick"], state="closed")
+        state = _base_state({10119: closed_iss})
+        state["metrics"]["unblocked_pick"] = ceo.PICK_WATERMARK  # pick_headroom = 0
+        plan = {
+            "decision": "act",
+            "reopen_ops": [
+                {"issue": 10119, "add": [], "remove": [], "comment": "reopen directly as pick", "reason": "test"},
+            ],
+        }
+        executed, rejected = ceo.execute_plan(plan, state, dry_run=True)
+        self.assertEqual(executed, [])
+        self.assertEqual(len(rejected), 1)
+        self.assertIn("headroom reached", rejected[0])
+
+    def test_recent_notes_skips_cto_header_and_surfaces_body_reopen_hint(self):
+        iss = _issue(
+            10762,
+            ["status:parked"],
+            body="Compacted issue.\n\n### Open Human Decision\nResolve closed prerequisite: reopen #10118 if it still owns driver work.\n",
+        )
+        gcache = ceo.GraphCache({10762: iss}, is_public=False)
+        cto_comment = {
+            "created_at": "2026-12-05T06:22:52Z",
+            "author_association": "MEMBER",
+            "body": "<!-- cto-opinion -->\n_CTO (`main` `84ac1b2cd1` · [run](https://example.com))_\n\n**Decision: uphold the rejection. #10117 is blocked on #10118.**",
+        }
+        with mock.patch.object(gcache, "get_comments", return_value=[cto_comment]):
+            notes = gcache.get_recent_notes(10762)
+        self.assertEqual(len(notes), 1)
+        self.assertIn("Decision: uphold the rejection", notes[0])
+        hint = gcache.get_body_decision_hint(10762)
+        self.assertIn("reopen #10118", hint)
+
+
+class FailFastStalledTriageTests(unittest.TestCase):
+    def test_pick_pool_healthy_does_not_fail_fast_when_stalled_triage_present(self):
+        state = _base_state({})
+        state["metrics"]["unblocked_pick"] = ceo.PICK_WATERMARK
+        state["metrics"]["stalled_triage"] = 3
+        self.assertIsNone(ceo.evaluate_fail_fast(state))
+
+        state["metrics"]["stalled_triage"] = 0
+        res = ceo.evaluate_fail_fast(state)
+        self.assertIsNotNone(res)
+        self.assertEqual(res[0], "pick_pool_healthy")
+
+
+if __name__ == "__main__":
+    unittest.main()

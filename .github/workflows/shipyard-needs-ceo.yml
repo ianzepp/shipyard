@@ -1,0 +1,111 @@
+name: Shipyard Needs CEO
+
+on:
+  workflow_call:
+    inputs:
+      issue:
+        required: true
+        type: string
+      runs_on:
+        description: JSON array of runner labels
+        required: false
+        type: string
+        default: '["self-hosted", "shipyard"]'
+      shipyard_ref:
+        description: Git ref of ianzepp/shipyard to fetch orchestration scripts from
+        required: false
+        type: string
+        default: main
+    secrets:
+      APP_ID:
+        required: false
+      APP_PRIVATE_KEY:
+        required: false
+      AGENT_TOKEN:
+        required: false
+
+jobs:
+  ceo:
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    concurrency:
+      group: needs-ceo-${{ github.repository }}
+      cancel-in-progress: false
+    timeout-minutes: 40
+    steps:
+      - name: Check App secrets
+        id: app-secrets
+        env:
+          APP_ID: ${{ secrets.APP_ID }}
+          APP_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$APP_KEY" ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Mint GitHub App token
+        id: app-token
+        if: steps.app-secrets.outputs.available == 'true'
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-actions: read
+          permission-contents: read
+          permission-issues: write
+          permission-metadata: read
+          permission-pull-requests: write
+      - name: Fetch Shipyard tools
+        env:
+          SHIPYARD_REF: ${{ inputs.shipyard_ref }}
+        run: |
+          set -euo pipefail
+          export GIT_TERMINAL_PROMPT=0
+          dst="$GITHUB_WORKSPACE/_shipyard_tools"
+          rm -rf "$dst" && mkdir -p "$dst"
+          git -C "$dst" init -q
+          git -C "$dst" config core.hooksPath /dev/null
+          git -C "$dst" fetch -q --depth 1 https://github.com/ianzepp/shipyard.git "$SHIPYARD_REF"
+          git -C "$dst" checkout -q FETCH_HEAD
+      - name: Prepare lane (main)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_FALLBACK_TOKEN: ${{ steps.app-token.outputs.token || secrets.AGENT_TOKEN }}
+        run: |
+          set -euo pipefail
+          export LANE_DIR="${LANE_DIR:-$RUNNER_TEMP/shipyard-lane}"
+          tools="$GITHUB_WORKSPACE/_shipyard_tools/orchestration/scripts"
+          warm_match=0
+          if [ -n "${LANE_REPO:-}" ] && [ -d "$LANE_REPO/.git" ]; then
+            origin_url="${LANE_CLONE_URL:-$(git -C "$LANE_REPO" remote get-url origin 2>/dev/null || true)}"
+            case "$origin_url" in
+              *"/$GITHUB_REPOSITORY"|*"/$GITHUB_REPOSITORY.git"|*":$GITHUB_REPOSITORY"|*":$GITHUB_REPOSITORY.git") warm_match=1 ;;
+            esac
+            [ "${LANE_WARM_REPO:-}" = "$GITHUB_REPOSITORY" ] && warm_match=1
+          fi
+          if [ "$warm_match" != 1 ]; then
+            export LANE_REPO="$LANE_DIR/repos/${GITHUB_REPOSITORY#*/}"
+            export LANE_CLONE_URL="https://github.com/${GITHUB_REPOSITORY}.git"
+          fi
+          mkdir -p "$LANE_DIR/repos"
+          repo=$(bash "$tools/lane/prepare" "main")
+          {
+            echo "ORG_TOOLS=$tools"
+            echo "SHIPYARD_TOOLS=$tools"
+            echo "REPO_DIR=$repo"
+            echo "LIBRARY_HOME=$LANE_DIR/repos"
+          } >> "$GITHUB_ENV"
+      - name: Run CEO
+        working-directory: ${{ env.REPO_DIR }}
+        env:
+          REPO: ${{ github.repository }}
+          ISSUE: ${{ inputs.issue }}
+          ACTOR: ${{ github.actor }}
+          EVENT_NAME: ${{ github.event_name }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.AGENT_TOKEN || github.token }}
+          GH_READ_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          ORG_TOOLS: ${{ env.ORG_TOOLS }}
+        run: python3 "$ORG_TOOLS/ceo/run-needs-ceo"

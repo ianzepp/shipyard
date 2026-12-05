@@ -1,0 +1,563 @@
+#!/usr/bin/env python3
+"""run-status-triage: event-driven status:triage runner invoked by org-status-triage.yml.
+
+Triggered immediately when `status:triage` is applied to an issue (or via workflow_dispatch).
+Runs with a repo-scoped App token or PAT so label transitions (`status:plan`,
+`needs:judge`, `needs:cto`) immediately fire downstream event-driven workflows without polling.
+
+Env: REPO, ISSUE, GH_TOKEN, RUN_ID, RUN_URL, ORG_TOOLS, optional ACTOR, EVENT_NAME, MODELS_TOML.
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+from urllib.parse import quote
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import config as shipyard_config
+import done_when
+import gh_tokens
+
+REPO = os.environ["REPO"]
+ISSUE = int(os.environ["ISSUE"])
+ACTOR = os.environ.get("ACTOR", "")
+EVENT_NAME = os.environ.get("EVENT_NAME", "issues")
+RUN_ID = os.environ.get("RUN_ID", "0")
+RUN_URL = os.environ.get("RUN_URL", "")
+ORG_TOOLS = Path(os.environ.get("ORG_TOOLS") or Path(__file__).resolve().parents[1])
+MODELS_TOML = shipyard_config.resolve_models_toml()
+LABEL = "status:triage"
+TRUSTED_ASSOC = {"OWNER", "MEMBER", "COLLABORATOR"}
+TRUSTED_BOTS = shipyard_config.trusted_bots()
+SKIP_LABELS = shipyard_config.skip_labels()
+BOUNCE_MARK = "<!-- bounced-to-triage -->"
+_PERM_CACHE: dict[str, bool] = {}
+
+format_scrub_audit_lines = done_when.format_scrub_audit_lines
+scrub_illegal_done_when = done_when.scrub_illegal_done_when
+
+
+def gh(*args: str, check: bool = True, inp: str | None = None) -> str:
+    return gh_tokens.run_gh(args, timeout=90, inp=inp, check=check)
+
+
+def gh_json(*args: str, check: bool = True, inp: str | None = None):
+    out = gh(*args, check=check, inp=inp)
+    if not out.strip():
+        return None
+    return json.loads(out)
+
+
+def has_write_access(login: str) -> bool:
+    if not login:
+        return False
+    if login in TRUSTED_BOTS:
+        return True
+    if login not in _PERM_CACHE:
+        resp = gh_json("api", f"repos/{REPO}/collaborators/{quote(login, safe='')}/permission", check=False) or {}
+        _PERM_CACHE[login] = resp.get("permission", "") in ("admin", "maintain", "write")
+    return _PERM_CACHE[login]
+
+
+def is_trusted(item: dict) -> bool:
+    if item.get("author_association") in TRUSTED_ASSOC:
+        return True
+    login = (item.get("user") or {}).get("login") or ""
+    return has_write_access(login)
+
+
+def never_worked(labels: set[str]) -> bool:
+    skip = set(SKIP_LABELS)
+    if "language:ruled" in labels:
+        skip.discard("language")
+    return bool(skip & labels) or any(lb == "peer" or lb.startswith("peer:") for lb in labels)
+
+
+def add_labels(names: list[str], existing: set[str]) -> None:
+    to_add = [lb for lb in names if lb not in existing]
+    if not to_add:
+        return
+    cmd = ["api", f"repos/{REPO}/issues/{ISSUE}/labels"]
+    for lb in to_add:
+        cmd.extend(["-f", f"labels[]={lb}"])
+    gh(*cmd)
+
+
+def delete_label(lb: str) -> None:
+    proc = subprocess.run(
+        ["gh", "api", "-X", "DELETE", f"repos/{REPO}/issues/{ISSUE}/labels/{quote(lb, safe='')}"],
+        capture_output=True, text=True, timeout=90,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout).strip()
+        if "404" in err or "Not Found" in err:
+            return
+        raise RuntimeError(f"DELETE label {lb}: {err[:300]}")
+
+
+def trigger_label(lb: str, existing: set[str]) -> None:
+    """Apply a workflow-triggering label, re-applying it if already present so GitHub emits `labeled`."""
+    if lb in existing:
+        delete_label(lb)
+    for attempt in (1, 2):
+        try:
+            gh("api", f"repos/{REPO}/issues/{ISSUE}/labels", "-f", f"labels[]={lb}")
+            return
+        except RuntimeError:
+            if attempt == 2:
+                raise
+
+
+def remove_labels(names: tuple[str, ...], existing: set[str]) -> None:
+    for lb in names:
+        if lb in existing:
+            delete_label(lb)
+
+
+def clear_label() -> None:
+    gh("api", "-X", "DELETE", f"repos/{REPO}/issues/{ISSUE}/labels/{quote(LABEL, safe='')}", check=False)
+
+
+def post_infra_failure(reason: str) -> int:
+    print(f"::error title=Status Triage did not complete::{reason}", file=sys.stderr)
+    body = (
+        f"<!-- triage-outcome: failed run:{RUN_ID} blocked-by: -->\n"
+        f"**Triage did not complete:** {reason} This is infrastructure, not a verdict on the issue. ([run]({RUN_URL}))"
+    )
+    gh("api", f"repos/{REPO}/issues/{ISSUE}/comments", "-f", f"body={body}", check=False)
+    return 2
+
+
+def issue_of(branch: str) -> int | None:
+    m = re.search(r"(?:^|/)issue-(\d+)(?:$|[^0-9])", branch or "")
+    return int(m.group(1)) if m else None
+
+
+def has_open_pr() -> bool:
+    pages = gh_json("api", "--paginate", "--slurp", f"repos/{REPO}/pulls?state=open&per_page=100", check=False) or []
+    prs = [p for pg in pages for p in (pg if isinstance(pg, list) else [pg])]
+    for p in prs:
+        head_repo = ((p.get("head") or {}).get("repo") or {}).get("full_name") or ""
+        if head_repo != REPO:
+            continue
+        if issue_of((p.get("head") or {}).get("ref") or "") == ISSUE:
+            return True
+    return False
+
+
+def cto_ruling_outcome(trusted_comments: list[dict]) -> str | None:
+    latest = None
+    for c in trusted_comments:
+        body = (c.get("body") or "").strip()
+        if not body.startswith("<!-- cto-opinion -->"):
+            continue
+        matches = re.findall(r"<!--\s*cto-outcome:\s*([^\s>]+)\s*-->", body, re.I)
+        if matches:
+            out = matches[-1].lower()
+            latest = "close" if out.startswith("close") else out
+        else:
+            latest = "other"
+    return latest
+
+
+def triage_guard(fresh: dict, existing: set[str], verdict: str, cto_out: str | None) -> str:
+    if verdict == "language" and "language:ruled" in existing:
+        return "it is already ruled (`language:ruled`), and triage judged it needs a further language decision"
+    if verdict.startswith("close"):
+        if cto_out != "close":
+            blocking = gh_json("api", f"repos/{REPO}/issues/{ISSUE}/dependencies/blocking", check=False)
+            if blocking is None or any(b.get("state") == "open" for b in blocking):
+                return "it blocks open issues, which a close would unblock"
+        subs = fresh.get("sub_issues_summary") or {}
+        if (subs.get("total") or 0) > (subs.get("completed") or 0):
+            return "it has open sub-issues"
+    return ""
+
+
+def wire_blocked_by(blocked: list[int]) -> None:
+    if not blocked:
+        return
+    have = {b.get("number") for b in (gh_json("api", f"repos/{REPO}/issues/{ISSUE}/dependencies/blocked_by", check=False) or [])}
+    for b in blocked:
+        if b == ISSUE or b in have:
+            continue
+        info = gh_json("api", f"repos/{REPO}/issues/{b}", check=False)
+        if not isinstance(info, dict) or info.get("pull_request") or info.get("state") != "open":
+            continue
+        try:
+            gh("api", f"repos/{REPO}/issues/{ISSUE}/dependencies/blocked_by", "-F", f"issue_id={info['id']}")
+            print(f"status-triage: #{ISSUE} blocked by #{b}")
+        except RuntimeError as exc:
+            print(f"WARNING: could not add blocked-by #{b} on #{ISSUE}: {exc}", file=sys.stderr)
+
+
+def apply_verdict(
+    verdict: str,
+    blocked: list[int],
+    failed_after_judge_or_cto: bool,
+    is_p0: bool = False,
+    priority: str | None = None,
+) -> str:
+    fresh = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
+    existing = {lb["name"] for lb in (fresh.get("labels") or [])}
+    c_pages = gh_json("api", "--paginate", "--slurp", f"repos/{REPO}/issues/{ISSUE}/comments", check=False) or []
+    comments = [c for pg in c_pages for c in (pg if isinstance(pg, list) else [pg])]
+    trusted_comments = [c for c in comments if is_trusted(c)]
+
+    cto_out = cto_ruling_outcome(trusted_comments)
+    guard = triage_guard(fresh, existing, verdict, cto_out) if verdict != "park" else ""
+
+    if not guard and verdict in ("ready", "plan", "judge", "cto"):
+        judge_or_cto_ts = max(
+            [c.get("created_at") or "" for c in trusted_comments
+             if (c.get("body") or "").strip().startswith(("<!-- judge-verdict", "<!-- cto-opinion -->", "_CTO:"))
+             or "<!-- cto-outcome:" in (c.get("body") or "")]
+            or [""]
+        )
+        bounce_ts = max(
+            [c.get("created_at") or "" for c in trusted_comments
+             if (c.get("body") or "").strip().startswith(BOUNCE_MARK)]
+            or [""]
+        )
+        if failed_after_judge_or_cto or (judge_or_cto_ts and bounce_ts > judge_or_cto_ts):
+            guard = "a failed PR returned to triage after a prior Judge/CTO pass"
+
+    if not guard and verdict == "ready" and "language" in existing and "language:ruled" not in existing:
+        guard = "it carries an unruled `language` label"
+
+    if guard or verdict == "park":
+        if guard:
+            gh("api", f"repos/{REPO}/issues/{ISSUE}/comments", "-f",
+               f"body=**Parked:** triage suggested `{verdict}`, but {guard}.")
+        add_labels(["status:parked", "needs:human"], existing)
+        remove_labels((LABEL, "status:reject", "status:pick", "status:claimed", "status:ready", "status:plan", "status:plan-review", "status:auto"), existing)
+        return "park"
+
+    if verdict in ("ready", "plan", "judge", "cto"):
+        prio = (priority or "").lower()
+        if prio not in ("p0", "p1", "p2", "p3"):
+            prio = "p0" if is_p0 else ""
+        add_prio: list[str] = []
+        if prio == "p0" and "priority:p0" not in existing:
+            add_prio.append("priority:p0")
+            remove_labels(("priority:p1", "priority:p2", "priority:p3"), existing)
+        elif prio == "p1" and "priority:p0" not in existing and "priority:p1" not in existing:
+            add_prio.append("priority:p1")
+            remove_labels(("priority:p2", "priority:p3"), existing)
+        elif prio == "p3" and not ({"priority:p0", "priority:p1"} & existing):
+            if "priority:p3" not in existing:
+                add_prio.append("priority:p3")
+            remove_labels(("priority:p2", "status:auto"), existing)
+            existing.discard("status:auto")
+        if (prio in ("p0", "p1") or bool({"priority:p0", "priority:p1"} & existing)) and "status:auto" not in existing:
+            add_prio.append("status:auto")
+        if add_prio:
+            add_labels(add_prio, existing)
+
+    if verdict == "ready":
+        wire_blocked_by(blocked)
+        fresh = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
+        existing = {lb["name"] for lb in (fresh.get("labels") or [])}
+        drop = (LABEL, "status:pick", "status:claimed", "status:plan", "status:plan-review", "status:parked", "status:reject", "needs:human", "needs-human")
+        if "status:auto" in existing or bool({"priority:p0", "priority:p1"} & existing):
+            # Remove hold labels before emitting status:ready so status-ready.yml sees clean state.
+            remove_labels(drop, existing)
+            trigger_label("status:ready", existing)
+        else:
+            add_labels(["status:ready"], existing)
+            remove_labels(drop, existing)
+        return "ready"
+
+    if verdict == "plan":
+        wire_blocked_by(blocked)
+        trigger_label("status:plan", existing)
+        remove_labels((LABEL, "status:plan-review", "status:parked", "status:reject", "status:ready", "status:pick", "status:claimed", "needs:human", "needs-human"), existing)
+        return "plan"
+
+    if verdict == "judge":
+        trigger_label("needs:judge", existing)
+        remove_labels((LABEL, "status:parked", "status:reject", "status:ready", "status:plan", "status:plan-review", "status:pick", "status:claimed", "needs:human", "needs-human"), existing)
+        return "judge"
+
+    if verdict == "cto":
+        trigger_label("needs:cto", existing)
+        remove_labels((LABEL, "status:parked", "status:reject", "status:ready", "status:plan", "status:plan-review", "status:pick", "status:claimed", "needs:human", "needs-human"), existing)
+        return "cto"
+
+    if verdict == "language":
+        add_labels(["language"], existing)
+        remove_labels((LABEL, "status:reject", "status:auto", "status:ready", "status:plan", "status:plan-review", "status:pick", "status:claimed"), existing)
+        return "language"
+
+    if verdict in ("close-completed", "close-not-planned"):
+        reason = "completed" if verdict == "close-completed" else "not_planned"
+        gh("api", "-X", "PATCH", f"repos/{REPO}/issues/{ISSUE}", "-f", "state=closed", "-f", f"state_reason={reason}")
+        remove_labels((LABEL, "status:auto", "status:ready", "status:plan", "status:plan-review", "status:pick", "status:claimed", "status:parked", "status:reject", "needs:human", "needs-human"), existing)
+        return verdict
+
+    clear_label()
+    return verdict
+
+
+PR_FOLLOWUP_RE = re.compile(r"<!--\s*pr-followup\s+pr:(\d+)\b")
+
+
+def open_followup_pr(body: str) -> int | None:
+    m = PR_FOLLOWUP_RE.search(body or "")
+    if not m:
+        return None
+    pr_num = int(m.group(1))
+    pr = gh_json("api", f"repos/{REPO}/pulls/{pr_num}", check=False)
+    if isinstance(pr, dict) and pr.get("state") == "open":
+        return pr_num
+    return None
+
+
+def main() -> int:
+    if MODELS_TOML.exists():
+        cfg = tomllib.loads(MODELS_TOML.read_text())
+        if not cfg.get("flows", {}).get("triage", True):
+            print("triage flow is paused in models.toml; skipping")
+            return 0
+
+    repo_info = gh_json("api", f"repos/{REPO}") or {}
+    is_public = not bool(repo_info.get("private", False))
+    if is_public and not has_write_access(ACTOR):
+        print(f"skipping {REPO}#{ISSUE}: triggering actor {ACTOR!r} lacks write access on public repo")
+        return 0
+
+    iss = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
+    if "pull_request" in iss:
+        print(f"skipping {REPO}#{ISSUE}: this workflow handles issues, not pull requests")
+        return 0
+    if iss.get("state") != "open":
+        print(f"skipping {REPO}#{ISSUE}: issue is {iss.get('state')}")
+        return 0
+    existing = {lb["name"] for lb in (iss.get("labels") or [])}
+    if EVENT_NAME == "issues" and LABEL not in existing:
+        print(f"skipping {REPO}#{ISSUE}: {LABEL} already cleared")
+        return 0
+    if is_public and not is_trusted(iss):
+        print(f"skipping {REPO}#{ISSUE}: untrusted issue author on public repo")
+        clear_label()
+        return 0
+    if existing & (shipyard_config.skip_labels() - {"epic", "other-repo", "language"}):
+        print(f"skipping {REPO}#{ISSUE}: orchestration/tracking issue")
+        clear_label()
+        return 0
+
+    if any(lb == "peer" or lb.startswith("peer:") for lb in existing):
+        print(f"skipping {REPO}#{ISSUE}: peer-labelled issue")
+        return 0
+
+    subs = iss.get("sub_issues_summary") or {}
+    open_subs = (subs.get("total") or 0) - (subs.get("completed") or 0)
+    skip = (
+        "it is labelled `language` (the operator's)" if "language" in existing and "language:ruled" not in existing else
+        "it is labelled `other-repo`" if "other-repo" in existing else
+        f"it is a parent issue with {open_subs} open sub-issue{'s' if open_subs != 1 else ''}"
+        if ("epic" in existing or "status:split" in existing) and open_subs > 0 else ""
+    )
+    if skip:
+        gh("api", f"repos/{REPO}/issues/{ISSUE}/comments", "-f", f"body=Triage skipped: {skip}. `{LABEL}` removed.")
+        remove_labels((LABEL, "status:auto") if "language" in existing and "language:ruled" not in existing else (LABEL,), existing)
+        print(f"status-triage: skipped {REPO}#{ISSUE}: {skip}")
+        return 0
+
+    if has_open_pr():
+        print(f"skipping {REPO}#{ISSUE}: issue has an open PR")
+        return 0
+
+    src_pr = open_followup_pr(iss.get("body") or "")
+    if src_pr is not None:
+        print(f"skipping {REPO}#{ISSUE}: follow-up for open PR #{src_pr}; removing {LABEL} until PR closes")
+        remove_labels((LABEL,), existing)
+        return 0
+
+    work = Path(subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip())
+    os.chdir(work)
+    sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    triage_dir = work / ".triage"
+    triage_post = ORG_TOOLS / "triage" / "triage-post"
+    schema_path = ORG_TOOLS / "triage" / "schema.json"
+    issue_thread = ORG_TOOLS / "agent" / "issue-thread"
+    pi_json = ORG_TOOLS / "agent" / "pi-json"
+
+    with tempfile.TemporaryDirectory(prefix=f"status-triage-{ISSUE}-", dir=os.environ.get("RUNNER_TEMP") or None) as td:
+        out = Path(td)
+        try:
+            r_thread = subprocess.run(["python3", str(issue_thread), REPO, str(ISSUE)], capture_output=True, text=True, timeout=90)
+            if r_thread.returncode != 0:
+                return post_infra_failure("could not read the issue.")
+            issue_md = r_thread.stdout
+
+            r_mat = subprocess.run(["python3", str(triage_post), "material", str(triage_dir)], capture_output=True, text=True, timeout=720)
+            if r_mat.returncode != 0:
+                print(r_mat.stderr[-1000:], file=sys.stderr)
+                return post_infra_failure("could not gather the open issues and history.")
+
+            triage_addendum = shipyard_config.prompt_addendum("triage", work)
+            addendum_block = f"\n\n## Repository-specific triage rules\n\n{triage_addendum}\n" if triage_addendum else ""
+            prompt = f"""You triage one open GitHub issue in repository "{REPO}" for the operator:
+every issue goes into a bucket, and you supply the facts that decide which. You have read-only tools
+(read, grep, find, ls) at commit {sha} (main); you cannot run anything. `AGENTS.md` (if present) is
+in your instructions; the tree is ground truth. You may consult the installed Shipyard skills
+`goal-check` and `consequences` as advisory checklists only; this prompt, its JSON schema, and
+`AGENTS.md` strictly override them (read-only; never run commands or mutate GitHub).
+
+> **Binding Authority:** **CTO rulings (`_CTO:` / `<!-- cto-opinion -->` / `<!-- cto-outcome: -->`) are binding technical authority.** Never override a CTO decision or bounce a CTO-resolved issue back to `needs:human`/`status:parked` as an "operator decision". When a CTO ruling directs closing as completed, set `cto_close: "completed"` (and `done_on_main: "yes"`); when directing closing as superseded/obsolete, set `cto_close: "not_planned"` (and `premise_valid: false`); otherwise `cto_close: "none"`.
+
+The job prepared four files in the checkout:
+- `.triage/cases.md`: automated verification results for cited cases (if configured for this repo).
+- `.triage/history.md`: the git history (newest first) of every path and commit the issue cites,
+  with whether each path still exists and which commit deleted it.
+- `.triage/open-issues.md`: every other open issue (number, title, labels, created date, body).
+  Grep it by symbol names, paths, and feature words.
+- `.triage/failed-prs.md`: any closed/failed PRs for this issue (with review findings) and whether
+  a prior Judge or CTO comment already exists on this issue.
+
+Read the issue in full (what it asks, its "done when", cited files and cases, its original discovery
+date; a "Checked against main" section may be stale), check it against the tree, its history and any
+case results, cross-check the other open issues, and answer each question with evidence. Write every
+answer terse (air traffic control, not a book): fields and one-line bullets, no prose:
+
+1. Is the asked work already on main (yes / partly / no)? Cite the landing SHAs (the commits that
+   did the work, from .triage/history.md or the issue; the checkout commit {sha} itself proves
+   nothing).
+   An issue entirely replaced by finer open issues counts as yes (name them in refs).
+2. Is its premise still valid? Not valid when what it rests on is gone (deleted files/modules,
+   retired rules, superseded architecture) or it contradicts a binding ruling.
+3. Does it require an operator design/spec gate (`language_change`, only when the repo uses an
+   operator design gate; otherwise `false`)?
+4. Is it clear WHAT is wanted? 5. Is it clear HOW to build it, without a design pass?
+6. Is the remaining work one agent job (informational only — `plan` no longer splits issues)?
+7. Must other open issues land first? (an ordering, by number; not a mere relation)
+8. Is there a decision only the operator can make before anything else happens (a ruling, a
+   policy trade-off, a baseline to choose)? Write it as a question with the options and your
+   recommendation. Doubt you can settle by reading is not such a question: settle it.
+9. Assign priority (`priority`: `p0` / `p1` / `p2` / `p3`; set `p0: true` ONLY for `p0`):
+   - `p0`: broken build, broken CI/pipeline, or broken release ONLY.
+   - `p1`: critical correctness regressions on main, or blocking work many open issues wait on; give evidence.
+   - `p2`: normal priority (features, ordinary bugs, clean-ups — default for most issues).
+   - `p3`: low-priority / secondary-target or nice-to-have polish.
+10. Failed PR routing (`failed_pr_route`): Check `.triage/failed-prs.md`.
+   - If there is NO failed/closed PR for this issue, OR the failed PR came BEFORE an existing Judge/CTO ruling (already adjudicated): set `failed_pr_route: "none"`.
+   - If `Failed PR / bounce AFTER prior Judge or CTO: yes`: set `failed_pr_route: "park"` (escalates to `status:parked` + `needs:human`).
+   - If an unadjudicated failed PR hit a reviewer/scope disagreement: set `failed_pr_route: "judge"` (routes to `needs:judge`).
+   - If an unadjudicated failed PR hit a technical/architectural blocker or ambiguity: set `failed_pr_route: "cto"` (routes to `needs:cto`).
+   - If the spec itself is unclear or needs clarification: set `failed_pr_route: "plan"`.
+   - If the failure was purely transient or already unblocked on main: set `failed_pr_route: "ready"`.
+11. Unexecutable `Done when` items (`illegal_done_when`): Check every line in the issue body's `Done when` section for requirements that an agent lane cannot legally execute (unavailable hardware, external production credentials, prohibited workspace-wide sweeps/benchmarks, etc.).
+   - For any `Done when` line that requires an action an agent lane cannot legally execute, include it in `illegal_done_when` with the exact line from the issue body, a short `reason`, and `replacement: ""` to remove it completely (or, ONLY for a compound bullet that also contains a distinct legal in-lane requirement, set `replacement` to just the legal remainder).
+   - Evaluate `done_on_main` (question 1) against the remaining legal requirements after removing/cleaning any `illegal_done_when` items.{addendum_block}
+
+The bucket then follows by rule: done -> closed as completed; premise gone -> closed as not
+planned; failed PR after prior Judge/CTO -> parked (`needs:human`); failed PR review dispute ->
+`judge` (`needs:judge`); failed PR technical blocker -> `cto` (`needs:cto`); language -> `language`;
+an operator question or an unclear ask -> parked (`needs:human`); an unclear how -> `plan`; else
+`ready` (after its prerequisites). So answer what is true, not what bucket you prefer. For ready or
+plan, write scope_note as what already landed (SHAs) and what remains (never instruct the agent or
+planner to split the issue into smaller sub-jobs or partial PRs). Report only what you verified;
+cite paths and SHAs.
+
+{issue_md}
+"""
+            prompt_path = out / "prompt.md"
+            claude_json = out / "claude.json"
+            prompt_path.write_text(prompt)
+
+            llm_env = gh_tokens.scrub_env()
+            proc = subprocess.run(
+                ["python3", str(pi_json), "--max-seconds", "2100", "--role", "triage", str(prompt_path), str(schema_path), str(claude_json)],
+                capture_output=True, text=True, env=llm_env,
+            )
+            if proc.stderr:
+                print(proc.stderr[-1500:], file=sys.stderr)
+            if proc.returncode != 0 or not claude_json.exists():
+                return post_infra_failure("Triage LLM exited non-zero.")
+
+            cases_copy = out / "cases.md"
+            meta_copy = out / "meta.json"
+            if (triage_dir / "cases.md").exists():
+                shutil.copyfile(triage_dir / "cases.md", cases_copy)
+            else:
+                cases_copy.write_text("")
+            if (triage_dir / "meta.json").exists():
+                shutil.copyfile(triage_dir / "meta.json", meta_copy)
+            else:
+                meta_copy.write_text("{}")
+        finally:
+            shutil.rmtree(triage_dir, ignore_errors=True)
+
+        fresh_iss = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
+        fresh_labels = {lb["name"] for lb in (fresh_iss.get("labels") or [])}
+        if fresh_iss.get("state") != "open":
+            print(f"skipping post-triage mutation on {REPO}#{ISSUE}: issue is now {fresh_iss.get('state')}")
+            return 0
+        if EVENT_NAME == "issues" and LABEL not in fresh_labels:
+            print(f"skipping post-triage mutation on {REPO}#{ISSUE}: {LABEL} was removed while running")
+            return 0
+        ruled = "1" if "language:ruled" in fresh_labels else "0"
+
+        verdict_file = out / "verdict"
+        record_meta_file = out / "record-meta.json"
+        rec_env = dict(
+            os.environ,
+            VERDICT_FILE=str(verdict_file),
+            RECORD_META_FILE=str(record_meta_file),
+            CASES_FILE=str(cases_copy),
+            META_FILE=str(meta_copy),
+            RULED=ruled,
+        )
+        r_rec = subprocess.run(
+            ["python3", str(triage_post), "record", str(claude_json)],
+            capture_output=True, text=True, env=rec_env,
+        )
+        if r_rec.returncode != 0 or not verdict_file.exists() or not verdict_file.read_text().strip():
+            print(r_rec.stderr[-1000:], file=sys.stderr)
+            return post_infra_failure("the triage gave no valid answer.")
+
+        record_md = r_rec.stdout
+        verdict = verdict_file.read_text().strip()
+        rec_meta = json.loads(record_meta_file.read_text()) if record_meta_file.exists() else {}
+        blocked = [int(x) for x in (rec_meta.get("blocked_by") or [])]
+        failed_after = bool(rec_meta.get("failed_after_judge_or_cto"))
+        is_p0 = bool(rec_meta.get("p0"))
+        prio = rec_meta.get("priority")
+        illegal_done_when = rec_meta.get("illegal_done_when") or []
+
+        if illegal_done_when and not verdict.startswith("close"):
+            orig_body = fresh_iss.get("body") or ""
+            new_body, scrubbed, emptied = scrub_illegal_done_when(orig_body, illegal_done_when)
+            if scrubbed and new_body != orig_body:
+                try:
+                    gh(
+                        "api", "-X", "PATCH", f"repos/{REPO}/issues/{ISSUE}",
+                        "--input", "-", inp=json.dumps({"body": new_body}),
+                    )
+                except RuntimeError as err:
+                    return post_infra_failure(f"could not update issue body after scrubbing Done when: {err}")
+                routed_to_plan = emptied and verdict == "ready"
+                if routed_to_plan:
+                    verdict = "plan"
+                scrub_lines = format_scrub_audit_lines(scrubbed, routed_to_plan=routed_to_plan)
+                record_md = record_md.rstrip() + "\n" + "\n".join(scrub_lines) + "\n"
+                print(f"status-triage: #{ISSUE} scrubbed {len(scrubbed)} illegal Done-when item(s) (emptied={emptied})")
+
+        gh("api", f"repos/{REPO}/issues/{ISSUE}/comments", "-f", f"body={record_md}")
+        applied = apply_verdict(verdict, blocked, failed_after, is_p0=is_p0, priority=prio)
+        print(f"status-triage: #{ISSUE} verdict={verdict} applied={applied}")
+        summary = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary:
+            with open(summary, "a") as sf:
+                sf.write(f"**Status Triage #{ISSUE}:** `{applied}`\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

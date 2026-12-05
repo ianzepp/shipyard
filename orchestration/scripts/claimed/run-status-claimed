@@ -1,0 +1,385 @@
+#!/usr/bin/env python3
+"""run-status-claimed: event-driven round-1 implementation runner invoked by org-status-claimed.yml.
+
+Triggered immediately when `status:claimed` is applied to an open non-PR issue (by hub's
+status-pick slot allocator or manually by the operator, or via workflow_dispatch).
+Verifies flow switches, public-repo trust, eligibility guards, no open PR, and no active
+agent.yml run, selects the concrete model/tier from hub's synced models.toml, and executes
+round 1 of `run-agent` using a repo-scoped App token or PAT.
+
+Env: REPO, ISSUE, GH_TOKEN, RUN_ID, RUN_URL, ORG_TOOLS, AGENT_SCRIPT, optional ACTOR, EVENT_NAME, MODELS_TOML.
+"""
+import base64
+import json
+import os
+import random
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+from urllib.parse import quote
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import config as shipyard_config
+import gh_tokens
+
+REPO = os.environ["REPO"]
+ISSUE = int(os.environ["ISSUE"])
+ACTOR = os.environ.get("ACTOR", "")
+EVENT_NAME = os.environ.get("EVENT_NAME", "issues")
+RUN_ID = os.environ.get("RUN_ID", "0")
+RUN_URL = os.environ.get("RUN_URL", "")
+ORG_TOOLS = Path(os.environ.get("ORG_TOOLS") or Path(__file__).resolve().parents[1])
+AGENT_SCRIPT = Path(os.environ.get("AGENT_SCRIPT") or (ORG_TOOLS / "agent" / "run-agent"))
+MODELS_TOML = shipyard_config.resolve_models_toml()
+LABEL = "status:claimed"
+TRUSTED_ASSOC = {"OWNER", "MEMBER", "COLLABORATOR"}
+TRUSTED_BOTS = shipyard_config.trusted_bots()
+SKIP_LABELS = shipyard_config.skip_labels()
+HOLD_LABELS = {
+    "status:parked",
+    "status:reject",
+    "status:bundled",
+    "needs:human",
+    "needs-human",
+    "needs:judge",
+    "needs:cto",
+    "status:plan",
+    "status:plan-review",
+    "status:triage",
+}
+EMITTER_LABELS = shipyard_config.low_priority_labels()
+MODEL_TO_AGENT = {
+    ("codex", "gpt-6.1-terra"): "terra",
+    ("codex", "gpt-6-luna"): "luna",
+    ("deepseek", "deepseek-flash"): "deepseek-flash",
+    ("zai", "glm-5.3"): "glm-5.3",
+    ("zai", "glm-5.3-flash"): "glm-5.3-flash",
+    ("opencode-go", "deepseek-v4.1-flash"): "default",
+}
+CONCRETE_AGENTS = ("default", "glm-5.3-flash", "glm-5.3", "terra", "luna", "luna-go", "deepseek-flash")
+CONCRETE_TIER = {
+    "default": "t2",
+    "glm-5.3-flash": "t2",
+    "deepseek-flash": "t2",
+    "luna": "t2",
+    "luna-go": "t2",
+    "glm-5.3": "t1",
+    "terra": "t1",
+}
+_PERM_CACHE: dict[str, bool] = {}
+
+
+def gh(*args: str, check: bool = True) -> str:
+    return gh_tokens.run_gh(args, timeout=90, check=check)
+
+
+def gh_json(*args: str, check: bool = True):
+    out = gh(*args, check=check)
+    if not out.strip():
+        return None
+    return json.loads(out)
+
+
+def has_write_access(login: str) -> bool:
+    if not login:
+        return False
+    if login in TRUSTED_BOTS:
+        return True
+    if login not in _PERM_CACHE:
+        resp = gh_json("api", f"repos/{REPO}/collaborators/{quote(login, safe='')}/permission", check=False) or {}
+        _PERM_CACHE[login] = resp.get("permission", "") in ("admin", "maintain", "write")
+    return _PERM_CACHE[login]
+
+
+def is_trusted(item: dict) -> bool:
+    if item.get("author_association") in TRUSTED_ASSOC:
+        return True
+    login = (item.get("user") or {}).get("login") or ""
+    return has_write_access(login)
+
+
+def never_worked(labels: set[str]) -> bool:
+    skip = set(SKIP_LABELS)
+    if "language:ruled" in labels:
+        skip.discard("language")
+    return bool(skip & labels) or any(lb == "peer" or lb.startswith("peer:") for lb in labels)
+
+
+def delete_label(lb: str) -> None:
+    try:
+        gh("api", "-X", "DELETE", f"repos/{REPO}/issues/{ISSUE}/labels/{quote(lb, safe='')}")
+    except RuntimeError as err:
+        if "404" in str(err) or "Not Found" in str(err):
+            return
+        raise RuntimeError(f"DELETE label {lb}: {str(err)[:300]}") from err
+
+
+def status_reject_workflow_active() -> bool:
+    wf = gh_json("api", f"repos/{REPO}/actions/workflows/status-reject.yml", check=False)
+    return isinstance(wf, dict) and wf.get("state") == "active"
+
+
+def run_ended_no_change_open() -> bool:
+    if not RUN_ID or RUN_ID == "0":
+        return False
+    marker = f"<!-- agent-outcome: no-change-open run:{RUN_ID} -->"
+    pages = gh_json("api", "--paginate", "--slurp", f"repos/{REPO}/issues/{ISSUE}/comments", check=False) or []
+    comments = [c for pg in pages for c in (pg if isinstance(pg, list) else [pg])]
+    return any(isinstance(c, dict) and is_trusted(c) and marker in (c.get("body") or "") for c in comments)
+
+
+def maybe_route_rejection(flows: dict) -> bool:
+    """When round 1 finishes with `no-change-open` and no open PR, hand off directly to
+    `status:reject` (if enabled and `status-reject.yml` is active on this repo) so the
+    event-driven rejection review runs immediately without waiting for the reconciler."""
+    if not flows.get("status_reject", True):
+        return False
+    if has_open_pr() or not run_ended_no_change_open():
+        return False
+    if not status_reject_workflow_active():
+        print(f"status-claimed: {REPO}#{ISSUE} ended no-change-open; status-reject.yml not active, leaving for reconciler")
+        return False
+    fresh = gh_json("api", f"repos/{REPO}/issues/{ISSUE}", check=False)
+    if not isinstance(fresh, dict) or fresh.get("state") != "open" or "pull_request" in fresh or fresh.get("assignees"):
+        return False
+    fresh_labels = {lb["name"] for lb in (fresh.get("labels") or []) if isinstance(lb, dict) and lb.get("name")}
+    if never_worked(fresh_labels) or bool((HOLD_LABELS - {"status:reject"}) & fresh_labels) or has_open_pr():
+        return False
+    note = (
+        f"<!-- agent-rejected run:{RUN_ID} -->\n"
+        f"**Rejected by agent:** round 1 ended with `no-change-open` ([run]({RUN_URL}))."
+    )
+    gh("api", f"repos/{REPO}/issues/{ISSUE}/comments", "-f", f"body={note}")
+    for lb in ("status:pick", "status:claimed", "status:ready", "status:auto", "status:reject"):
+        if lb in fresh_labels:
+            delete_label(lb)
+    gh("api", f"repos/{REPO}/issues/{ISSUE}/labels", "-f", "labels[]=status:reject")
+    print(f"status-claimed: routed {REPO}#{ISSUE} (no-change-open) -> status:reject")
+    return True
+
+
+def issue_of(branch: str) -> int | None:
+    m = re.search(r"(?:^|/)issue-(\d+)(?:$|[^0-9])", branch or "")
+    return int(m.group(1)) if m else None
+
+
+def has_open_pr() -> bool:
+    pages = gh_json("api", "--paginate", "--slurp", f"repos/{REPO}/pulls?state=open&per_page=100", check=True) or []
+    prs = [p for pg in pages for p in (pg if isinstance(pg, list) else [pg])]
+    for p in prs:
+        head_repo = ((p.get("head") or {}).get("repo") or {}).get("full_name") or ""
+        if head_repo != REPO:
+            continue
+        if issue_of((p.get("head") or {}).get("ref") or "") == ISSUE:
+            return True
+    return False
+
+
+def active_runs_in_repo() -> tuple[set[int], dict[str, int], dict[tuple[str, str, str], int]]:
+    """Return (active_issue_nums_in_agent_yml, provider_busy, tier_model_busy) for this repo."""
+    cfg = tomllib.loads(MODELS_TOML.read_text()) if MODELS_TOML.exists() else {}
+    provs = cfg.get("providers", {})
+    tier_primary: dict[str, tuple[str, str]] = {}
+    for m in sorted(cfg.get("models", []), key=lambda x: x.get("order", 99)):
+        if m.get("enabled", True) and provs.get(m["provider"], {}).get("enabled", True) and m.get("tier") and m["tier"] not in tier_primary:
+            tier_primary[m["tier"]] = (m["provider"], m["model"])
+    agent_to_pm = {v: k for k, v in MODEL_TO_AGENT.items()}
+
+    agent_yml_issues: set[int] = set()
+    prov_busy: dict[str, int] = {}
+    tm_busy: dict[tuple[str, str, str], int] = {}
+    my_run_id = int(RUN_ID) if RUN_ID.isdigit() else 0
+    seen_ids: set[int] = set()
+
+    for st in ("in_progress", "queued", "pending"):
+        resp = gh_json("api", f"repos/{REPO}/actions/runs?status={st}&per_page=100", check=False) or {}
+        for r in resp.get("workflow_runs") or []:
+            rid = r.get("id")
+            if rid == my_run_id or rid in seen_ids:
+                continue
+            path = r.get("path") or ""
+            if not path.endswith(("/agent.yml", "/status-claimed.yml")):
+                continue
+            seen_ids.add(rid)
+            title = r.get("display_title") or r.get("name") or ""
+            m_num = re.search(r"#(\d+)", title)
+            if m_num and path.endswith("/agent.yml"):
+                agent_yml_issues.add(int(m_num.group(1)))
+            m_ag = re.search(r"agent:([a-z0-9._-]+)", title)
+            if not m_ag:
+                continue
+            ag = m_ag.group(1)
+            if ag in tier_primary:
+                p, mod = tier_primary[ag]
+                prov_busy[p] = prov_busy.get(p, 0) + 1
+                tm_busy[(ag, p, mod)] = tm_busy.get((ag, p, mod), 0) + 1
+            elif ag in agent_to_pm:
+                p, mod = agent_to_pm[ag]
+                prov_busy[p] = prov_busy.get(p, 0) + 1
+                t_guess = "t2" if mod in ("glm-5.3-flash", "deepseek-v4.1-flash") else ("t1" if mod in ("gpt-6.1-terra", "glm-5.3") else None)
+                if t_guess:
+                    tm_busy[(t_guess, p, mod)] = tm_busy.get((t_guess, p, mod), 0) + 1
+    return agent_yml_issues, prov_busy, tm_busy
+
+
+def explicit_concrete_agent(labels: set[str]) -> str | None:
+    for ag in CONCRETE_AGENTS:
+        if f"agent:{ag}" in labels:
+            return ag
+    return None
+
+
+def issue_tier(labels: set[str]) -> str:
+    for t in ("t0", "t1", "t2"):
+        if f"agent:{t}" in labels:
+            return t
+    if labels & {"priority:p0", "priority:p1", "remediate:p0", "remediate:p1"}:
+        return "t1"
+    if labels & EMITTER_LABELS or "priority:p3" in labels:
+        return "t2"
+    if labels & {"rsi", "split", "language:ruled"}:
+        return "t1"
+    return "t2"
+
+
+def select_agent_arg(cfg: dict, tier: str, prov_busy: dict[str, int], tm_busy: dict[tuple[str, str, str], int]) -> str:
+    det_models = sorted(
+        (m for m in cfg.get("models", []) if m.get("tier") == tier and m.get("enabled", True)),
+        key=lambda m: m.get("order", 99),
+    )
+    if not det_models:
+        return tier
+    primary_pm = (det_models[0]["provider"], det_models[0]["model"])
+    provs = cfg.get("providers", {})
+    # Shuffle equal-order candidates (e.g. t2 Codex vs OpenCode-Go) so slots balance naturally.
+    candidates = sorted(det_models, key=lambda m: (m.get("order", 99), random.random()))
+    for m in candidates:
+        p, mod = m["provider"], m["model"]
+        pcfg = provs.get(p, {})
+        if not pcfg.get("enabled", True):
+            continue
+        pcap = int(pcfg.get("slots", 4))
+        if prov_busy.get(p, 0) >= pcap:
+            continue
+        tcap = m.get("max_slots")
+        if isinstance(tcap, int) and tm_busy.get((tier, p, mod), 0) >= tcap:
+            continue
+        return tier if (p, mod) == primary_pm else MODEL_TO_AGENT.get((p, mod), tier)
+    # Fallback to highest-priority enabled model if all appear busy in this snapshot.
+    for m in det_models:
+        p, mod = m["provider"], m["model"]
+        if provs.get(p, {}).get("enabled", True):
+            return tier if (p, mod) == primary_pm else MODEL_TO_AGENT.get((p, mod), tier)
+    return tier
+
+
+def main() -> int:
+    cfg = tomllib.loads(MODELS_TOML.read_text()) if MODELS_TOML.exists() else {}
+    flows = cfg.get("flows", {})
+
+    repo_info = gh_json("api", f"repos/{REPO}") or {}
+    is_public = not bool(repo_info.get("private", False))
+    if is_public and not has_write_access(ACTOR):
+        print(f"skipping {REPO}#{ISSUE}: triggering actor {ACTOR!r} lacks write access on public repo")
+        return 0
+
+    iss = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
+    if "pull_request" in iss:
+        print(f"skipping {REPO}#{ISSUE}: pull request, not an issue")
+        return 0
+    if iss.get("state") != "open":
+        print(f"skipping {REPO}#{ISSUE}: issue is {iss.get('state')}")
+        return 0
+    existing = {lb["name"] for lb in (iss.get("labels") or [])}
+    if EVENT_NAME == "issues" and LABEL not in existing:
+        print(f"skipping {REPO}#{ISSUE}: {LABEL} already cleared")
+        return 0
+    if is_public and not is_trusted(iss):
+        print(f"skipping {REPO}#{ISSUE}: untrusted issue author on public repo")
+        delete_label(LABEL)
+        return 0
+    if has_open_pr():
+        print(f"skipping {REPO}#{ISSUE}: issue already has an open PR (reconciler manages rounds 2-3)")
+        return 0
+    agent_yml_issues, prov_busy, tm_busy = active_runs_in_repo()
+    if ISSUE in agent_yml_issues:
+        print(f"skipping {REPO}#{ISSUE}: agent.yml run already active for this issue")
+        return 0
+
+    # Non-active early exits: release status:claimed so the issue never stays wedged.
+    if not flows.get("status_pick", True):
+        print("status_pick flow is paused in models.toml; releasing status:claimed")
+        delete_label(LABEL)
+        return 0
+    if iss.get("assignees"):
+        print(f"skipping {REPO}#{ISSUE}: issue is assigned; releasing status:claimed")
+        delete_label(LABEL)
+        return 0
+    held = sorted(HOLD_LABELS & existing)
+    if held:
+        print(f"skipping {REPO}#{ISSUE}: held by labels {held}; releasing status:claimed")
+        delete_label(LABEL)
+        return 0
+    if never_worked(existing):
+        print(f"skipping {REPO}#{ISSUE}: never-worked label present; releasing status:claimed")
+        delete_label(LABEL)
+        return 0
+
+    concrete = explicit_concrete_agent(existing)
+    explicit_tier = next((t for t in ("t0", "t1", "t2") if f"agent:{t}" in existing), None)
+    tier = CONCRETE_TIER[concrete] if concrete else (explicit_tier or issue_tier(existing))
+    if not flows.get(tier, True):
+        print(f"{tier} flow is paused in models.toml; releasing status:claimed")
+        delete_label(LABEL)
+        return 0
+    # Honor the concrete agent:* or explicit agent:t* label stamped by status-pick so run-name matches actual provider.
+    agent_arg = concrete if concrete else (explicit_tier if explicit_tier else select_agent_arg(cfg, tier, prov_busy, tm_busy))
+    print(f"status-claimed: starting round 1 for {REPO}#{ISSUE} (tier={tier}, agent={agent_arg}, script={AGENT_SCRIPT})")
+
+    # Copy run-agent aside before execution so branch checkouts inside run-agent never mutate it.
+    runner_temp = Path(os.environ.get("RUNNER_TEMP") or tempfile.gettempdir())
+    script_copy = runner_temp / f"run-agent-{ISSUE}-{RUN_ID}"
+    shutil.copyfile(AGENT_SCRIPT, script_copy)
+    os.chmod(script_copy, 0o755)
+
+    gh_token = os.environ["GH_TOKEN"]
+    auth = base64.b64encode(f"x-access-token:{gh_token}".encode()).decode()
+    env = dict(os.environ)
+    env.pop("GH_READ_TOKEN", None)
+    env.pop("APP_TOKEN", None)
+    env.update({
+        "ISSUE": str(ISSUE),
+        "AGENT": agent_arg,
+        "ROUND": "1",
+        "FEEDBACK": "",
+        "BRANCH_IN": f"agent/issue-{ISSUE}",
+        "MODE": "implement",
+        "REPO": REPO,
+        "DISPATCH_CI": "0",
+        "RUN_URL": RUN_URL,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
+        "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {auth}",
+    })
+    if not str(AGENT_SCRIPT).startswith(str(ORG_TOOLS)):
+        env.pop("ORG_TOOLS", None)
+
+    proc = subprocess.run(["bash", str(script_copy)], env=env)
+    if proc.returncode != 0 and not has_open_pr():
+        print(f"status-claimed: run-agent exited {proc.returncode} with no open PR; releasing {LABEL}")
+        delete_label(LABEL)
+    elif proc.returncode == 0:
+        try:
+            maybe_route_rejection(flows)
+        except Exception as err:
+            print(f"status-claimed: warning: could not route no-change-open to status:reject (leaving for reconciler): {err}", file=sys.stderr)
+    return proc.returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())

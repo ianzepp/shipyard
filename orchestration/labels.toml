@@ -1,0 +1,142 @@
+# Standard Shipyard orchestration label catalog.
+# Applied idempotently by `orchestration/bootstrap <owner/repo> --labels`.
+
+[[labels]]
+name = "status:triage"
+color = "fbca04"
+description = "Queued for automated triage"
+
+[[labels]]
+name = "status:plan"
+color = "0e8a16"
+description = "Queued for specification clarification plan"
+
+[[labels]]
+name = "status:ready"
+color = "1d76db"
+description = "Triaged and ready in the implementation backlog"
+
+[[labels]]
+name = "status:auto"
+color = "5319e7"
+description = "Auto-promote from status:ready to status:pick"
+
+[[labels]]
+name = "status:pick"
+color = "006b75"
+description = "Active pool eligible for agent implementation"
+
+[[labels]]
+name = "status:claimed"
+color = "0052cc"
+description = "Claimed by an implementing agent lane"
+
+[[labels]]
+name = "status:parked"
+color = "cfd3d7"
+description = "Paused waiting on human input or external blocker"
+
+[[labels]]
+name = "status:reject"
+color = "d93f0b"
+description = "Agent ended with no-change-open; queued for rejection review"
+
+[[labels]]
+name = "status:stuck"
+color = "b60205"
+description = "PR or issue stuck across automation cycles"
+
+[[labels]]
+name = "status:split"
+color = "c5def5"
+description = "Parent issue split into tracked sub-issues"
+
+[[labels]]
+name = "status:bundled"
+color = "d4c5f9"
+description = "Small follow-up bundled into another PR"
+
+[[labels]]
+name = "priority:p0"
+color = "b60205"
+description = "Broken build, CI, or release"
+
+[[labels]]
+name = "priority:p1"
+color = "d93f0b"
+description = "Critical correctness regression or high-fanout blocker"
+
+[[labels]]
+name = "priority:p2"
+color = "fbca04"
+description = "Normal priority work"
+
+[[labels]]
+name = "priority:p3"
+color = "c2e0c6"
+description = "Low priority / nice-to-have polish"
+
+[[labels]]
+name = "agent:t0"
+color = "5319e7"
+description = "Escalated tier-0 implementer model"
+
+[[labels]]
+name = "agent:t1"
+color = "1d76db"
+description = "Standard tier-1 implementer model"
+
+[[labels]]
+name = "agent:t2"
+color = "0e8a16"
+description = "Fast tier-2 implementer model"
+
+[[labels]]
+name = "needs:human"
+color = "b60205"
+description = "Requires operator decision or intervention"
+
+[[labels]]
+name = "needs:cto"
+color = "5319e7"
+description = "Queued for CTO technical ruling"
+
+[[labels]]
+name = "needs:judge"
+color = "5319e7"
+description = "Queued for T0 Judge review-dispute adjudication"
+
+[[labels]]
+name = "needs:ceo"
+color = "5319e7"
+description = "Queued for repo-wide CEO pipeline orchestration pass"
+
+[[labels]]
+name = "ceo-report"
+color = "e4e669"
+description = "Automated CEO orchestration report issue"
+
+[[labels]]
+name = "needs:compact"
+color = "bfdadc"
+description = "Queued for issue compaction into a clean replacement"
+
+[[labels]]
+name = "audited"
+color = "0e8a16"
+description = "Post-merge PR audit completed"
+
+[[labels]]
+name = "epic"
+color = "3e4b9e"
+description = "Parent epic tracking multiple sub-issues"
+
+[[labels]]
+name = "special"
+color = "d93f0b"
+description = "High-priority epic subtree prioritized by CEO cycles"
+
+[[labels]]
+name = "other-repo"
+color = "ededed"
+description = "Tracked here but implemented in another repository"

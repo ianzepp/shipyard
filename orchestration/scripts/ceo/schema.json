@@ -1,0 +1,142 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "decision",
+    "noop_reason",
+    "diagnosis",
+    "label_ops",
+    "unassign_ops",
+    "close_ops",
+    "reopen_ops",
+    "wire_blocked_by_ops",
+    "create_issue_ops",
+    "pr_ops",
+    "next_focus"
+  ],
+  "properties": {
+    "decision": {
+      "type": "string",
+      "enum": ["act", "noop"],
+      "description": "Use 'noop' if the repo pipeline is already healthy or nothing merits intervention this cycle; use 'act' when proposing concrete actions."
+    },
+    "noop_reason": {
+      "type": "string",
+      "description": "Concise reason when decision is 'noop'; empty string when decision is 'act'."
+    },
+    "diagnosis": {
+      "type": "string",
+      "description": "Concise 2-6 bullet executive diagnosis of pipeline throughput, bottlenecks, stuck PRs, and backlog health."
+    },
+    "label_ops": {
+      "type": "array",
+      "description": "Label transitions on existing open issues (e.g., routing blockers to needs:judge/needs:cto/status:plan+status:auto, promoting actionable status:ready including audited-parent-ready to status:pick, demoting human-blocked non-P0/P1 status:pick back to status:ready, re-triggering stalled status:triage via remove+add status:triage, feeding status:triage waves, clearing stale status:claimed or peer:*).",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["issue", "add", "remove", "comment", "reason"],
+        "properties": {
+          "issue": {"type": "integer"},
+          "add": {"type": "array", "items": {"type": "string"}},
+          "remove": {"type": "array", "items": {"type": "string"}},
+          "comment": {"type": "string", "description": "Optional brief comment to post on the target issue; empty string for no comment."},
+          "reason": {"type": "string", "description": "One-line justification for the CEO report."}
+        }
+      }
+    },
+    "unassign_ops": {
+      "type": "array",
+      "description": "Unassign operator from open issues that do NOT carry needs:human so automated lanes can work them.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["issue", "reason"],
+        "properties": {
+          "issue": {"type": "integer"},
+          "reason": {"type": "string"}
+        }
+      }
+    },
+    "close_ops": {
+      "type": "array",
+      "description": "Close obsolete, duplicate, or 100%-completed issues (never close issues with open sub-issues).",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["issue", "state_reason", "comment", "reason"],
+        "properties": {
+          "issue": {"type": "integer"},
+          "state_reason": {"type": "string", "enum": ["completed", "not_planned"]},
+          "comment": {"type": "string"},
+          "reason": {"type": "string"}
+        }
+      }
+    },
+    "reopen_ops": {
+      "type": "array",
+      "description": "Reopen falsely closed issues (e.g., when a CTO ruling proves a dependency was closed without actually landing on main).",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["issue", "add", "remove", "comment", "reason"],
+        "properties": {
+          "issue": {"type": "integer"},
+          "add": {"type": "array", "items": {"type": "string"}},
+          "remove": {"type": "array", "items": {"type": "string"}},
+          "comment": {"type": "string"},
+          "reason": {"type": "string"}
+        }
+      }
+    },
+    "wire_blocked_by_ops": {
+      "type": "array",
+      "description": "Add a GitHub blocked_by dependency edge so issue waits cleanly on blocker.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["issue", "blocker", "reason"],
+        "properties": {
+          "issue": {"type": "integer"},
+          "blocker": {"type": "integer"},
+          "reason": {"type": "string"}
+        }
+      }
+    },
+    "create_issue_ops": {
+      "type": "array",
+      "description": "Create split-off or rewritten follow-up issues (use sparingly, max 6 per cycle).",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["title", "body", "labels", "parent", "blocked_by", "reason"],
+        "properties": {
+          "title": {"type": "string"},
+          "body": {"type": "string"},
+          "labels": {"type": "array", "items": {"type": "string"}},
+          "parent": {"type": ["integer", "null"], "description": "Optional parent issue number to link as sub-issue, or null."},
+          "blocked_by": {"type": "array", "items": {"type": "integer"}},
+          "reason": {"type": "string"}
+        }
+      }
+    },
+    "pr_ops": {
+      "type": "array",
+      "description": "Handle status:stuck agent/* PRs decisively (squash-merge all-green MERGEABLE/CLEAN orphaned PRs whose issue already closed, or close superseded/obsolete/conflicting/failing stuck agent PRs whose issue is closed or no longer in status:pick).",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["pr", "action", "comment", "reason"],
+        "properties": {
+          "pr": {"type": "integer"},
+          "action": {"type": "string", "enum": ["merge", "close"]},
+          "comment": {"type": "string"},
+          "reason": {"type": "string"}
+        }
+      }
+    },
+    "next_focus": {
+      "type": "string",
+      "description": "One or two sentences noting what the next CEO cycle should verify or watch."
+    }
+  }
+}

@@ -1,0 +1,67 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["asks", "cto_close", "failed_pr_route", "done_on_main", "done_evidence", "premise_valid", "premise_note", "language_change",
+               "ask_clear", "how_clear", "one_job", "size", "prerequisites", "operator_question", "tree_check", "cross_check", "priority", "p0", "illegal_done_when"],
+  "properties": {
+    "asks": {"type": "string", "description": "What it asks, in one line."},
+    "cto_close": {"type": "string", "enum": ["none", "completed", "not_planned"], "description": "Set to completed or not_planned ONLY when a binding CTO ruling explicitly directs closing the issue; otherwise none."},
+    "failed_pr_route": {
+      "type": "string",
+      "enum": ["none", "judge", "cto", "plan", "ready", "park"],
+      "description": "When .triage/failed-prs.md shows a closed/failed PR for this issue: use 'park' if the issue already went through Judge or CTO before (needs:human); 'judge' if the PR failed due to a reviewer/scope disagreement; 'cto' if the PR hit a technical/architectural blocker or ambiguity; 'plan' if the spec needs clarification; 'ready' if the failure was transient/already resolved; 'none' if there is no failed PR."
+    },
+    "done_on_main": {
+      "type": "string", "enum": ["yes", "partly", "no"],
+      "description": "Is the asked work already on main? yes: every done-when item is met (or a finer open issue replaces it entirely). partly: some items are met. no: none."
+    },
+    "done_evidence": {"type": "string", "description": "For yes or partly: one bullet per item: landing SHA and case result from .triage/cases.md. Empty for no."},
+    "premise_valid": {"type": "boolean", "description": "False when the issue cannot be worked as written: what it rests on is gone (deleted files or crates, a retired rule such as corpus pins, a superseded architecture), it contradicts a ruling, or its motivating case is a sweep artifact (check_only, no main)."},
+    "premise_note": {"type": "string", "description": "Why the premise is not valid (with SHAs), one or two lines; or empty."},
+    "language_change": {"type": "boolean", "description": "True ONLY when the repository defines an operator design/spec gate (e.g. language syntax/semantics) and this issue requires a ruling; otherwise false. For an already-ruled issue, answer about the change itself and put any unanswered question in operator_question."},
+    "ask_clear": {"type": "boolean", "description": "Is it clear WHAT is wanted (the outcome and how to tell it is met)?"},
+    "how_clear": {"type": "boolean", "description": "Is it clear HOW to build it, well enough that an agent can follow without a design pass?"},
+    "one_job": {"type": "boolean", "description": "Informational estimate: can the remaining work finish in one ~30-minute PR? Does not route to plan or trigger splitting."},
+    "size": {
+      "type": "string",
+      "enum": ["s", "m", "l", "xl"],
+      "description": "Estimated implementation/fix effort: s (< 5 mins), m (< 30 mins), l (multi-step / > 30 mins), xl (large multi-area work). Informational only."
+    },
+    "prerequisites": {"type": "array", "items": {"type": "integer"}, "description": "Open issue numbers that must land before this one can (an ordering, not a mere relation). Empty when none."},
+    "operator_question": {"type": "string", "description": "A decision only the operator can make before anything else can happen (a ruling, a policy trade-off, a baseline to choose, what the issue even wants), written as a question with the options and your recommendation. Empty when there is none. Uncertainty you could resolve by reading or by the case results is not an operator question. One line each for the question, the options and the recommendation."},
+    "tree_check": {"type": "string", "description": "What you verified in the live tree and its history, one bullet per fact: path, symbol, refusal, case result or SHA. At most six bullets."},
+    "cross_check": {"type": "string", "description": "Duplicates, successors, contradictions and overlapping open issues, one line each by number; or none found."},
+    "scope_note": {"type": "string", "description": "When it will be worked: what already landed (SHAs) and exactly what remains, or the spec question the plan must settle. Never instruct the agent or planner to split the issue into sub-jobs or partial PRs. Empty otherwise. Terse: one-line bullets, no prose."},
+    "refs": {"type": "string", "description": "For done or superseded: the landing SHAs and/or successor issues. Empty otherwise."},
+    "priority": {
+      "type": "string",
+      "enum": ["p0", "p1", "p2", "p3"],
+      "description": "Priority tier: p0 ONLY for broken build/CI/release; p1 for critical correctness regressions on main or blocking work many open issues wait on; p2 for normal work (features, ordinary bugs, clean-ups); p3 for low-priority or secondary-target polish."
+    },
+    "p0": {"type": "boolean", "description": "True ONLY when priority is p0 (broken build, broken CI/pipeline, or broken release). False otherwise."},
+    "p0_reason": {"type": "string", "description": "When priority is p0, p1, or p3: why, in one sentence, with the evidence (a failing case, a commit, the waiting issues). Empty for p2."},
+    "illegal_done_when": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["line", "reason", "replacement"],
+        "properties": {
+          "line": {
+            "type": "string",
+            "description": "Exact bullet/line from the issue body's Done-when section that requires something an agent lane cannot legally execute (unavailable hardware, external production credentials, prohibited workspace-wide sweeps/benchmarks, etc.)."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Concise reason the agent lane cannot legally execute this item."
+          },
+          "replacement": {
+            "type": "string",
+            "description": "Empty string \"\" to remove the bullet completely from Done when. Only when the bullet is a compound line that also contains a distinct legal in-lane requirement, provide the cleaned replacement text (without leading bullet marker) keeping only the legal part."
+          }
+        }
+      },
+      "description": "Done-when lines in the issue body that require commands prohibited or impossible in an agent lane and must be removed (or stripped of their illegal clause) from Done when. Empty array [] when all Done-when items are legal in-lane."
+    }
+  }
+}

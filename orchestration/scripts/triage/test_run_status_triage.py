@@ -1,0 +1,338 @@
+import importlib.machinery
+import importlib.util
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+
+def load_module(name: str, filename: str):
+    loader = importlib.machinery.SourceFileLoader(name, str(HERE / filename))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+class TriageScrubIllegalDoneWhenTests(unittest.TestCase):
+    def setUp(self):
+        os.environ.setdefault("REPO", "faberlang/radix")
+        os.environ.setdefault("ISSUE", "10115")
+        os.environ.setdefault("RUN_ID", "99999")
+        os.environ.setdefault("RUN_URL", "https://github.com/faberlang/radix/actions/runs/99999")
+        self.mod = load_module("run_status_triage_mod", "run-status-triage")
+
+    def test_schema_is_valid_json_and_requires_illegal_done_when(self):
+        schema = json.loads((HERE / "schema.json").read_text())
+        self.assertIn("illegal_done_when", schema["required"])
+        self.assertIn("illegal_done_when", schema["properties"])
+
+    def test_removes_unexecutable_bullet_only_inside_done_when(self):
+        body = (
+            "### Context\n\n"
+            "- Run `cargo test -p faber --test emit_kir_integration_test` and report passing output.\n\n"
+            "### Done when\n\n"
+            "- Crate unit tests in `radix-kir` pass.\n"
+            "- Run `cargo test -p faber --test emit_kir_integration_test` and report passing output.\n"
+            "- `scripta/check-open-core-boundary` passes.\n\n"
+            "### Rules\n\n"
+            "- Never run the MIR interpreter.\n"
+        )
+        items = [{
+            "line": "- Run `cargo test -p faber --test emit_kir_integration_test` and report passing output.",
+            "reason": "prohibited: building/testing faber in agent lane",
+            "replacement": "",
+        }]
+        updated, applied, emptied = self.mod.scrub_illegal_done_when(body, items)
+        self.assertFalse(emptied)
+        self.assertEqual(len(applied), 1)
+        self.assertEqual(applied[0]["action"], "removed")
+        self.assertIn("### Context\n\n- Run `cargo test -p faber --test emit_kir_integration_test`", updated)
+        done_part = updated.split("### Done when", 1)[1].split("### Rules", 1)[0]
+        self.assertNotIn("cargo test -p faber", done_part)
+        self.assertIn("Crate unit tests in `radix-kir` pass.", done_part)
+        self.assertIn("`scripta/check-open-core-boundary` passes.", done_part)
+
+    def test_rewrites_compound_bullet_and_handles_heading_variants_and_duplicates(self):
+        body = (
+            "Part 3 of 3.\n\n"
+            "### Done-when\n\n"
+            "- [ ] A selected target profile survives a CLI document round-trip, and decoded standalone KIR fixtures drive the expected oracle or printer output.\n"
+            "- `cargo test --workspace` passes.\n\n"
+            "---\n\n"
+            "- `cargo test --workspace` passes.\n\n"
+            "<!-- plan -->\n"
+            "- **Done when:**\n"
+            "- `cargo test --workspace` passes.\n"
+            "<!-- /plan -->\n"
+        )
+        items = [
+            {
+                "line": "A selected target profile survives a CLI document round-trip, and decoded standalone KIR fixtures drive the expected oracle or printer output.",
+                "reason": "CLI round-trip requires running faber in-lane",
+                "replacement": "- Decoded standalone KIR fixtures drive the expected oracle or printer output.",
+            },
+            {
+                "line": "- `cargo test --workspace` passes.",
+                "reason": "prohibited: whole-workspace cargo test in agent lane",
+                "replacement": "",
+            },
+        ]
+        updated, applied, emptied = self.mod.scrub_illegal_done_when(body, items)
+        self.assertFalse(emptied)
+        # Rewrites compound bullet + removes duplicate in BOTH Done-when and plan's Done when,
+        # while keeping the copy after `---` untouched!
+        self.assertEqual(len(applied), 3)
+        self.assertIn("- [ ] Decoded standalone KIR fixtures drive the expected oracle or printer output.", updated)
+        after_hr = updated.split("---", 1)[1].split("<!-- plan -->", 1)[0]
+        self.assertIn("cargo test --workspace", after_hr)
+        plan_part = updated.split("<!-- plan -->", 1)[1]
+        self.assertNotIn("cargo test --workspace", plan_part)
+
+    def test_heading_plain_and_colon_outside_bold_and_sub_bullets_dropped(self):
+        body = (
+            "Done when:\n"
+            "- Run `cargo test -p faber` on host:\n"
+            "  - verify stdout output\n"
+            "  - verify `-o` file output\n"
+            "- Keep `radix-kir` unit tests green.\n\n"
+            "**Notes**:\n"
+            "- Run `cargo test -p faber` on host:\n"
+        )
+        items = [{
+            "line": "- Run `cargo test -p faber` on host:",
+            "reason": "prohibited in agent lane",
+            "replacement": "",
+        }]
+        updated, applied, emptied = self.mod.scrub_illegal_done_when(body, items)
+        self.assertFalse(emptied)
+        self.assertEqual(len(applied), 1)
+        done_part = updated.split("Done when:", 1)[1].split("**Notes**:", 1)[0]
+        self.assertNotIn("cargo test -p faber", done_part)
+        self.assertNotIn("verify stdout output", done_part)
+        self.assertNotIn("verify `-o` file output", done_part)
+        self.assertIn("Keep `radix-kir` unit tests green.", done_part)
+        # Copy under **Notes**: stays untouched
+        self.assertIn("**Notes**:\n- Run `cargo test -p faber` on host:", updated)
+
+    def test_detects_emptied_done_when_and_preserves_crlf_and_code_blocks(self):
+        body = (
+            "```fab\r\n"
+            "a\r\n\r\n\r\nb\r\n"
+            "```\r\n\r\n"
+            "**Done when**:\r\n"
+            "- Run `cargo test -p faber` and verify CLI output.\r\n"
+        )
+        items = [{
+            "line": "- Run `cargo test -p faber` and verify CLI output.",
+            "reason": "prohibited",
+            "replacement": "",
+        }]
+        updated, applied, emptied = self.mod.scrub_illegal_done_when(body, items)
+        self.assertTrue(emptied)
+        self.assertEqual(len(applied), 1)
+        # Preserves CRLF and multi-blank-line fenced code block outside Done when
+        self.assertIn("a\r\n\r\n\r\nb\r\n", updated)
+        self.assertNotIn("cargo test -p faber", updated)
+
+    def test_skips_noop_rewrite_and_short_targets_and_fenced_blocks(self):
+        body = (
+            "~~~md\r\n"
+            "### Done when\r\n"
+            "- Run `cargo test -p faber` inside tilde fence.\r\n"
+            "~~~\r\n\r\n"
+            "### Done when\r\n\r\n"
+            "```\r\n"
+            "- Run `cargo test -p faber` inside fenced example.\r\n"
+            "```\r\n"
+            "- short\r\n"
+            "- Keep `radix-kir` unit tests green.\r\n"
+        )
+        items = [
+            {"line": "- short", "reason": "too short", "replacement": ""},
+            {"line": "- Run `cargo test -p faber` inside fenced example.", "reason": "fenced", "replacement": ""},
+            {"line": "- Run `cargo test -p faber` inside tilde fence.", "reason": "tilde fenced", "replacement": ""},
+            {"line": "- Keep `radix-kir` unit tests green.", "reason": "noop", "replacement": "Keep `radix-kir` unit tests green."},
+        ]
+        updated, applied, emptied = self.mod.scrub_illegal_done_when(body, items)
+        self.assertEqual(applied, [])
+        self.assertFalse(emptied)
+        self.assertEqual(updated, body)
+
+    def test_format_scrub_audit_lines_escapes_backticks_and_multiline_reason(self):
+        lines = self.mod.format_scrub_audit_lines([
+            {
+                "action": "removed",
+                "old": "- Run `cargo test -p faber`",
+                "new": "",
+                "reason": "line1\nline2",
+            }
+        ], routed_to_plan=True)
+        joined = "\n".join(lines)
+        self.assertIn("`` - Run `cargo test -p faber` `` — line1 line2", joined)
+        self.assertIn("routed to `status:plan`", joined)
+
+    def _run_record(self, payload: dict):
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            claude_json = tdir / "claude.json"
+            verdict_file = tdir / "verdict"
+            meta_file = tdir / "meta.json"
+            rec_meta_file = tdir / "record-meta.json"
+            cases_file = tdir / "cases.md"
+            cases_file.write_text("")
+            meta_file.write_text(json.dumps({"has_failed_pr": False, "failed_after_judge_or_cto": False}))
+            claude_json.write_text(json.dumps(payload))
+            env = dict(
+                os.environ,
+                ISSUE="10115",
+                RUN_ID="99999",
+                RUN_URL="https://example/run",
+                VERDICT_FILE=str(verdict_file),
+                RECORD_META_FILE=str(rec_meta_file),
+                CASES_FILE=str(cases_file),
+                META_FILE=str(meta_file),
+                RULED="0",
+            )
+            proc = subprocess.run(
+                ["python3", str(HERE / "triage-post"), "record", str(claude_json)],
+                cwd=str(HERE.parents[1]),
+                capture_output=True, text=True, env=env,
+            )
+            rec_meta = json.loads(rec_meta_file.read_text()) if rec_meta_file.exists() else None
+            verdict = verdict_file.read_text().strip() if verdict_file.exists() else ""
+            return proc, verdict, rec_meta
+
+    def test_triage_post_record_handles_illegal_done_when_nulls_and_invalid_input(self):
+        base = {
+            "asks": "Emit canonical KIR documents.",
+            "cto_close": "none",
+            "failed_pr_route": "none",
+            "done_on_main": "partly",
+            "done_evidence": "",
+            "premise_valid": True,
+            "premise_note": "",
+            "language_change": False,
+            "ask_clear": True,
+            "how_clear": True,
+            "one_job": True,
+            "size": "m",
+            "prerequisites": [],
+            "operator_question": "",
+            "tree_check": "- Checked device_kernels.rs",
+            "cross_check": "none found",
+            "scope_note": "- Update device_kernels.rs",
+            "refs": "",
+            "priority": "p2",
+            "p0": False,
+            "p0_reason": "",
+        }
+        # replacement=None tolerated
+        proc, verdict, rec_meta = self._run_record({
+            "structured_output": dict(base, illegal_done_when=[{
+                "line": "- Run `cargo test -p faber` and verify CLI output.",
+                "reason": "prohibited in agent lane",
+                "replacement": None,
+            }])
+        })
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(verdict, "ready")
+        self.assertEqual(rec_meta["illegal_done_when"][0]["replacement"], "")
+
+        # structured_output=None fails cleanly (not AttributeError)
+        proc_null, _, _ = self._run_record({"structured_output": None})
+        self.assertNotEqual(proc_null.returncode, 0)
+        self.assertIn("no valid answer", proc_null.stderr)
+        self.assertNotIn("AttributeError", proc_null.stderr)
+
+        # malformed illegal_done_when fails validation cleanly
+        proc_bad, _, _ = self._run_record({"structured_output": dict(base, illegal_done_when="bad")})
+        self.assertNotEqual(proc_bad.returncode, 0)
+        self.assertIn("no valid answer", proc_bad.stderr)
+
+    def test_extract_cited_cases_resolves_short_corpus_suite_paths(self):
+        loader = importlib.machinery.SourceFileLoader("triage_post_mod", str(HERE / "triage-post"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        tp = importlib.util.module_from_spec(spec)
+        loader.exec_module(tp)
+
+        existing = {
+            "corpus/reference/operator-group/modulus-u64/u64-host-jit-miscompile.fab",
+            "corpus/reference/operator-group/modulus-u64/wrapping-xor-then-multiply.fab",
+            "corpus/behavior/borrow-alias/case/main.fab",
+            "corpus/product/demo/main.fab",
+        }
+        text = (
+            "### Cases\n"
+            "- `reference/operator-group/modulus-u64/u64-host-jit-miscompile.fab`\n"
+            "- `reference/operator-group/modulus-u64/wrapping-xor-then-multiply.fab`\n"
+            "- `corpus/reference/operator-group/modulus-u64/u64-host-jit-miscompile.fab` (dup)\n"
+            "- `behavior/borrow-alias/case/main.fab`\n"
+            "- `product/demo/main.fab`\n"
+            "- `crates/foo/reference/not-a-corpus-case.fab`\n"
+            "- `reference/does-not-exist/x.fab`\n"
+        )
+        cited = tp.extract_cited_cases(text, isfile=lambda p: p in existing)
+        self.assertEqual(
+            cited,
+            [
+                "corpus/reference/operator-group/modulus-u64/u64-host-jit-miscompile.fab",
+                "corpus/reference/operator-group/modulus-u64/wrapping-xor-then-multiply.fab",
+                "corpus/behavior/borrow-alias/case/main.fab",
+                "corpus/product/demo/main.fab",
+            ],
+        )
+
+    def test_open_followup_pr_guard_defers_triage_and_strips_label(self):
+        from unittest import mock
+
+        self.mod.REPO = "faberlang/radix"
+        self.mod.ISSUE = 10391
+        self.mod.ACTOR = "faber-romanus-agents[bot]"
+        self.mod.EVENT_NAME = "issues"
+        calls = []
+        issue_obj = {
+            "number": 10391, "state": "open",
+            "body": "Follow-up surfaced by `pr-review` on #10389.\n\n<!-- pr-followup pr:10389 key:abcdef1234 -->\n",
+            "labels": [{"name": "status:triage"}],
+            "sub_issues_summary": {"total": 0, "completed": 0},
+            "user": {"login": "faber-romanus-agents[bot]"}, "author_association": "NONE",
+        }
+
+        def fake_gh(*args, check=True, inp=None):
+            calls.append(args)
+            if args == ("api", "repos/faberlang/radix"):
+                return json.dumps({"private": True})
+            if args == ("api", "repos/faberlang/radix/issues/10391"):
+                return json.dumps(issue_obj)
+            if args == ("api", "--paginate", "--slurp", "repos/faberlang/radix/pulls?state=open&per_page=100"):
+                return json.dumps([[]])
+            if args == ("api", "repos/faberlang/radix/pulls/10389"):
+                return json.dumps({"number": 10389, "state": "open"})
+            return "{}"
+
+        deleted = []
+        with mock.patch.object(self.mod, "MODELS_TOML", Path("/nonexistent-models-toml")), \
+             mock.patch.object(self.mod, "gh", side_effect=fake_gh), \
+             mock.patch.object(self.mod, "delete_label", side_effect=lambda lb: deleted.append(lb)), \
+             mock.patch.object(self.mod.subprocess, "run") as run_mock:
+            rc = self.mod.main()
+        self.assertEqual(rc, 0)
+        run_mock.assert_not_called()
+        self.assertEqual(deleted, ["status:triage"])
+
+        # Closed/merged PR returns None so triage proceeds normally
+        with mock.patch.object(self.mod, "gh_json", return_value={"number": 10389, "state": "closed"}):
+            self.assertIsNone(self.mod.open_followup_pr(issue_obj["body"]))
+
+    def test_post_review_files_followups_without_status_triage(self):
+        src = (HERE.parent / "review" / "post-review").read_text()
+        self.assertNotIn('"labels": ["status:triage"]', src)
+
+
+if __name__ == "__main__":
+    unittest.main()
