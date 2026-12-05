@@ -25,9 +25,11 @@ Skip `slicer` when an issue is already one clean commit.
   `delivery`'s `split` verdict). Create ≤ 6 ordered child issues (bigger scopes
   split into ≤ 6 coarser children that may split again). Each child gets: clear
   title, `Part of #<parent>`, `blocked-by #<m>` if ordered, concrete `Done when`
-  items, and the relevant steps from the plan. Apply the repo's appropriate
-  epic label to the parent and ready/plan labels to children per
-  [factory's GitHub Workflow](../factory/SKILL.md#github-workflow).
+  items, and the relevant steps from the plan. Create children without trigger
+  labels first, wire GitHub's native `sub_issues` (parent → child) and
+  `dependencies/blocked_by` edges (for ordered parts) via the REST API, and only
+  then apply the repo's epic label to the parent and ready/plan/triage labels to
+  children per [factory's GitHub Workflow](../factory/SKILL.md#github-workflow).
 - **Slice (`slice`):** cut one PR-sized issue into ordered commits (5–10 min
   each by default) with exact `write_scope`, `deps`, `red_first`, and a final
   tidy commit (`cleanliness`, no behavior change) unless docs-only.

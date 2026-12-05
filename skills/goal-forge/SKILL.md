@@ -71,7 +71,12 @@ fixes, already-scoped execution (`factory`), read-only readiness/triage checks
    [references/goal-template.md](references/goal-template.md) (keep it tight —
    cold implementers read it under time pressure). Never invent a `## Status`
    section; status lives in GitHub labels, assignees, comments, and linked PRs.
-   Output inline in chat only when asked or when `gh` is unavailable.
+   If the new issue depends on an open prerequisite issue (or belongs under an
+   epic), create it without trigger labels first, wire GitHub's native
+   `dependencies/blocked_by` (and `sub_issues`) edges per
+   [factory's GitHub Workflow](../factory/SKILL.md#github-workflow), and only
+   then add trigger labels. Output inline in chat only when asked or when `gh`
+   is unavailable.
 6. **Handoff readiness:** run [goal-check](../goal-check/SKILL.md) when a
    second opinion is helpful. Report the issue URL, ground truth sources,
    applied label, unresolved questions, and next step (`factory`, `delivery`,

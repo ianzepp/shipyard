@@ -26,7 +26,10 @@ State the mode before substantive work:
 
 Inspect `gh label list` and apply the repo's appropriate epic/tracking label
 per [factory's GitHub Workflow](../factory/SKILL.md#github-workflow) (never
-mark an epic as ready for single-PR implementation).
+mark an epic as ready for single-PR implementation). When creating or admitting
+child issues, link each child to the epic via GitHub's native `sub_issues` API
+and wire native `dependencies/blocked_by` edges between ordered stages before
+applying automation trigger labels.
 
 ## Ground Truth and Scope Closure
 

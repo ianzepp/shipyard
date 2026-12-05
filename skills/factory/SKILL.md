@@ -105,6 +105,16 @@ State lives in GitHub, not in repo bookkeeping files (no `docs/goals/`,
   label only if repo policy permits. Agents mutate labels directly by default;
   if repo instructions state that a reconciler or CI owns label transitions,
   post the repo's structured outcome marker instead.
+- **Dependencies & ordering (native GitHub edges):** whenever creating
+  interdependent issues or epic children, wire GitHub's native dependency graph
+  instead of relying on markdown text alone:
+  - `blocked_by`: `gh api repos/<owner>/<repo>/issues/<n>/dependencies/blocked_by -X POST -F issue_id=<blocker_db_id>` (pass the blocker's numeric REST `.id`, not its issue number).
+  - `sub_issues`: `gh api repos/<owner>/<repo>/issues/<parent>/sub_issues -X POST -F sub_issue_id=<child_db_id>`.
+  - **Create → wire edges → apply trigger labels:** create the issue without
+    automation trigger labels (`status:triage`, `status:ready`, `status:pick`,
+    `status:auto`) first, wire its `sub_issues` and `dependencies/blocked_by`
+    edges, and only then add trigger labels so schedulers cannot race ahead of
+    the dependency graph.
 - **Comments (air traffic control):** keep comments terse — fields and one-line
   bullets, no narrative prose, no restating the issue. Edit one status comment
   in place (`<!-- agent-status -->`) for progress; append concise verdict
