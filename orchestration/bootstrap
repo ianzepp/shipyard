@@ -29,6 +29,66 @@ LABELS_TOML = HERE / "labels.toml"
 SHIPYARD_REPO = "ianzepp/shipyard"
 
 
+# Replace placeholder model IDs and wrapper path before selecting them.
+MODELS_STARTER = """# Provider credentials are environment variable names, never secret values.
+[providers.gateway]
+driver = "pi"
+api = "openai-completions"
+base_url_env = "OPENROUTER_BASE_URL"
+api_key_env = "OPENROUTER_API_KEY"
+
+[providers.local_claude]
+driver = "claude"
+env_from = { ANTHROPIC_API_KEY = "ANTHROPIC_API_KEY" }
+
+[providers.wrapper]
+driver = "command"
+command = ["/opt/shipyard/llm-wrapper"]
+
+# Replace model IDs with ones available from your gateway.
+[[models]]
+tier = "t0"
+provider = "gateway"
+model = "your-t0-model"
+
+[[models]]
+tier = "t1"
+provider = "gateway"
+model = "your-t1-model"
+
+[[models]]
+tier = "t2"
+provider = "gateway"
+model = "your-t2-model"
+
+[[roles]]
+name = "triage"
+tier = "t2"
+
+[[roles]]
+name = "plan"
+tier = "t1"
+"""
+
+
+def write_models(root: Path, *, dry: bool) -> None:
+    target = root / ".github/shipyard/models.toml"
+    if target.exists() or target.is_symlink():
+        print(f"keeping existing {target}")
+        return
+    if dry:
+        print(f"[dry] write {target}")
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with target.open("x", encoding="utf-8") as f:
+            f.write(MODELS_STARTER)
+    except FileExistsError:
+        print(f"keeping existing {target}")
+        return
+    print(f"wrote {target}")
+
+
 def render_callers(runs_on: str, ref: str, *, include_ceo: bool, include_audit: bool, include_cso: bool = False) -> dict[str, str]:
     # Validate JSON array early.
     parsed = json.loads(runs_on)
@@ -448,6 +508,17 @@ jobs:
       runs_on: '{ro}'
       shipyard_ref: {ref}
 """
+    # Only use the commented mapping once the reusable workflow declares LLM_ENV.
+    for name in files:
+        mapping = ("    secrets: inherit\n"
+                   "    # If the reusable workflow declares LLM_ENV, replace inherit with:\n"
+                   "    # secrets:\n"
+                   "    #   APP_ID: ${{ secrets.APP_ID }}\n"
+                   "    #   APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}\n")
+        if name != "pr-review.yml":
+            mapping += "    #   AGENT_TOKEN: ${{ secrets.AGENT_TOKEN }}\n"
+        mapping += "    #   LLM_ENV: ${{ secrets.SHIPYARD_LLM_ENV }}\n"
+        files[name] = files[name].replace("    secrets: inherit\n", mapping)
     return files
 
 
@@ -482,7 +553,9 @@ def write_workflows(dst_dir: Path, files: dict[str, str], *, dry: bool) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Bootstrap Shipyard labels and caller workflows for a GitHub repo.")
-    ap.add_argument("repo", help="Target repository (owner/name)")
+    ap.add_argument("repo", nargs="?", help="Target repository (owner/name)")
+    ap.add_argument("--init-models", action="store_true", help="Create .github/shipyard/models.toml in the current checkout if absent")
+    ap.add_argument("--all", action="store_true", help="Sync labels and scaffold workflows and models in the current checkout")
     ap.add_argument("--labels", action="store_true", help="Create/update standard Shipyard labels on GitHub")
     ap.add_argument("--workflows", type=Path, help="Directory to write thin caller workflow YAML files")
     ap.add_argument("--runs-on", default='["self-hosted", "shipyard"]', help="JSON array of runner labels")
@@ -493,8 +566,16 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true", help="Print actions without mutating GitHub or disk")
     args = ap.parse_args()
 
-    if not args.labels and not args.workflows:
-        ap.error("pass at least one of --labels or --workflows")
+    if args.all:
+        args.labels = True
+        args.workflows = args.workflows or Path(".github/workflows")
+        args.init_models = True
+    if not args.labels and not args.workflows and not args.init_models:
+        ap.error("pass at least one of --labels, --workflows, --init-models or --all")
+    if args.labels and not args.repo:
+        ap.error("repo is required for --labels or --all")
+    if args.init_models:
+        write_models(Path.cwd(), dry=args.dry_run)
     if args.labels:
         sync_labels(args.repo, dry=args.dry_run)
     if args.workflows:
