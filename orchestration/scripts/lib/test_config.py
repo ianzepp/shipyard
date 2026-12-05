@@ -44,6 +44,25 @@ class ConfigTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             config.required_checks(cfg={"repo": []})
 
+    def test_pick_slot_settings(self):
+        self.assertEqual(config.max_concurrent_prs(cfg={}), 4)
+        self.assertEqual(config.default_pick_tier(cfg={}), "t2")
+        cfg = {"repo": {"max_concurrent_prs": 6, "default_tier": "t1"}}
+        self.assertEqual(config.max_concurrent_prs(cfg=cfg), 6)
+        self.assertEqual(config.default_pick_tier(cfg=cfg), "t1")
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / '.github/shipyard/config.toml'
+            path.parent.mkdir(parents=True)
+            path.write_text('[repo]\nmax_concurrent_prs = 2\ndefault_tier = "t0"\n')
+            self.assertEqual(config.max_concurrent_prs(td), 2)
+            self.assertEqual(config.default_pick_tier(td), "t0")
+        for bad in (0, -1, True, 1.5, "4", None):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                config.max_concurrent_prs(cfg={"repo": {"max_concurrent_prs": bad}})
+        for bad in ("t3", "", None, 1):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                config.default_pick_tier(cfg={"repo": {"default_tier": bad}})
+
     def test_repo_config_and_prompt_file(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""Event-driven, REST-only slot allocator for `status:pick` issues.
+
+Zero clone and zero LLM: reads repository settings from `main`, counts active
+managed PRs and claimed issues, then claims the highest-priority unblocked
+candidates up to the configured concurrency limit.
+
+Env: REPO, optional ISSUE, ACTOR, EVENT_NAME, GH_TOKEN, GH_READ_TOKEN,
+RUN_ID, RUN_URL, ORG_TOOLS.
+"""
+import base64
+import json
+import os
+import re
+import sys
+import tomllib
+from pathlib import Path
+from urllib.parse import quote
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+import config
+import gh_tokens
+
+REPO = os.environ["REPO"]
+ISSUE = os.environ.get("ISSUE", "")
+ACTOR = os.environ.get("ACTOR", "")
+EVENT_NAME = os.environ.get("EVENT_NAME", "")
+PICK = "status:pick"
+CLAIMED = "status:claimed"
+STUCK = "status:stuck"
+HOLD_LABELS = {
+    CLAIMED,
+    "status:parked",
+    "needs:human",
+    "needs-human",
+    "status:split",
+    "status:reject",
+    "status:bundled",
+    "needs:judge",
+    "needs:cto",
+}
+TRUSTED_BOTS = set(config.DEFAULT_TRUSTED_BOTS)
+_PERM_CACHE: dict[str, bool] = {}
+
+
+def api(path, method="GET", data=None, *, paginate=False):
+    args = ["api", path]
+    if paginate:
+        args += ["--paginate", "--slurp"]
+    if method != "GET":
+        args += ["-X", method]
+    if data is not None:
+        args += ["--input", "-"]
+    raw = gh_tokens.run_gh(args, inp=json.dumps(data) if data is not None else None)
+    if not raw.strip():
+        return None
+    return json.loads(raw)
+
+
+def pages(path, key=None):
+    result = api(path, paginate=True) or []
+    return [item for page in result for item in (page.get(key, []) if key else page)]
+
+
+def labels(obj):
+    return {x["name"] for x in obj.get("labels", []) if isinstance(x, dict) and x.get("name")}
+
+
+def has_write_access(login):
+    if not login:
+        return False
+    if login in TRUSTED_BOTS:
+        return True
+    if login not in _PERM_CACHE:
+        try:
+            resp = api(f"repos/{REPO}/collaborators/{quote(login, safe='')}/permission")
+            _PERM_CACHE[login] = resp.get("permission", "") in ("admin", "maintain", "write")
+        except RuntimeError as exc:
+            if "404" not in str(exc):
+                raise
+            _PERM_CACHE[login] = False
+    return _PERM_CACHE[login]
+
+
+def is_trusted(item):
+    login = (item.get("user") or {}).get("login") or ""
+    return has_write_access(login)
+
+
+def issue_of(branch, prefixes):
+    for prefix in prefixes:
+        match = re.fullmatch(
+            re.escape(prefix) + r"/issue-([1-9][0-9]*)(?:[-/][A-Za-z0-9._/-]+)?",
+            branch or "",
+        )
+        if match:
+            return int(match.group(1))
+    return None
+
+
+def read_config():
+    try:
+        contents = api(f"repos/{REPO}/contents/.github/shipyard/config.toml?ref=main")
+    except RuntimeError as exc:
+        if "404" not in str(exc):
+            raise
+        return {}
+    return tomllib.loads(base64.b64decode(contents["content"]).decode("utf-8"))
+
+
+def blocked_by(issue):
+    summary = issue.get("issue_dependencies_summary")
+    if not isinstance(summary, dict):
+        detail = api(f"repos/{REPO}/issues/{issue['number']}")
+        summary = detail.get("issue_dependencies_summary") if isinstance(detail, dict) else None
+    if not isinstance(summary, dict):
+        return None
+    value = summary.get("blocked_by")
+    return value if type(value) is int and value >= 0 else None
+
+
+def active_prs(prefixes):
+    """Return (active PR count, set of issue numbers with any open managed PR)."""
+    count = 0
+    issues_with_pr = set()
+    for pr in pages(f"repos/{REPO}/pulls?state=open&per_page=100"):
+        head = pr.get("head") or {}
+        if ((head.get("repo") or {}).get("full_name") or "").lower() != REPO.lower():
+            continue
+        issue = issue_of(head.get("ref") or "", prefixes)
+        if issue is None:
+            continue
+        issues_with_pr.add(issue)
+        if not pr.get("draft") and STUCK not in labels(pr):
+            count += 1
+    return count, issues_with_pr
+
+
+def active_claimed(issues_with_pr):
+    count = 0
+    for issue in pages(f"repos/{REPO}/issues?state=open&labels={quote(CLAIMED, safe='')}&per_page=100"):
+        if "pull_request" not in issue and issue.get("number") not in issues_with_pr:
+            count += 1
+    return count
+
+
+def priority_rank(names, low_priority):
+    if "priority:p0" in names:
+        return 0
+    if "priority:p1" in names:
+        return 1
+    if "priority:p2" in names:
+        return 2
+    if "priority:p3" in names or names & low_priority:
+        return 4
+    return 3
+
+
+def eligible(issue, names, *, public, issues_with_pr, skips, gate, ruled):
+    if "pull_request" in issue or issue.get("state") != "open":
+        return False
+    if issue.get("assignees"):
+        return False
+    if issue.get("number") in issues_with_pr:
+        return False
+    if HOLD_LABELS & names:
+        return False
+    skip = set(skips)
+    if gate and ruled in names:
+        skip.discard(gate)
+    if skip & names:
+        return False
+    if blocked_by(issue) != 0:
+        return False
+    return not public or is_trusted(issue)
+
+
+def claim(issue, names, tier):
+    add = [CLAIMED]
+    if not any(name.startswith("agent:") for name in names):
+        add.insert(0, f"agent:{tier}")
+    api(f"repos/{REPO}/issues/{issue['number']}/labels", "POST", {"labels": add})
+    print(f"status-pick: claimed {REPO}#{issue['number']} with {', '.join(add)}")
+
+
+def main():
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", REPO):
+        raise ValueError("invalid REPO")
+    if ISSUE and not re.fullmatch(r"[1-9][0-9]*", ISSUE):
+        raise ValueError("invalid ISSUE")
+
+    cfg = read_config()
+    global TRUSTED_BOTS
+    TRUSTED_BOTS = config.trusted_bots(cfg=cfg)
+    limit = config.max_concurrent_prs(cfg=cfg)
+    tier = config.default_pick_tier(cfg=cfg)
+    skips = config.skip_labels(cfg=cfg)
+    low_priority = config.low_priority_labels(cfg=cfg)
+    gate, ruled = config.gate_labels(cfg=cfg)
+    public = not bool((api(f"repos/{REPO}") or {}).get("private", False))
+
+    if public and EVENT_NAME == "workflow_dispatch" and not has_write_access(ACTOR):
+        print(f"status-pick: untrusted dispatch actor {ACTOR!r}; skipping")
+        return
+
+    prefixes = config.managed_branch_prefixes(cfg=cfg)
+    active, issues_with_pr = active_prs(prefixes)
+    used = active + active_claimed(issues_with_pr)
+    free = limit - used
+    print(f"status-pick: {used}/{limit} slots in use ({active} PRs, {used - active} claimed issues)")
+    if free <= 0:
+        print("status-pick: no free slots")
+        return
+
+    candidates = []
+    for issue in pages(f"repos/{REPO}/issues?state=open&labels={quote(PICK, safe='')}&per_page=100"):
+        names = labels(issue)
+        if eligible(issue, names, public=public, issues_with_pr=issues_with_pr,
+                    skips=skips, gate=gate, ruled=ruled):
+            candidates.append((priority_rank(names, low_priority), issue["number"], issue, names))
+    candidates.sort(key=lambda item: (item[0], item[1]))
+
+    for _, _, issue, names in candidates[:free]:
+        claim(issue, names, tier)
+
+
+if __name__ == "__main__":
+    main()
