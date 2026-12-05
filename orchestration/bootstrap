@@ -626,7 +626,7 @@ jobs:
     uses: {SHIPYARD_REPO}/.github/workflows/shipyard-pr-reconcile.yml@{ref}
     secrets: inherit
     with:
-      pr: ${{{{ format('{{0}}', github.event.workflow_run.pull_requests[0] || inputs.pr || '') }}}}
+      pr: ${{{{ format('{{0}}', github.event.workflow_run.pull_requests[0].number || inputs.pr || '') }}}}
       runs_on: '{ro}'
       shipyard_ref: {ref}
 """

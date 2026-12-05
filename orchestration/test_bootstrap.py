@@ -186,7 +186,7 @@ class PRReconcileCallerTests(unittest.TestCase):
         self.assertRegex(caller, r"(?m)^  push:\n    branches: \[main\]$")
         self.assertRegex(caller, r"(?m)^  workflow_dispatch:\n    inputs:\n      pr:\n        description: Optional PR number \(leave empty to sweep open managed PRs\)\n        required: false$")
         # Associated workflow_run PR number when present, dispatch input otherwise, empty for sweeps.
-        self.assertIn("pr: ${{ format('{0}', github.event.workflow_run.pull_requests[0] || inputs.pr || '') }}", caller)
+        self.assertIn("pr: ${{ format('{0}', github.event.workflow_run.pull_requests[0].number || inputs.pr || '') }}", caller)
 
     def test_caller_passes_workflow_yaml_validation(self):
         check = self.load_check()
