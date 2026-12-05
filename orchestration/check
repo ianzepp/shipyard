@@ -50,32 +50,43 @@ def check_bash_syntax() -> None:
 
 
 def validate_workflow_yaml(path: Path) -> None:
-    text = path.read_text(encoding="utf-8")
     try:
         import yaml  # type: ignore
-    except ImportError:
-        yaml = None
-    if yaml is not None:
-        doc = yaml.safe_load(text)
-        if not isinstance(doc, dict) or "jobs" not in doc:
-            raise SystemExit(f"invalid workflow YAML (missing jobs): {path}")
+    except ImportError as exc:
+        raise SystemExit("PyYAML is required: python3 -m pip install pyyaml") from exc
 
-    # Enforce unique keys under top-level `permissions:` blocks even without PyYAML.
-    in_perm = False
-    seen: set[str] = set()
-    for lineno, raw in enumerate(text.splitlines(), 1):
-        if raw == "permissions:":
-            in_perm = True
-            seen = set()
-            continue
-        if in_perm:
-            if raw.startswith("  ") and ":" in raw and not raw.lstrip().startswith("#"):
-                key = raw.strip().split(":", 1)[0]
-                if key in seen:
-                    raise SystemExit(f"duplicate permission key {key!r} at {path}:{lineno}")
-                seen.add(key)
-            elif raw.strip():
-                in_perm = False
+    try:
+        root = yaml.compose(path.read_text(encoding="utf-8"), Loader=yaml.SafeLoader)
+    except yaml.YAMLError as exc:
+        raise SystemExit(f"invalid workflow YAML: {path}: {exc}") from exc
+    if not isinstance(root, yaml.MappingNode) or not any(
+        key.value == "jobs" for key, _ in root.value
+    ):
+        raise SystemExit(f"invalid workflow YAML (missing jobs): {path}")
+
+    visited: set[int] = set()
+
+    def visit(node: yaml.Node) -> None:
+        if id(node) in visited:
+            return
+        visited.add(id(node))
+        if isinstance(node, yaml.MappingNode):
+            for key, value in node.value:
+                if key.value == "permissions" and isinstance(value, yaml.MappingNode):
+                    seen: set[str] = set()
+                    for permission, _ in value.value:
+                        if permission.value in seen:
+                            raise SystemExit(
+                                f"duplicate permission key {permission.value!r} at "
+                                f"{path}:{permission.start_mark.line + 1}"
+                            )
+                        seen.add(permission.value)
+                visit(value)
+        elif isinstance(node, yaml.SequenceNode):
+            for item in node.value:
+                visit(item)
+
+    visit(root)
 
 
 def check_workflows() -> None:
@@ -93,6 +104,8 @@ def check_workflows() -> None:
             stdout=subprocess.DEVNULL,
         )
         generated = sorted(Path(td).glob("*.yml"))
+        if not generated:
+            raise SystemExit("bootstrap generated no caller workflows")
         for g in generated:
             validate_workflow_yaml(g)
     print(f"    validated {len(wfs)} repo workflows + {len(generated)} bootstrap callers OK", flush=True)
