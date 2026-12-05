@@ -31,6 +31,7 @@ class ReconcileTest(unittest.TestCase):
         self.runs = []
         self.reviews = []
         self.calls = []
+        self.locks = set()
         self.permissions = {'writer': 'write', 'bad': 'read'}
         self.cfg = {}
         self.patch = mock.patch.object(runner.gh_tokens, 'run_gh', side_effect=self.gh)
@@ -51,6 +52,19 @@ class ReconcileTest(unittest.TestCase):
         self.calls.append((path, method, data))
         prefix = 'repos/org/repo'
         suffix = path[len(prefix):]
+        if suffix == '/git/refs' and method == 'POST':
+            ref = data['ref'].removeprefix('refs/')
+            if ref in self.locks:
+                raise RuntimeError('HTTP 422 reference already exists')
+            self.locks.add(ref)
+            return '{}'
+        if suffix.startswith('/git/ref/heads/shipyard-reconcile-lock/'):
+            if suffix.removeprefix('/git/ref/') not in self.locks:
+                raise RuntimeError('HTTP 404')
+            return '{}'
+        if suffix.startswith('/git/refs/heads/shipyard-reconcile-lock/') and method == 'DELETE':
+            self.locks.remove(suffix.removeprefix('/git/refs/'))
+            return '{}'
         if method != 'GET':
             if suffix == '/issues/4/comments':
                 self.issue_comments.append(self.comment(data['body']))
@@ -136,6 +150,75 @@ class ReconcileTest(unittest.TestCase):
         self.run_pr()
         self.assertFalse(self.writes('/pulls/9/merge'))
         self.assertTrue(self.writes('/actions/workflows/agent.yml/dispatches'))
+
+    def test_failed_dispatch_leaves_no_marker_and_retries_for_fix_and_merge(self):
+        for conflict in (False, True):
+            with self.subTest(conflict=conflict):
+                self.pr['mergeable_state'] = 'dirty' if conflict else 'clean'
+                self.checks[0]['conclusion'] = 'failure'
+                original = runner.gh_tokens.run_gh
+                def fail_dispatch(args, **kwargs):
+                    if args[1].endswith('/dispatches'):
+                        raise RuntimeError('HTTP 503')
+                    return original(args, **kwargs)
+                with mock.patch.object(runner.gh_tokens, 'run_gh', side_effect=fail_dispatch):
+                    with self.assertRaisesRegex(RuntimeError, '503'):
+                        self.run_pr()
+                self.assertFalse(self.locks)
+                comments = self.pr_comments if conflict else self.issue_comments
+                self.assertFalse(any('pr-reconcile-' in c['body'] for c in comments))
+                self.run_pr()
+                self.assertEqual(len(self.writes('/actions/workflows/agent.yml/dispatches')), 1)
+                self.run_pr()
+                self.assertEqual(len(self.writes('/actions/workflows/agent.yml/dispatches')), 1)
+                self.calls.clear()
+
+    def test_overlapping_reconcile_is_excluded_until_marker_is_visible(self):
+        for conflict in (False, True):
+            with self.subTest(conflict=conflict):
+                self.pr['mergeable_state'] = 'dirty' if conflict else 'clean'
+                self.checks[0]['conclusion'] = 'failure'
+                original = runner.gh_tokens.run_gh
+                nested = []
+                def overlap(args, **kwargs):
+                    result = original(args, **kwargs)
+                    target = '/issues/9/comments?' if conflict else '/issues/4/comments?'
+                    if target in args[1] and not nested:
+                        nested.append(True)
+                        self.run_pr()  # concurrent reader races with this stale snapshot
+                    return result
+                with mock.patch.object(runner.gh_tokens, 'run_gh', side_effect=overlap):
+                    self.run_pr()
+                self.assertTrue(nested)
+                self.assertEqual(len(self.writes('/actions/workflows/agent.yml/dispatches')), 1)
+                self.assertFalse(self.locks)
+                self.calls.clear()
+
+    def test_lock_errors_do_not_mask_unrelated_failures(self):
+        original = runner.gh_tokens.run_gh
+        def bad_ref(args, **kwargs):
+            if args[1].endswith('/git/refs'):
+                raise RuntimeError('HTTP 422 invalid sha')
+            return original(args, **kwargs)
+        with mock.patch.object(runner.gh_tokens, 'run_gh', side_effect=bad_ref):
+            with self.assertRaisesRegex(RuntimeError, '404'):
+                self.run_pr()
+        self.assertFalse(self.writes('/actions/workflows/agent.yml/dispatches'))
+
+    def test_marker_failure_retains_lock_after_dispatch(self):
+        self.checks[0]['conclusion'] = 'failure'
+        original = runner.gh_tokens.run_gh
+        def fail_comment(args, **kwargs):
+            if args[1].endswith('/issues/4/comments'):
+                raise RuntimeError('HTTP 503')
+            return original(args, **kwargs)
+        with mock.patch.object(runner.gh_tokens, 'run_gh', side_effect=fail_comment):
+            with self.assertRaisesRegex(RuntimeError, 'inspect dispatch before removing lock'):
+                self.run_pr()
+        self.assertTrue(self.locks)
+        self.assertEqual(len(self.writes('/actions/workflows/agent.yml/dispatches')), 1)
+        self.run_pr()
+        self.assertEqual(len(self.writes('/actions/workflows/agent.yml/dispatches')), 1)
 
     def test_conflict_dedup_and_limit(self):
         self.pr['mergeable_state'] = 'dirty'

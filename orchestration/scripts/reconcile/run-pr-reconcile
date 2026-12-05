@@ -38,6 +38,10 @@ def labels(obj):
     return {x['name'] for x in obj.get('labels', [])}
 
 
+class MarkerWriteError(RuntimeError):
+    """Dispatch succeeded but its durable record could not be written."""
+
+
 class Reconciler:
     def __init__(self, repo, cfg, public):
         self.repo = repo
@@ -93,7 +97,16 @@ class Reconciler:
         return False
 
     def post_comment(self, issue, body):
-        api(f'{self.base}/issues/{issue}/comments', 'POST', {'body': body})
+        return api(f'{self.base}/issues/{issue}/comments', 'POST', {'body': body})
+
+    def marked_dispatch(self, number, marker, *args):
+        self.dispatch(*args)
+        try:
+            self.post_comment(number, marker)
+        except Exception as exc:
+            # Dispatch was accepted; retain the lock rather than risk another
+            # dispatch when its durable record could not be written.
+            raise MarkerWriteError('dispatch accepted but marker write failed') from exc
 
     def dispatch(self, issue, branch, agent, round_, mode, feedback):
         api(f'{self.base}/actions/workflows/agent.yml/dispatches', 'POST', {
@@ -142,6 +155,34 @@ class Reconciler:
         return results
 
     def reconcile(self, pr):
+        number = pr['number']
+        if (not self.branch_issue(pr) or pr.get('state') != 'open' or pr.get('draft')
+                or pr.get('assignees') or labels(pr) & {'status:stuck', 'needs:human'}):
+            return
+        if self.public and not self.trusted((pr.get('user') or {}).get('login', '')):
+            return
+        # Git ref creation is atomic across targeted runs and sweeps. Never
+        # steal a lock: a crashed holder may have dispatched before it stopped.
+        ref = f'heads/shipyard-reconcile-lock/pr-{number}'
+        try:
+            api(f'{self.base}/git/refs', 'POST', {'ref': 'refs/' + ref, 'sha': pr['head']['sha']})
+        except RuntimeError as exc:
+            if '422' not in str(exc):
+                raise
+            api(f'{self.base}/git/ref/{ref}')  # distinguish an existing lock from other 422s
+            print(f'PR {number}: reconciliation locked')
+            return
+        release = True
+        try:
+            self._reconcile_locked(pr)
+        except MarkerWriteError as exc:
+            release = False
+            raise RuntimeError(f'{exc}; inspect dispatch before removing lock {ref}') from exc
+        finally:
+            if release:
+                api(f'{self.base}/git/refs/{ref}', 'DELETE')
+
+    def _reconcile_locked(self, pr):
         number = pr['number']
         issue = self.branch_issue(pr)
         if (not issue or pr.get('state') != 'open' or pr.get('draft') or pr.get('assignees')
@@ -195,8 +236,9 @@ class Reconciler:
             if len(markers) >= self.limits['max_merge_rounds']:
                 self.bounce(number, issue, 'Merge conflict recovery limit reached.')
                 return
-            self.post_comment(number, f'<!-- pr-reconcile-merge sha:{sha} main:{main} -->')
-            self.dispatch(issue, branch, 't1', round_, 'merge', 'Merge current main into this branch and resolve conflicts.')
+            self.marked_dispatch(number, f'<!-- pr-reconcile-merge sha:{sha} main:{main} -->',
+                                 issue, branch, 't1', round_, 'merge',
+                                 'Merge current main into this branch and resolve conflicts.')
             return
         if labels(pr) & {'needs:cuda', 'needs:metal'}:
             print(f'PR {number}: hardware gate')
@@ -237,8 +279,8 @@ class Reconciler:
             if blocking:
                 latest = max(blocking, key=lambda r: (r.get('submitted_at') or '', r.get('id') or 0))
                 feedback += '\nReview: ' + (latest.get('body') or '')[:2000]
-        self.post_comment(issue, f'<!-- pr-reconcile-dispatch sha:{sha} round:{next_round} -->')
-        self.dispatch(issue, branch, 't1' if next_round == 2 else 't0', next_round, 'fix', feedback)
+        self.marked_dispatch(issue, f'<!-- pr-reconcile-dispatch sha:{sha} round:{next_round} -->',
+                             issue, branch, 't1' if next_round == 2 else 't0', next_round, 'fix', feedback)
 
 
 def main():
