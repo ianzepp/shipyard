@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from urllib.parse import parse_qs, urlsplit
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
@@ -615,6 +616,55 @@ class StageRecoveryTests(unittest.TestCase):
         with patch.object(clock, 'api', side_effect=self.api):
             clock.recover_stages('o/r', dry, {})
         return [b['inputs']['issue'] for e, m, b in self.calls if m == 'POST' and '/dispatches' in e]
+
+    def test_partitioned_history_keeps_old_successful_decline(self):
+        # GitHub caps each filtered search at 1000, even when more exist.
+        self.issues = {1: self.issues[1]}
+        self.events[1][0]['created_at'] = timestamp(200000)
+        self.runs = [self.run_record(99, 'success', 1000 + n * 60) for n in range(1100)]
+        self.runs.append(self.run_record(1, 'success', 100000))
+        original = self.api
+        queries = []
+        def capped(endpoint, method='GET', body=None, **kw):
+            if '/runs?' not in endpoint:
+                return original(endpoint, method, body, **kw)
+            query = parse_qs(urlsplit(endpoint).query)
+            queries.append(query)
+            rows = [r for r in self.runs if r['conclusion'] == query['status'][0]]
+            if 'created' in query:
+                start, end = (dt.datetime.fromisoformat(v.replace('Z', '+00:00'))
+                              for v in query['created'][0].split('..'))
+                rows = [r for r in rows if start.timestamp() <= int(clock.run_started(r).timestamp()) <= end.timestamp()]
+            page = int(query['page'][0])
+            return {'workflow_runs': rows[(page - 1) * 100:min(page * 100, 1000)]}
+        with patch.object(clock, 'api', side_effect=capped):
+            clock.recover_stages('o/r', False, {})
+        self.assertFalse(any(m == 'POST' for _, m, _ in self.calls))
+        self.assertTrue(any('created' in q for q in queries))
+        with patch.object(clock, 'api', side_effect=capped):
+            self.assertEqual(len(clock.stage_runs('o/r', self.wf)), 1101)
+
+    def test_overflowing_single_second_fails_closed(self):
+        run = self.run_record(1, 'success', 1000)
+        def dense(endpoint, **kw):
+            query = parse_qs(urlsplit(endpoint).query)
+            if query['status'][0] != 'success':
+                return {'workflow_runs': []}
+            if 'created' in query:
+                start, end = (dt.datetime.fromisoformat(v.replace('Z', '+00:00'))
+                              for v in query['created'][0].split('..'))
+                if not start.timestamp() <= int(clock.run_started(run).timestamp()) <= end.timestamp():
+                    return {'workflow_runs': []}
+            return {'workflow_runs': [run] * 100}
+        with patch.object(clock, 'api', side_effect=dense):
+            with self.assertRaisesRegex(clock.APIError, 'one second'):
+                clock.stage_runs('o/r', self.wf)
+
+    def test_ignored_creation_filter_fails_closed(self):
+        run = self.run_record(1, 'success', 1000)
+        with patch.object(clock, 'api', return_value={'workflow_runs': [run] * 100}):
+            with self.assertRaisesRegex(clock.APIError, 'creation filter was ignored'):
+                clock.stage_runs('o/r', self.wf)
 
     def test_dropped_trigger_and_skipped_noise(self):
         self.runs = [self.run_record(1, 'skipped', 100), self.run_record(2, None, 100, 'queued')]
