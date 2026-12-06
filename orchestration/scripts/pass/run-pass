@@ -23,7 +23,7 @@ TOOLS = Path(os.environ.get('ORG_TOOLS') or Path(__file__).resolve().parents[1])
 SCHEMA = Path(__file__).resolve().with_name('schema.json')
 
 
-def api(path, method='GET', data=None, paginate=False, retry_not_found=False):
+def api(path, method='GET', data=None, paginate=False):
     args = ['api', path]
     if paginate:
         args += ['--paginate', '--slurp']
@@ -32,7 +32,7 @@ def api(path, method='GET', data=None, paginate=False, retry_not_found=False):
     if data is not None:
         args += ['--input', '-']
     raw = gh_tokens.run_gh(args, inp=json.dumps(data) if data is not None else None,
-                           retry_not_found=retry_not_found)
+                           retry_not_found=(method == 'GET' and '/contents/' in path))
     value = json.loads(raw) if raw.strip() else None
     return [item for page in value for item in page] if paginate else value
 
@@ -254,7 +254,7 @@ def load_pass_config(repo):
         repo_cfg = {}
     if os.environ.get('SHIPYARD_ORG_CONFIG_DIR', '').strip():
         return config.layer_org_config(repo_cfg)
-    return config.remote_org_config(repo, repo_cfg, lambda path: api(path, retry_not_found=True))
+    return config.remote_org_config(repo, repo_cfg, api)
 
 
 def invoke(settings, phase, round_no, issue, comments, children):

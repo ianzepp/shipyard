@@ -177,7 +177,7 @@ class RunnerTests(unittest.TestCase):
         self.context_subs = subs
         return runner.validate(self.result)
 
-    def api(self, path, method='GET', data=None, paginate=False, retry_not_found=False):
+    def api(self, path, method='GET', data=None, paginate=False):
         self.calls.append((method, path, data))
         if '/contents/' in path:
             raise RuntimeError('HTTP 404 Not Found')
@@ -636,7 +636,7 @@ print(json.dumps({'type':'agent_end','messages':[{'role':'assistant','content':[
              mock.patch.object(runner, 'api', return_value={'content': payload}) as api_call:
             cfg = runner.load_pass_config('o/r')
             self.assertEqual(runner.config.pass_config('org:opt', cfg=cfg)['max_rounds'], 3)
-            api_call.assert_called_once_with('repos/o/.github/contents/.github/shipyard/config.toml?ref=main', retry_not_found=True)
+            api_call.assert_called_once_with('repos/o/.github/contents/.github/shipyard/config.toml?ref=main')
 
 
 if __name__ == '__main__':
