@@ -33,6 +33,7 @@ import config as shipyard_config
 import prompts
 import done_when
 import gh_tokens
+import infra_failure
 
 GATE_LABEL, GATE_RULED_LABEL = shipyard_config.gate_labels()
 GATE_LABEL = GATE_LABEL or "language"
@@ -239,11 +240,14 @@ def parse_decision(raw: dict) -> dict:
 
 def post_infra_failure(reason: str) -> int:
     print(f"::error title=Status Reject did not complete::{reason}", file=sys.stderr)
-    body = (
-        f"<!-- reject-review-failed run:{RUN_ID} -->\n"
-        f"**Rejection review did not complete:** {reason} This is infrastructure, not a verdict on the issue. ([run]({RUN_URL}))"
-    )
-    gh("api", f"repos/{REPO}/issues/{ISSUE}/comments", "-f", f"body={body}", check=False)
+
+    def render(attempts: int) -> str:
+        return (
+            f"<!-- reject-review-failed run:{RUN_ID} attempts:{attempts} -->\n"
+            f"**Rejection review did not complete:** {reason} This is infrastructure, not a verdict on the issue. ([run]({RUN_URL}))"
+        )
+
+    infra_failure.post(gh, REPO, ISSUE, TRUSTED_BOTS, "reject-review-failed", render)
     return 2
 
 

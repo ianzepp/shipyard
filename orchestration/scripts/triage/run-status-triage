@@ -24,6 +24,7 @@ import prompts
 import discovery
 import done_when
 import gh_tokens
+import infra_failure
 
 GATE_LABEL, GATE_RULED_LABEL = shipyard_config.gate_labels()
 GATE_LABEL = GATE_LABEL or "language"
@@ -131,11 +132,14 @@ def clear_label() -> None:
 
 def post_infra_failure(reason: str) -> int:
     print(f"::error title=Status Triage did not complete::{reason}", file=sys.stderr)
-    body = (
-        f"<!-- triage-outcome: failed run:{RUN_ID} blocked-by: -->\n"
-        f"**Triage did not complete:** {reason} This is infrastructure, not a verdict on the issue. ([run]({RUN_URL}))"
-    )
-    gh("api", f"repos/{REPO}/issues/{ISSUE}/comments", "-f", f"body={body}", check=False)
+
+    def render(attempts: int) -> str:
+        return (
+            f"<!-- triage-outcome: failed run:{RUN_ID} blocked-by: attempts:{attempts} -->\n"
+            f"**Triage did not complete:** {reason} This is infrastructure, not a verdict on the issue. ([run]({RUN_URL}))"
+        )
+
+    infra_failure.post(gh, REPO, ISSUE, TRUSTED_BOTS, "triage-outcome: failed", render)
     return 2
 
 
