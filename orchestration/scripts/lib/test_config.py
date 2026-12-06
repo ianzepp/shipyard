@@ -1,3 +1,5 @@
+import tomllib
+
 import os
 import tempfile
 import unittest
@@ -9,6 +11,11 @@ import config
 
 class ConfigTest(unittest.TestCase):
     def setUp(self):
+        self.org = tempfile.TemporaryDirectory()
+        self.addCleanup(self.org.cleanup)
+        self.env = mock.patch.dict(os.environ, {"SHIPYARD_ORG_CONFIG_DIR": self.org.name})
+        self.env.start()
+        self.addCleanup(self.env.stop)
         config.clear_cache()
 
     def tearDown(self):
@@ -459,3 +466,214 @@ note = "ignored"
 
 if __name__ == "__main__":
     unittest.main()
+
+class OrgConfigTests(unittest.TestCase):
+    def test_local_merge_and_opt_out(self):
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as org:
+            root = Path(td)
+            org_file = Path(org) / '.github/shipyard/config.toml'
+            org_file.parent.mkdir(parents=True)
+            org_file.write_text('[repo]\ntrusted_bots=["a", "b"]\nrequired_checks=["compile"]\n[passes.review]\nenabled=true\ntier="t1"\n')
+            repo_file = root / '.github/shipyard/config.toml'
+            repo_file.parent.mkdir(parents=True)
+            repo_file.write_text('[repo]\ntrusted_bots=["b", "c"]\nrequired_checks=["docs"]\n[passes.review]\nenabled=false\n')
+            with mock.patch.dict(os.environ, {'SHIPYARD_ORG_CONFIG_DIR': org}):
+                config.clear_cache()
+                cfg = config.load_repo_config(root)
+                self.assertEqual(cfg['repo']['trusted_bots'], ['a', 'b', 'c'])
+                self.assertEqual(cfg['repo']['required_checks'], ['docs'])
+                self.assertEqual(cfg['passes']['review'], {'enabled': False, 'tier': 't1'})
+                repo_file.write_text('[repo]\ninherit_org=false\n')
+                config.clear_cache()
+                self.assertNotIn('passes', config.load_repo_config(root))
+
+    def test_models_layer_and_file_equivalence(self):
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as org:
+            root = Path(td)
+            local = root / '.github/shipyard/models.toml'
+            local.parent.mkdir(parents=True)
+            local.write_text('[providers.p]\napi="repo"\n[[models]]\ntier="t1"\nmodel="repo"\n')
+            baseline = Path(org) / '.github/shipyard/models.toml'
+            baseline.parent.mkdir(parents=True)
+            baseline.write_text('[providers.p]\napi="org"\nbase_url="https://example.test"\n[[models]]\ntier="t2"\nmodel="org"\n')
+            with mock.patch.dict(os.environ, {'SHIPYARD_ORG_CONFIG_DIR': org}, clear=True):
+                config.clear_cache()
+                parsed = config.load_models_config(root)
+                import tomllib
+                self.assertEqual(parsed, tomllib.loads(config.resolve_models_toml(root).read_text()))
+                self.assertEqual(parsed['providers']['p']['api'], 'repo')
+                self.assertEqual(parsed['providers']['p']['base_url'], 'https://example.test')
+                self.assertEqual([m['tier'] for m in parsed['models']], ['t2', 't1'])
+                conf = root / '.github/shipyard/config.toml'
+                conf.write_text('[repo]\ninherit_org=false\n')
+                config.clear_cache()
+                self.assertEqual(config.load_models_config(root)['models'][0]['tier'], 't1')
+
+    def test_org_asset_guards(self):
+        with tempfile.TemporaryDirectory() as org, tempfile.TemporaryDirectory() as outside:
+            root = Path(org)
+            (root / 'prompt.md').write_text('trusted')
+            (Path(outside) / 'secret').write_text('secret')
+            (root / 'link').symlink_to(Path(outside) / 'secret')
+            (root / 'large').write_bytes(b'x' * (config.ORG_ASSET_MAX_BYTES + 1))
+            with mock.patch.dict(os.environ, {'SHIPYARD_ORG_CONFIG_DIR': org}):
+                self.assertEqual(config.read_org_asset('org:prompt.md'), 'trusted')
+                for value in ('org:../secret', 'org:/etc/passwd', 'org:link', 'org:large'):
+                    with self.subTest(value=value), self.assertRaises(ValueError):
+                        config.read_org_asset(value)
+
+    @mock.patch.dict(os.environ, {"SHIPYARD_ORG_CONFIG_DIR": ""})
+    def test_remote_main_404_errors_and_optout(self):
+        import base64
+        calls = []
+        def api(path):
+            calls.append(path)
+            return {'content': base64.b64encode(b'[repo]\nbranch_prefix="org"\n').decode()}
+        cfg = config.remote_org_config('acme/project', {'repo': {'default_tier': 't1'}}, api)
+        self.assertEqual(calls, ['repos/acme/.github/contents/.github/shipyard/config.toml?ref=main'])
+        self.assertEqual(cfg['repo'], {'branch_prefix': 'org', 'default_tier': 't1'})
+        with mock.patch.object(config, '_org_contents', side_effect=AssertionError):
+            self.assertEqual(config.remote_org_config('acme/project', {'repo': {'inherit_org': False}}, api), {'repo': {'inherit_org': False}})
+        def fail(error):
+            def request(path):
+                raise RuntimeError(error)
+            return request
+        self.assertEqual(config.remote_org_config('acme/project', {}, fail('HTTP 404')), {})
+        with self.assertRaisesRegex(RuntimeError, 'Unable to fetch') as caught:
+            config.remote_org_config('acme/project', {}, fail('HTTP 403 secret-token'))
+        self.assertNotIn('secret-token', str(caught.exception))
+        with self.assertRaises(ValueError):
+            config.remote_org_config('../project', {}, api)
+        with self.assertRaises(Exception):
+            config.remote_org_config('acme/project', {}, lambda path: {'content': '!!!'})
+        with self.assertRaises(tomllib.TOMLDecodeError):
+            config.remote_org_config('acme/project', {}, lambda path: {'content': base64.b64encode(b'bad = [').decode()})
+
+    def test_runner_org_repo_models_order(self):
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as org:
+            root = Path(td)
+            fallback = root / 'runner.toml'
+            fallback.write_text('[providers.p]\napi="runner"\nbase_url="https://example.test"\n[[models]]\ntier="t0"\nmodel="runner"\n')
+            baseline = Path(org) / '.github/shipyard/models.toml'
+            baseline.parent.mkdir(parents=True)
+            baseline.write_text('[providers.p]\napi="org"\n[[models]]\ntier="t1"\nmodel="org"\n')
+            local = root / '.github/shipyard/models.toml'
+            local.parent.mkdir(parents=True)
+            local.write_text('[[models]]\ntier="t1"\nmodel="repo"\n')
+            with mock.patch.dict(os.environ, {'SHIPYARD_ORG_CONFIG_DIR': org, 'MODELS_TOML': str(fallback)}, clear=True):
+                config.clear_cache()
+                cfg = config.load_models_config(root)
+                self.assertEqual(cfg['providers']['p'], {'api': 'org', 'base_url': 'https://example.test'})
+                self.assertEqual([(x['tier'], x['model']) for x in cfg['models']], [('t0', 'runner'), ('t1', 'repo')])
+                self.assertEqual(cfg, tomllib.loads(config.resolve_models_toml(root).read_text()))
+
+    def test_local_symlinked_config_rejected(self):
+        with tempfile.TemporaryDirectory() as org, tempfile.TemporaryDirectory() as outside:
+            directory = Path(org) / '.github/shipyard'
+            directory.mkdir(parents=True)
+            target = Path(outside) / 'config.toml'
+            target.write_text('[repo]\n')
+            (directory / 'config.toml').symlink_to(target)
+            with mock.patch.dict(os.environ, {'SHIPYARD_ORG_CONFIG_DIR': org}, clear=True):
+                config.clear_cache()
+                with self.assertRaises(ValueError):
+                    config.load_repo_config(outside)
+
+    @mock.patch.dict(os.environ, {'SHIPYARD_ORG_CONFIG_DIR': ''})
+    def test_remote_models_use_repo_and_org_main_and_honor_opt_out(self):
+        import base64
+        calls = []
+        def api(path):
+            calls.append(path)
+            text = (b'[[models]]\ntier="custom"\nmodel="repo"\n' if '/r/contents/' in path
+                    else b'[[models]]\ntier="org"\nmodel="org"\n')
+            return {'content': base64.b64encode(text).decode()}
+        with mock.patch.object(config, '_fallback_models', return_value=Path('/nonexistent')):
+            result = config.load_remote_models_config('o/r', {}, api)
+            self.assertEqual([r['tier'] for r in result['models']], ['org', 'custom'])
+            self.assertEqual(config.default_pick_tier(cfg={'repo': {'default_tier': 'custom'}}, models_cfg=result), 'custom')
+            self.assertEqual(calls, ['repos/o/r/contents/.github/shipyard/models.toml?ref=main',
+                                     'repos/o/.github/contents/.github/shipyard/models.toml?ref=main'])
+            calls.clear()
+            result = config.load_remote_models_config('o/r', {'repo': {'inherit_org': False}}, api)
+            self.assertEqual([r['tier'] for r in result['models']], ['custom'])
+            self.assertEqual(len(calls), 1)
+
+    def test_lane_remote_inheritance_and_failure(self):
+        import base64
+        import json
+        import gh_tokens
+        with tempfile.TemporaryDirectory() as root, mock.patch.dict(os.environ, {'REPO': 'o/r'}, clear=True):
+            payload = base64.b64encode(b'[repo]\nbranch_prefix="org"\n').decode()
+            with mock.patch.object(gh_tokens, 'run_gh', return_value=json.dumps({'content': payload})) as api:
+                config.clear_cache()
+                self.assertEqual(config.branch_prefix(root), 'org')
+                api.assert_called_once_with(['api', 'repos/o/.github/contents/.github/shipyard/config.toml?ref=main'], retry_not_found=True)
+            with mock.patch.object(gh_tokens, 'run_gh', side_effect=RuntimeError('HTTP 404')):
+                config.clear_cache()
+                self.assertEqual(config.branch_prefix(root), 'shipyard')
+            with mock.patch.object(gh_tokens, 'run_gh', side_effect=RuntimeError('HTTP 403 secret')):
+                config.clear_cache()
+                with self.assertRaisesRegex(RuntimeError, 'Unable to fetch') as caught:
+                    config.branch_prefix(root)
+                self.assertNotIn('secret', str(caught.exception))
+
+    def test_explicit_repo_override_layers_over_org(self):
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as org:
+            root = Path(td)
+            baseline = Path(org) / '.github/shipyard/config.toml'
+            baseline.parent.mkdir(parents=True)
+            baseline.write_text('[repo]\nbranch_prefix="org"\ntrusted_bots=["org-bot"]\n')
+            canonical = root / '.github/shipyard/config.toml'
+            canonical.parent.mkdir(parents=True)
+            canonical.write_text('[repo]\ninherit_org=false\nbranch_prefix="canonical"\n')
+            explicit = root / 'override.toml'
+            explicit.write_text('[repo]\nbranch_prefix="explicit"\n')
+            with mock.patch.dict(os.environ, {'SHIPYARD_ORG_CONFIG_DIR': org, 'SHIPYARD_CONFIG': str(explicit)}, clear=True):
+                config.clear_cache()
+                cfg = config.load_repo_config(root)
+                self.assertEqual(cfg['repo']['branch_prefix'], 'explicit')
+                self.assertEqual(cfg['repo']['trusted_bots'], ['org-bot'])
+                self.assertEqual(config.explicit_repo_config()['repo']['branch_prefix'], 'explicit')
+
+    def test_trusted_models_explicit_opt_out(self):
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as org:
+            root = Path(td)
+            baseline = Path(org) / '.github/shipyard/models.toml'
+            baseline.parent.mkdir(parents=True)
+            baseline.write_text('[[models]]\ntier="org"\nmodel="org"\n')
+            explicit = root / 'override.toml'
+            explicit.write_text('[repo]\ninherit_org=false\n')
+            with mock.patch.dict(os.environ, {'SHIPYARD_ORG_CONFIG_DIR': org, 'SHIPYARD_CONFIG': str(explicit)}, clear=True):
+                with mock.patch.object(config, '_org_data', side_effect=AssertionError('org fetched')):
+                    self.assertIsNone(config._org_models(root, 'HEAD'))
+
+    def test_lane_org_404_retries_installation_token(self):
+        import base64
+        import json
+        import gh_tokens
+        payload = json.dumps({'content': base64.b64encode(b'[repo]\nbranch_prefix="org"\n').decode()})
+        missing = mock.Mock(returncode=1, stderr='HTTP 404', stdout='')
+        success = mock.Mock(returncode=0, stderr='', stdout=payload)
+        with tempfile.TemporaryDirectory() as root, mock.patch.dict(os.environ, {'REPO': 'o/r', 'GH_READ_TOKEN': 'read', 'GH_TOKEN': 'install'}, clear=True), mock.patch.object(gh_tokens, '_read_token_disabled', False), mock.patch.object(gh_tokens.subprocess, 'run', side_effect=[missing, success]) as run:
+            config.clear_cache()
+            self.assertEqual(config.branch_prefix(root), 'org')
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual(run.call_args_list[0].kwargs['env']['GH_TOKEN'], 'read')
+            self.assertNotIn('env', run.call_args_list[1].kwargs)
+
+    def test_lane_org_retry_missing_and_failure(self):
+        import gh_tokens
+        missing = mock.Mock(returncode=1, stderr='HTTP 404', stdout='')
+        forbidden = mock.Mock(returncode=1, stderr='HTTP 403 secret', stdout='')
+        with tempfile.TemporaryDirectory() as root, mock.patch.dict(os.environ, {'REPO': 'o/r', 'GH_READ_TOKEN': 'read', 'GH_TOKEN': 'install'}, clear=True), mock.patch.object(gh_tokens, '_read_token_disabled', False):
+            with mock.patch.object(gh_tokens.subprocess, 'run', side_effect=[missing, missing]) as run:
+                config.clear_cache()
+                self.assertEqual(config.branch_prefix(root), 'shipyard')
+                self.assertEqual(run.call_count, 2)
+            with mock.patch.object(gh_tokens.subprocess, 'run', side_effect=[missing, forbidden]) as run:
+                config.clear_cache()
+                with self.assertRaisesRegex(RuntimeError, 'Unable to fetch') as caught:
+                    config.branch_prefix(root)
+                self.assertNotIn('secret', str(caught.exception))
+                self.assertEqual(run.call_count, 2)

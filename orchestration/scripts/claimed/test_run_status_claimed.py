@@ -18,7 +18,7 @@ class ClaimedDispatchTests(unittest.TestCase):
         step = workflow.split('- name: Run Status Claimed', 1)[1].split('run: python3', 1)[0]
         self.assertIn("GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.AGENT_TOKEN || github.token }}", step)
         self.assertIn("CHAINING_TOKEN_AVAILABLE: ${{ (steps.app-token.outputs.token != '' || secrets.AGENT_TOKEN != '') && '1' || '0' }}", step)
-        with mock.patch.dict(os.environ, {'REPO': 'example/app', 'ISSUE': '123', 'GH_TOKEN': 'token'}):
+        with mock.patch.dict(os.environ, {'REPO': 'example/app', 'ISSUE': '123', 'GH_TOKEN': 'token', 'SHIPYARD_ORG_CONFIG_DIR': tempfile.gettempdir()}):
             loader = importlib.machinery.SourceFileLoader('claimed_dispatch_test', str(HERE / 'run-status-claimed'))
             spec = importlib.util.spec_from_loader(loader.name, loader)
             claimed = importlib.util.module_from_spec(spec)
@@ -46,7 +46,7 @@ class ClaimedDispatchTests(unittest.TestCase):
 
 class ClaimedTierTests(unittest.TestCase):
     def load(self):
-        with mock.patch.dict(os.environ, {'REPO': 'example/app', 'ISSUE': '123', 'GH_TOKEN': 'token'}):
+        with mock.patch.dict(os.environ, {'REPO': 'example/app', 'ISSUE': '123', 'GH_TOKEN': 'token', 'SHIPYARD_ORG_CONFIG_DIR': tempfile.gettempdir()}):
             loader = importlib.machinery.SourceFileLoader('claimed_tier_test', str(HERE / 'run-status-claimed'))
             spec = importlib.util.spec_from_loader(loader.name, loader)
             claimed = importlib.util.module_from_spec(spec)
@@ -117,7 +117,7 @@ class ClaimedTierTests(unittest.TestCase):
                 f'python3 {shlex.quote(str(events))} --commit-usage "$RUNNER_TEMP/usage" 0\n')
             issue = {'state': 'open', 'labels': [{'name': 'status:claimed'}, {'name': 'agent:t3'}]}
             env = {'GH_TOKEN': 'token', 'RUNNER_TEMP': td, 'MODELS_TOML': str(cfg),
-                   'REPO_DIR': td, 'TOKEN_USAGE_LOG': str(root / 'usage.jsonl'), 'PATH': os.environ['PATH']}
+                   'REPO_DIR': td, 'SHIPYARD_ORG_CONFIG_DIR': td, 'TOKEN_USAGE_LOG': str(root / 'usage.jsonl'), 'PATH': os.environ['PATH']}
             with mock.patch.dict(os.environ, env, clear=True), \
                  mock.patch.object(claimed, 'MODELS_TOML', cfg), \
                  mock.patch.object(claimed, 'AGENT_SCRIPT', agent), \

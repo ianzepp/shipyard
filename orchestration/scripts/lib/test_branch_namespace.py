@@ -21,7 +21,9 @@ def load(name, path):
 
 class NamespaceTests(unittest.TestCase):
     def setUp(self):
-        self.env = mock.patch.dict(os.environ, {"REPO": "org/repo", "ISSUE": "7", "SHIPYARD_BRANCH_PREFIX": "custom/team", "PATH": os.environ.get("PATH", os.defpath)}, clear=True)
+        self.org = tempfile.TemporaryDirectory()
+        self.addCleanup(self.org.cleanup)
+        self.env = mock.patch.dict(os.environ, {"SHIPYARD_ORG_CONFIG_DIR": self.org.name, "REPO": "org/repo", "ISSUE": "7", "SHIPYARD_BRANCH_PREFIX": "custom/team", "PATH": os.environ.get("PATH", os.defpath)}, clear=True)
         self.env.start()
 
     def tearDown(self):

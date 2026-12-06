@@ -129,6 +129,26 @@ review = "custom.md"
         self.assertIn('TRUSTED', result)
         self.assertNotIn('EVIL', result)
 
+    def test_org_prompt_uses_trusted_ref_optout(self):
+        with tempfile.TemporaryDirectory() as org:
+            root = Path(org)
+            (root / '.github/shipyard').mkdir(parents=True)
+            (root / '.github/shipyard/config.toml').write_text('[prompts]\nreview="org:review.md"\n')
+            (root / 'review.md').write_text('ORG SAFE')
+            os.environ['SHIPYARD_ORG_CONFIG_DIR'] = org
+            subprocess.run(['git', 'init', '-q', str(self.root)], check=True)
+            subprocess.run(['git', '-C', str(self.root), 'config', 'user.email', 'test@example.com'], check=True)
+            subprocess.run(['git', '-C', str(self.root), 'config', 'user.name', 'Test'], check=True)
+            self.put('.github/shipyard/config.toml', '[repo]\ninherit_org=false\n')
+            subprocess.run(['git', '-C', str(self.root), 'add', '.'], check=True)
+            subprocess.run(['git', '-C', str(self.root), 'commit', '-qm', 'base'], check=True)
+            self.put('.github/shipyard/config.toml', '[repo]\ninherit_org=true\n')
+            self.assertNotIn('ORG SAFE', prompts.compose_role_overlay('review', self.root, from_ref='HEAD'))
+            self.assertIn('ORG SAFE', prompts.compose_role_overlay('review', self.root))
+            (root / 'review.md').write_bytes(b'x' * (config.ORG_ASSET_MAX_BYTES + 1))
+            with self.assertRaises(ValueError):
+                prompts.compose_role_overlay('review', self.root)
+
     def test_empty_canonical_config_blocks_ref_fallback(self):
         subprocess.run(['git', 'init', '-q', str(self.root)], check=True)
         subprocess.run(['git', '-C', str(self.root), 'config', 'user.email', 'test@example.com'], check=True)

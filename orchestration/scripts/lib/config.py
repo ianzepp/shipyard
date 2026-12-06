@@ -1,12 +1,8 @@
-"""Shared org-agnostic configuration loader for Shipyard orchestration scripts.
-
-Resolves runtime settings from environment variables and an optional repo-level
-`.github/shipyard/config.toml` (or `.github/shipyard.toml`) so Shipyard stays completely
-free of org-, host-, or language-specific hardcoding.
-"""
+"""Layered organization and repository configuration for Shipyard scripts."""
 
 from __future__ import annotations
 
+import base64
 import datetime
 import json
 import os
@@ -56,13 +52,142 @@ def find_repo_root(start: str | Path | None = None) -> Path | None:
     return cwd if cwd.is_dir() else None
 
 
-def load_repo_config(repo_root: str | Path | None = None) -> dict[str, Any]:
-    """Load the first available configured, canonical, single-file, or legacy config."""
-    root = Path(repo_root) if repo_root is not None else find_repo_root()
-    key = (str(root.resolve()) if root is not None else "") + "|" + os.environ.get("SHIPYARD_CONFIG", "")
-    if key in _CONFIG_CACHE:
-        return _CONFIG_CACHE[key]
+_ADDITIVE_KEYS = frozenset({"trusted_bots", "skip_labels", "strip_label_prefixes", "archetypes"})
 
+
+def merge_org_config(org: dict, repo: dict) -> dict:
+    """Merge named tables recursively; selected lists are ordered unions."""
+    merged = {}
+    for key, value in org.items():
+        if isinstance(value, dict):
+            merged[key] = merge_org_config(value, {})
+        elif key in _ADDITIVE_KEYS and isinstance(value, list):
+            unique = []
+            for item in value:
+                if item not in unique:
+                    unique.append(item)
+            merged[key] = unique
+        else:
+            merged[key] = value
+    for key, value in repo.items():
+        previous = merged.get(key)
+        if isinstance(previous, dict) and isinstance(value, dict):
+            merged[key] = merge_org_config(previous, value)
+        elif key in _ADDITIVE_KEYS and isinstance(value, list) and (previous is None or isinstance(previous, list)):
+            result = []
+            for item in (previous or []) + value:
+                if item not in result:
+                    result.append(item)
+            merged[key] = result
+        else:
+            merged[key] = value
+    return merged
+
+
+def _local_org_file(name: str) -> Path | None:
+    directory = os.environ.get("SHIPYARD_ORG_CONFIG_DIR", "").strip()
+    if not directory:
+        return None
+    root = Path(directory).resolve()
+    path = root / ".github" / "shipyard" / name
+    if not path.resolve().is_relative_to(root):
+        raise ValueError("org configuration path escapes checkout")
+    return path
+
+
+def _org_owner(repo: str) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+", repo):
+        raise ValueError("invalid repository name")
+    return repo.split("/", 1)[0]
+
+
+def _org_contents(repo: str, path: str, api) -> bytes | None:
+    owner = _org_owner(repo)
+    try:
+        content = api(f"repos/{owner}/.github/contents/{path}?ref=main")
+    except RuntimeError as exc:
+        if re.search(r"\b(?:HTTP\s+)?404\b", str(exc)):
+            return None
+        raise RuntimeError("Unable to fetch organization configuration") from None
+    except (OSError, subprocess.TimeoutExpired):
+        raise RuntimeError("Unable to fetch organization configuration") from None
+    if not isinstance(content, dict):
+        raise ValueError("invalid organization content")
+    if content.get("type", "file") != "file" or content.get("encoding", "base64") != "base64":
+        raise ValueError("invalid organization content")
+    try:
+        data = base64.b64decode("".join(content["content"].split()), validate=True)
+    except (KeyError, ValueError, TypeError):
+        raise ValueError("invalid organization content") from None
+    if len(data) > ORG_ASSET_MAX_BYTES:
+        raise ValueError("organization content exceeds byte limit")
+    return data
+
+
+def _org_data(name: str) -> bytes | None:
+    if os.environ.get("SHIPYARD_ORG_CONFIG_DIR", "").strip():
+        path = _local_org_file(name)
+        try:
+            with path.open("rb") as f:
+                data = f.read(ORG_ASSET_MAX_BYTES + 1)
+        except FileNotFoundError:
+            return None
+        if len(data) > ORG_ASSET_MAX_BYTES:
+            raise ValueError("organization content exceeds byte limit")
+        return data
+    repo = os.environ.get("REPO", "")
+    if not repo:
+        return None
+    try:
+        from . import gh_tokens
+    except ImportError:
+        import gh_tokens
+    def api(path):
+        return json.loads(gh_tokens.run_gh(["api", path], retry_not_found=True))
+    return _org_contents(repo, ".github/shipyard/" + name, api)
+
+
+def inherit_org_config(repo_cfg: dict, org_cfg: dict) -> dict:
+    settings = repo_cfg.get("repo", {})
+    if not isinstance(settings, dict):
+        raise ValueError("repo must be a table")
+    inherit = settings.get("inherit_org", True)
+    if not isinstance(inherit, bool):
+        raise ValueError("inherit_org must be a boolean")
+    if not inherit:
+        return repo_cfg
+    baseline = dict(org_cfg)
+    if isinstance(baseline.get("repo"), dict):
+        baseline["repo"] = {k: v for k, v in baseline["repo"].items() if k != "inherit_org"}
+    return merge_org_config(baseline, repo_cfg)
+
+
+def layer_org_config(repo_cfg: dict) -> dict:
+    settings = inherit_org_config(repo_cfg, {}).get("repo", {})
+    if not settings.get("inherit_org", True):
+        return repo_cfg
+    org_data = _org_data("config.toml")
+    return inherit_org_config(repo_cfg, tomllib.loads(org_data.decode("utf-8")) if org_data is not None else {})
+
+
+def explicit_repo_config() -> dict | None:
+    path = os.environ.get("SHIPYARD_CONFIG", "").strip()
+    if path and Path(path).is_file():
+        with open(path, "rb") as f:
+            return tomllib.load(f)
+    return None
+
+
+def remote_org_config(repo: str, repo_cfg: dict, api) -> dict:
+    """Merge a zero-clone caller's config with the trusted org main branch."""
+    if not inherit_org_config(repo_cfg, {}).get("repo", {}).get("inherit_org", True):
+        return repo_cfg
+    data = (_org_data("config.toml") if os.environ.get("SHIPYARD_ORG_CONFIG_DIR", "").strip()
+            else _org_contents(repo, ".github/shipyard/config.toml", api))
+    return inherit_org_config(repo_cfg, tomllib.loads(data.decode("utf-8")) if data is not None else {})
+
+
+def _read_repo_config(root: Path | None) -> dict[str, Any]:
     data: dict[str, Any] = {}
     candidates: list[Path] = []
     if os.environ.get("SHIPYARD_CONFIG"):
@@ -75,16 +200,22 @@ def load_repo_config(repo_root: str | Path | None = None) -> dict[str, Any]:
         ])
     for cand in candidates:
         if cand.is_file():
-            try:
-                with open(cand, "rb") as f:
-                    parsed = tomllib.load(f)
-                if isinstance(parsed, dict):
-                    data = parsed
-                    break
-            except Exception:
-                pass
-    _CONFIG_CACHE[key] = data
+            with open(cand, "rb") as f:
+                data = tomllib.load(f)
+            break
     return data
+
+
+def load_repo_config(repo_root: str | Path | None = None) -> dict[str, Any]:
+    """Load the first available configured, canonical, single-file, or legacy config."""
+    root = Path(repo_root) if repo_root is not None else find_repo_root()
+    key = "|".join((str(root.resolve()) if root is not None else "",
+                    os.environ.get("SHIPYARD_CONFIG", ""),
+                    os.environ.get("SHIPYARD_ORG_CONFIG_DIR", ""),
+                    os.environ.get("REPO", "")))
+    if key not in _CONFIG_CACHE:
+        _CONFIG_CACHE[key] = layer_org_config(_read_repo_config(root))
+    return _CONFIG_CACHE[key]
 
 
 def parse_interval_seconds(spec: str) -> int:
@@ -217,18 +348,8 @@ def _validate_models(cfg: dict) -> dict:
     return cfg
 
 
-def _load_repo_models(repo: Path) -> tuple[dict, bool]:
-    with repo.open("rb") as f:
-        cfg = tomllib.load(f)
-    if "inherit_runner" in cfg and not isinstance(cfg["inherit_runner"], bool):
-        raise ValueError("inherit_runner must be a boolean")
-    if not cfg.get("inherit_runner", False):
-        return _validate_models(cfg), False
-    fallback = _fallback_models()
-    if not fallback.is_file():
-        return _validate_models(cfg), False
-    with fallback.open("rb") as f:
-        merged = tomllib.load(f)
+def _merge_models(merged: dict, cfg: dict) -> dict:
+    merged = dict(merged)
     for key, value in cfg.items():
         if key == "providers":
             if not isinstance(value, dict) or not isinstance(merged.get(key, {}), dict):
@@ -245,7 +366,113 @@ def _load_repo_models(repo: Path) -> tuple[dict, bool]:
             merged[key] = [row for row in merged.get(key, []) if row.get(identity) not in replaced] + value
         else:
             merged[key] = value
-    return _validate_models(merged), True
+    return merged
+
+
+def _load_repo_models(repo: Path) -> tuple[dict, bool]:
+    with repo.open("rb") as f:
+        cfg = tomllib.load(f)
+    if "inherit_runner" in cfg and not isinstance(cfg["inherit_runner"], bool):
+        raise ValueError("inherit_runner must be a boolean")
+    if not cfg.get("inherit_runner", False):
+        return _validate_models(cfg), False
+    fallback = _fallback_models()
+    if not fallback.is_file():
+        return _validate_models(cfg), False
+    with fallback.open("rb") as f:
+        merged = tomllib.load(f)
+    return _validate_models(_merge_models(merged, cfg)), True
+
+
+def _org_models(root: Path | None, trusted_ref: str | None) -> Path | None:
+    explicit = explicit_repo_config()
+    if explicit is not None:
+        settings = inherit_org_config(explicit, {}).get("repo", {})
+    elif trusted_ref is not None and root is not None:
+        repo_cfg = {}
+        for path in (".github/shipyard/config.toml", ".github/shipyard.toml", ".shipyard/config.toml"):
+            result = subprocess.run(
+                ["git", "show", "--no-ext-diff", "--no-textconv", "--end-of-options",
+                 f"{trusted_ref}:{path}"], cwd=root,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
+            if result.returncode == 0:
+                repo_cfg = tomllib.loads(result.stdout.decode("utf-8"))
+                break
+        settings = inherit_org_config(repo_cfg, {}).get("repo", {})
+    else:
+        settings = inherit_org_config(_read_repo_config(root), {}).get("repo", {})
+    data = _org_data("models.toml") if settings.get("inherit_org", True) else None
+    if data is None:
+        return None
+    fd, name = tempfile.mkstemp(prefix="shipyard-org-models-", suffix=".toml",
+                                dir=os.environ.get("RUNNER_TEMP") or None)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    return Path(name)
+
+
+def _merged_org_models(org: Path, repo: Path | None) -> dict:
+    with org.open("rb") as f:
+        org_cfg = tomllib.load(f)
+    if "inherit_runner" in org_cfg and not isinstance(org_cfg["inherit_runner"], bool):
+        raise ValueError("inherit_runner must be a boolean")
+    cfg = org_cfg
+    if org_cfg.get("inherit_runner", True):
+        fallback = _fallback_models()
+        if fallback.is_file():
+            with fallback.open("rb") as f:
+                cfg = _merge_models(tomllib.load(f), org_cfg)
+    if repo is not None:
+        with repo.open("rb") as f:
+            override = tomllib.load(f)
+        if "inherit_runner" in override and not isinstance(override["inherit_runner"], bool):
+            raise ValueError("inherit_runner must be a boolean")
+        cfg = _merge_models(cfg, override)
+    return _validate_models(cfg)
+
+
+def load_remote_models_config(repo: str, repo_cfg: dict, api) -> dict:
+    """Resolve model tiers for REST-only callers from the target's main branch."""
+    _org_owner(repo)
+    try:
+        content = api(f"repos/{repo}/contents/.github/shipyard/models.toml?ref=main")
+    except RuntimeError as exc:
+        if not re.search(r"\b(?:HTTP\s+)?404\b", str(exc)):
+            raise RuntimeError("Unable to fetch repository models") from None
+        content = None
+    else:
+        if content is None:
+            raise ValueError("invalid repository models content")
+    repo_data = None
+    if content is not None:
+        if content.get("type", "file") != "file" or content.get("encoding", "base64") != "base64":
+            raise ValueError("invalid repository models content")
+        try:
+            repo_data = base64.b64decode("".join(content["content"].split()), validate=True)
+        except (KeyError, ValueError, TypeError):
+            raise ValueError("invalid repository models content") from None
+        if len(repo_data) > ORG_ASSET_MAX_BYTES:
+            raise ValueError("repository models exceed byte limit")
+    settings = inherit_org_config(repo_cfg, {}).get("repo", {})
+    org_data = None
+    if settings.get("inherit_org", True):
+        org_data = (_org_data("models.toml") if os.environ.get("SHIPYARD_ORG_CONFIG_DIR", "").strip()
+                    else _org_contents(repo, ".github/shipyard/models.toml", api))
+    with tempfile.TemporaryDirectory(prefix="shipyard-remote-models-") as td:
+        repo_path = Path(td) / "repo.toml" if repo_data is not None else None
+        org_path = Path(td) / "org.toml" if org_data is not None else None
+        if repo_path is not None:
+            repo_path.write_bytes(repo_data)
+        if org_path is not None:
+            org_path.write_bytes(org_data)
+            return _merged_org_models(org_path, repo_path)
+        if repo_path is not None:
+            return _load_repo_models(repo_path)[0]
+    path = _fallback_models()
+    if not path.is_file():
+        return {}
+    with path.open("rb") as f:
+        return _validate_models(tomllib.load(f))
 
 
 def _toml_string(value: str) -> str:
@@ -275,11 +502,18 @@ def resolve_models_toml(repo_root: str | Path | None = None, *, trusted_ref: str
     """Resolve a path, materializing inherited configurations for file-based callers."""
     root = Path(repo_root) if repo_root is not None else find_repo_root()
     repo = _repo_models(root, trusted_ref)
-    if repo is None:
-        return _fallback_models()
-    cfg, inherited = _load_repo_models(repo)
-    if not inherited:
-        return repo
+    org = _org_models(root, trusted_ref)
+    if org is not None:
+        try:
+            cfg = _merged_org_models(org, repo)
+        finally:
+            org.unlink()
+    else:
+        if repo is None:
+            return _fallback_models()
+        cfg, inherited = _load_repo_models(repo)
+        if not inherited:
+            return repo
     fd, name = tempfile.mkstemp(prefix="shipyard-merged-models-", suffix=".toml",
                                 dir=os.environ.get("RUNNER_TEMP") or None)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -292,6 +526,12 @@ def load_models_config(repo_root: str | Path | None = None, *, trusted_ref: str 
     """Load model configuration, optionally inheriting the first runner fallback."""
     root = Path(repo_root) if repo_root is not None else find_repo_root()
     repo = _repo_models(root, trusted_ref)
+    org = _org_models(root, trusted_ref)
+    if org is not None:
+        try:
+            return _merged_org_models(org, repo)
+        finally:
+            org.unlink()
     if repo is not None:
         return _load_repo_models(repo)[0]
     path = _fallback_models()
@@ -465,12 +705,51 @@ def strip_label_prefixes(repo_root: str | Path | None = None) -> tuple[str, ...]
     return tuple(prefixes)
 
 
+ORG_ASSET_MAX_BYTES = 65536
+
+
+def read_org_asset(value: str) -> str:
+    """Read an explicitly org-scoped asset from the trusted checkout only."""
+    if not value.startswith("org:"):
+        raise ValueError("org asset must start with org:")
+    relative = Path(value[4:])
+    if not value[4:] or relative.is_absolute() or ".." in relative.parts:
+        raise ValueError("unsafe org asset path")
+    directory = os.environ.get("SHIPYARD_ORG_CONFIG_DIR", "").strip()
+    if not directory:
+        repo = os.environ.get("REPO", "")
+        if not repo:
+            raise ValueError("org asset requires a repository")
+        try:
+            from . import gh_tokens
+        except ImportError:
+            import gh_tokens
+        def api(path):
+            return json.loads(gh_tokens.run_gh(["api", path], retry_not_found=True))
+        from urllib.parse import quote
+        data = _org_contents(repo, quote(relative.as_posix(), safe="/"), api)
+        if data is None:
+            raise ValueError("organization asset not found")
+        return data.decode("utf-8")
+    root = Path(directory).resolve()
+    path = (root / relative).resolve()
+    if not path.is_relative_to(root):
+        raise ValueError("org asset path escapes checkout")
+    with path.open("rb") as f:
+        data = f.read(ORG_ASSET_MAX_BYTES + 1)
+    if len(data) > ORG_ASSET_MAX_BYTES:
+        raise ValueError("org asset exceeds byte limit")
+    return data.decode("utf-8")
+
+
 def prompt_addendum(stage: str, repo_root: str | Path | None = None) -> str:
     """Return optional repo-specific prompt addendum markdown for `stage` (`triage`, `plan`, `agent`, `review`, `audit`)."""
     root = Path(repo_root) if repo_root is not None else find_repo_root()
     prompts = load_repo_config(root).get("prompts") or {}
     val = prompts.get(stage)
     if isinstance(val, str) and val.strip():
+        if val.strip().startswith("org:"):
+            return read_org_asset(val.strip()).strip()
         cand = (root / val.strip()) if root is not None and not os.path.isabs(val.strip()) else Path(val.strip())
         if len(val.strip()) < 260 and "\n" not in val and cand.is_file():
             try:
@@ -502,7 +781,8 @@ def max_concurrent_prs(repo_root: str | Path | None = None, *, cfg: dict | None 
     return value
 
 
-def default_pick_tier(repo_root: str | Path | None = None, *, cfg: dict | None = None) -> str:
+def default_pick_tier(repo_root: str | Path | None = None, *, cfg: dict | None = None,
+                      models_cfg: dict | None = None) -> str:
     """Agent tier applied to newly claimed issues (default t2)."""
     value = _reconcile_repo(repo_root, cfg).get("default_tier", "t2")
     try:
@@ -510,7 +790,7 @@ def default_pick_tier(repo_root: str | Path | None = None, *, cfg: dict | None =
     except ImportError:
         from models import configured_tiers
     valid = list(DEFAULT_TIERS)
-    for tier in configured_tiers(load_models_config(repo_root)):
+    for tier in configured_tiers(load_models_config(repo_root) if models_cfg is None else models_cfg):
         if tier not in valid:
             valid.append(tier)
     if value not in valid:

@@ -19,7 +19,7 @@ class RunnerTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.env = patch.dict(os.environ, {'RUNNER_TEMP': self.tmp.name, 'GH_TOKEN': 'secret', 'GH_READ_TOKEN': 'read-secret'}, clear=False)
+        self.env = patch.dict(os.environ, {'RUNNER_TEMP': self.tmp.name, 'SHIPYARD_ORG_CONFIG_DIR': self.tmp.name, 'GH_TOKEN': 'secret', 'GH_READ_TOKEN': 'read-secret'}, clear=False)
         self.env.start()
         self.addCleanup(self.env.stop)
         self.saved = (a.REPO, a.ISSUE, a.ACTOR, a.EVENT, a.RUN_ID, a.RUN_URL)

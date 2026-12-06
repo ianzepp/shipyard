@@ -100,13 +100,17 @@ def issue_of(branch, prefixes):
 
 
 def read_config():
+    override = config.explicit_repo_config()
+    if override is not None:
+        return config.remote_org_config(REPO, override, api)
     try:
         contents = api(f"repos/{REPO}/contents/.github/shipyard/config.toml?ref=main")
     except RuntimeError as exc:
         if "404" not in str(exc):
             raise
-        return {}
-    return tomllib.loads(base64.b64decode(contents["content"]).decode("utf-8"))
+        contents = None
+    cfg = tomllib.loads(base64.b64decode(contents["content"]).decode("utf-8")) if contents else {}
+    return config.remote_org_config(REPO, cfg, api)
 
 
 def blocked_by(issue):
@@ -197,7 +201,7 @@ def main():
     global TRUSTED_BOTS
     TRUSTED_BOTS = config.trusted_bots(cfg=cfg)
     limit = config.max_concurrent_prs(cfg=cfg)
-    tier = config.default_pick_tier(cfg=cfg)
+    tier = config.default_pick_tier(cfg=cfg, models_cfg=config.load_remote_models_config(REPO, cfg, api))
     skips = config.skip_labels(cfg=cfg)
     low_priority = config.low_priority_labels(cfg=cfg)
     gate, ruled = config.gate_labels(cfg=cfg)

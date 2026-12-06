@@ -20,6 +20,7 @@ def load_module(name: str, filename: str):
 
 class TriageScrubIllegalDoneWhenTests(unittest.TestCase):
     def setUp(self):
+        os.environ.setdefault("SHIPYARD_ORG_CONFIG_DIR", tempfile.gettempdir())
         os.environ.setdefault("REPO", "example/app")
         os.environ.setdefault("ISSUE", "10115")
         os.environ.setdefault("RUN_ID", "99999")

@@ -30,7 +30,7 @@ class PiJsonTest(unittest.TestCase):
         self.schema = self.root / 'schema'
         self.schema.write_text('{"required":["ok"]}')
         self.out = self.root / 'out'
-        self.env = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ['PATH'], REPO_DIR=str(self.repo), GITHUB_EVENT_NAME='pull_request')
+        self.env = dict(os.environ, SHIPYARD_ORG_CONFIG_DIR=str(self.root), PATH=str(self.bin) + os.pathsep + os.environ['PATH'], REPO_DIR=str(self.repo), GITHUB_EVENT_NAME='pull_request')
         self.env.pop('SHIPYARD_TRUSTED_REF', None)
         self.env.pop('MODELS_TOML', None)
 

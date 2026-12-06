@@ -42,6 +42,18 @@ class CadenceTests(unittest.TestCase):
             clock.cadence('o/r', False, force)
         return [c for c in calls if c[1] == 'POST']
 
+    def test_inherited_schedule_and_repo_disable(self):
+        def api(endpoint, method='GET', body=None, **kw):
+            if 'repos/o/.github/contents/' in endpoint:
+                return content('[workflows."job.yml"]\nevery="1h"\n')
+            if '/contents/' in endpoint:
+                return content('[workflows."job.yml"]\nenabled=false\n')
+            self.fail(f'unexpected call: {endpoint}')
+        with patch.dict(os.environ, {'SHIPYARD_ORG_CONFIG_DIR': ''}), patch.object(clock, 'api', side_effect=api):
+            cfg = clock.read_repo_config('o/r')
+            self.assertEqual(cfg['workflows']['job.yml'], {'every': '1h', 'enabled': False})
+            clock.cadence('o/r', False, False, cfg=cfg)
+
     def test_due_never_active_not_due_force_and_ref(self):
         run = lambda seconds, status='completed', conclusion='success', ref='stable': {
             'created_at': timestamp(seconds), 'status': status, 'conclusion': conclusion, 'head_branch': ref}

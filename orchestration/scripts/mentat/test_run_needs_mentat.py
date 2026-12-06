@@ -6,12 +6,14 @@ from __future__ import annotations
 import importlib.machinery
 import importlib.util
 import os
+import tempfile
 import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE / "run-needs-mentat"
 
+os.environ.setdefault("SHIPYARD_ORG_CONFIG_DIR", tempfile.gettempdir())
 os.environ.setdefault("REPO", "faberlang/radix")
 os.environ.setdefault("ISSUE", "42")
 

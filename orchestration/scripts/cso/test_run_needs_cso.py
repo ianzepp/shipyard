@@ -90,9 +90,19 @@ class FindingTests(unittest.TestCase):
                 cso.select([bad], {}, set())
 
     def test_config_reads_main_not_worktree(self):
-        with patch.object(cso, 'git', return_value='[cso]\nmin_severity = "high"') as git:
+        with tempfile.TemporaryDirectory() as org, patch.dict(os.environ, {'SHIPYARD_ORG_CONFIG_DIR': org}), \
+             patch.object(cso, 'git', return_value='[cso]\nmin_severity = "high"') as git:
             self.assertEqual('high', cso.main_config()['cso']['min_severity'])
             git.assert_called_once_with('show', 'main:.github/shipyard/config.toml')
+
+    def test_config_layers_org_with_trusted_main(self):
+        with tempfile.TemporaryDirectory() as org:
+            path = Path(org) / '.github/shipyard/config.toml'
+            path.parent.mkdir(parents=True)
+            path.write_text('[cso]\nmin_severity="medium"\naccepted_risks=["risk"]\n')
+            with patch.dict(os.environ, {'SHIPYARD_ORG_CONFIG_DIR': org}), \
+                 patch.object(cso, 'git', return_value='[cso]\nmin_severity="high"\n'):
+                self.assertEqual(cso.main_config()['cso'], {'min_severity': 'high', 'accepted_risks': ['risk']})
 
     def test_last_closed_report_sha(self):
         sha = 'a' * 40

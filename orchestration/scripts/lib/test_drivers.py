@@ -44,6 +44,23 @@ sys.exit(int(os.environ.get('STUB_RC', '0')))
         cfg = models.ProviderConfig('example', driver=driver, env_from={'MAPPED': 'KEY'}, **kw)
         return models.ModelCandidate('example', 'route', 'model', 'high', 60, driver, cfg)
 
+    def test_trusted_ref_inherits_org_models_without_untrusted_fallback(self):
+        import subprocess
+        org = self.root / 'org'
+        org_path = org / '.github/shipyard/models.toml'
+        org_path.parent.mkdir(parents=True)
+        org_path.write_text('inherit_runner=false\n[[models]]\ntier="t1"\nmodel="org"\n')
+        repo = self.root / 'repo'
+        repo.mkdir()
+        subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+        subprocess.run(['git', '-C', str(repo), 'config', 'user.email', 'test@example.com'], check=True)
+        subprocess.run(['git', '-C', str(repo), 'config', 'user.name', 'Test'], check=True)
+        (repo / 'README').write_text('trusted')
+        subprocess.run(['git', '-C', str(repo), 'add', '.'], check=True)
+        subprocess.run(['git', '-C', str(repo), 'commit', '-qm', 'base'], check=True)
+        with patch.dict(os.environ, {'REPO_DIR': str(repo), 'SHIPYARD_ORG_CONFIG_DIR': str(org)}):
+            self.assertEqual(drivers.load_config('HEAD')['models'][0]['model'], 'org')
+
     def test_dynamic_pi_cleanup_success_and_failure(self):
         c = self.candidate('pi', base_url='https://example.test', api='openai-completions', api_key_env='API_KEY')
         for rc in (0, 1):
@@ -153,7 +170,7 @@ class RunDriverTest(unittest.TestCase):
                            '[[models]]\ntier="t1"\nprovider="p"\nmodel="m1"\n'
                            '[[models]]\ntier="t2"\nprovider="p"\nmodel="m2"\n'
                            '[[models]]\ntier="t3"\nprovider="p"\nmodel="m3"\n')
-            env = dict(os.environ, MODELS_TOML=str(cfg), REPO_DIR=str(root))
+            env = dict(os.environ, SHIPYARD_ORG_CONFIG_DIR=str(root), MODELS_TOML=str(cfg), REPO_DIR=str(root))
             env.pop('GITHUB_EVENT_NAME', None)
             env.pop('SHIPYARD_TRUSTED_REF', None)
             script = Path(__file__).resolve().parents[1] / 'agent/run-driver'
@@ -174,7 +191,7 @@ class RunDriverTest(unittest.TestCase):
             cfg.write_text('[providers.p]\ndriver="command"\ncommand=[' + json.dumps(str(stub)) + ']\n'
                            '[[models]]\ntier="t3"\nprovider="p"\nmodel="custom-model-v2"\n'
                            'alias="custom-alias"\nroute="custom"\nreasoning="high"\nbudget_min=7\n')
-            env = dict(os.environ, MODELS_TOML=str(cfg), REPO_DIR=str(root), CAPTURE=str(root / 'capture'))
+            env = dict(os.environ, SHIPYARD_ORG_CONFIG_DIR=str(root), MODELS_TOML=str(cfg), REPO_DIR=str(root), CAPTURE=str(root / 'capture'))
             env.pop('GITHUB_EVENT_NAME', None)
             env.pop('SHIPYARD_TRUSTED_REF', None)
             script = Path(__file__).resolve().parents[1] / 'agent/run-driver'
@@ -207,7 +224,7 @@ for e in [ {'type':'tool_execution_start','toolName':'read','args':{'path':'x'}}
 ''')
             stub.chmod(0o755)
             cfg.write_text('[providers.p]\ndriver="command"\ncommand=[' + json.dumps(str(stub)) + ']\n[[models]]\ntier="t1"\nprovider="p"\nmodel="m"\n')
-            env = dict(os.environ, MODELS_TOML=str(cfg), REPO_DIR=str(root), GH_TOKEN='secret', PI_TIER='t1')
+            env = dict(os.environ, SHIPYARD_ORG_CONFIG_DIR=str(root), MODELS_TOML=str(cfg), REPO_DIR=str(root), GH_TOKEN='secret', PI_TIER='t1')
             env.pop('GITHUB_EVENT_NAME', None)
             env.pop('SHIPYARD_TRUSTED_REF', None)
             script = Path(__file__).resolve().parents[1] / 'agent/run-driver'
@@ -258,7 +275,7 @@ print(json.dumps({'type':'agent_end','messages':[{'role':'assistant','content':[
                 rows = ''.join(f'[[models]]\ntier="t1"\nprovider="p"\nmodel="{model}"\norder={order}\n'
                                for order, model in enumerate(models, 1))
                 cfg.write_text('[providers.p]\ndriver="command"\ncommand=[' + json.dumps(str(stub)) + ']\n' + rows)
-                env = dict(os.environ, MODELS_TOML=str(cfg), REPO_DIR=str(root), PI_TIER='t1', **extra_env)
+                env = dict(os.environ, SHIPYARD_ORG_CONFIG_DIR=str(root), MODELS_TOML=str(cfg), REPO_DIR=str(root), PI_TIER='t1', **extra_env)
                 env.pop('GITHUB_EVENT_NAME', None)
                 env.pop('SHIPYARD_TRUSTED_REF', None)
                 script = Path(__file__).resolve().parents[1] / 'agent/run-driver'
@@ -361,7 +378,7 @@ time.sleep(30)
 ''')
             stub.chmod(0o755)
             cfg.write_text('[providers.p]\nbase_url="https://example.test"\napi="openai-completions"\n[[models]]\ntier="t1"\nprovider="p"\nmodel="m"\n')
-            env = dict(os.environ, MODELS_TOML=str(cfg), REPO_DIR=str(root), TMPDIR=str(root), PATH=str(root) + os.pathsep + os.environ['PATH'])
+            env = dict(os.environ, SHIPYARD_ORG_CONFIG_DIR=str(root), MODELS_TOML=str(cfg), REPO_DIR=str(root), TMPDIR=str(root), PATH=str(root) + os.pathsep + os.environ['PATH'])
             env.pop('GITHUB_EVENT_NAME', None)
             env.pop('SHIPYARD_TRUSTED_REF', None)
             script = Path(__file__).resolve().parents[1] / 'agent/run-driver'

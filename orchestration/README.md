@@ -166,10 +166,14 @@ Resolution is repo `.github/shipyard/models.toml` → existing `MODELS_TOML`
 `${XDG_CONFIG_HOME:-~/.config}/shipyard/models.toml`. A missing local path is
 skipped; a configured URL fetch failure is an error, not a cache fallback. URL
 fetches are cached in `RUNNER_TEMP/shipyard-models.toml` for the run; optional
-`MODELS_TOML_TOKEN` supplies a bearer token. A repo file normally replaces the
+`MODELS_TOML_TOKEN` supplies a bearer token. Without an organization models file, a repo file normally replaces the
 runner config. With top-level `inherit_runner = true`, it merges the first runner
 fallback: provider fields merge by name, while repo model tiers and role names
 replace *all* fallback rows with the same identity. Other keys override wholesale.
+When the organization supplies `models.toml`, its settings are layered on the
+runner fallback (unless the org sets `inherit_runner = false`), then the repo
+models are layered over that result using the same provider/tier/role rules.
+`[repo] inherit_org = false` disables both organization layers.
 
 For PR events, `pi-json` and the agent driver load the repo config from trusted
 `origin/main`, not the PR checkout (or use the explicitly configured trusted ref).
@@ -285,6 +289,27 @@ model = "openai/gpt-4o-mini"
 
 
 ## Optional Repo Configuration (`.github/shipyard/config.toml`)
+
+Shipyard can inherit `.github/shipyard/config.toml` and `models.toml` from
+`<owner>/.github` on **main**. With `REPO` set, lane
+callers fetch those files via the Contents API (using GitHub credentials as needed); REST-only scheduling, picking,
+and reconciliation also fetch them from `main`. Set `SHIPYARD_ORG_CONFIG_DIR`
+to a trusted local checkout of the org repository to use it instead. A missing
+org file (404) is ignored; other fetch errors and invalid org TOML fail. Set
+`[repo] inherit_org = false` in the repo config to opt out. `SHIPYARD_CONFIG`
+continues to select the repository layer.
+
+Organization tables are recursively merged with repository tables; repo scalars
+and lists replace org values, except `trusted_bots`, `skip_labels`,
+`strip_label_prefixes`, and `archetypes`, which are ordered unions (org first).
+In particular, `required_checks` is replaced, not unioned. An inherited named
+entry can be disabled with `enabled = false`.
+
+Prompt values may use `org:path/to/file.md` to read a file from the org source
+rather than the consumer checkout. Paths must be relative and cannot traverse
+outside the org checkout; assets are limited to 64 KiB. Inline prompt text and
+ordinary repo-relative prompt paths retain their existing meaning. The `org:`
+asset support currently applies to prompt overlays, not skill bundles.
 
 Repositories can customize prompts, labels, and local proof checks without modifying Shipyard:
 

@@ -14,6 +14,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
+import config
 import gh_tokens
 import prompts
 
@@ -45,10 +46,10 @@ def git(*args):
 def main_config():
     for path in ('.github/shipyard/config.toml', '.github/shipyard.toml', '.shipyard/config.toml'):
         try:
-            return tomllib.loads(git('show', f'main:{path}'))
+            return config.layer_org_config(tomllib.loads(git('show', f'main:{path}')))
         except subprocess.CalledProcessError:
             continue
-    return {}
+    return config.layer_org_config({})
 
 
 def last_sha(issues):
