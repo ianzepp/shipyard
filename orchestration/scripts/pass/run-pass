@@ -251,6 +251,18 @@ def load_pass_config(repo):
     try:
         repo_cfg = tomllib.loads(git_file('.github/shipyard/config.toml'))
     except subprocess.CalledProcessError:
+        probe = subprocess.run(
+            ['git', 'rev-parse', '--verify', '--quiet', 'origin/main'],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        if probe.returncode != 0:
+            raise
+        listed = subprocess.run(
+            ['git', 'ls-tree', '--name-only', 'origin/main', '--', '.github/shipyard/config.toml'],
+            capture_output=True, text=True,
+        )
+        if listed.returncode != 0 or listed.stdout.strip():
+            raise
         repo_cfg = {}
     if os.environ.get('SHIPYARD_ORG_CONFIG_DIR', '').strip():
         return config.layer_org_config(repo_cfg)

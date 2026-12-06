@@ -623,8 +623,11 @@ print(json.dumps({'type':'agent_end','messages':[{'role':'assistant','content':[
             (root / 'prompts/explain.md').write_text('Explain clearly.')
             (root / 'guides').mkdir()
             (root / 'guides/style.md').write_text('Use # line comments.')
+            def absent_cfg(args, **kwargs):
+                return subprocess.CompletedProcess(args, 0, '', '')
             with mock.patch.dict(os.environ, {'REPO': 'o/r', 'SHIPYARD_ORG_CONFIG_DIR': org}, clear=True), \
-                 mock.patch.object(runner, 'git_file', side_effect=subprocess.CalledProcessError(128, 'git')):
+                 mock.patch.object(runner, 'git_file', side_effect=subprocess.CalledProcessError(128, 'git')), \
+                 mock.patch.object(runner.subprocess, 'run', side_effect=absent_cfg):
                 cfg = runner.load_pass_config('o/r')
                 settings = runner.config.pass_config('org:explain', cfg=cfg)
                 self.assertIsNotNone(settings)
@@ -633,10 +636,16 @@ print(json.dumps({'type':'agent_end','messages':[{'role':'assistant','content':[
         payload = base64.b64encode(b'[passes."org:opt"]\nmax_rounds = 3\n').decode()
         with mock.patch.dict(os.environ, {'REPO': 'o/r'}, clear=True), \
              mock.patch.object(runner, 'git_file', side_effect=subprocess.CalledProcessError(128, 'git')), \
+             mock.patch.object(runner.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '', '')), \
              mock.patch.object(runner, 'api', return_value={'content': payload}) as api_call:
             cfg = runner.load_pass_config('o/r')
             self.assertEqual(runner.config.pass_config('org:opt', cfg=cfg)['max_rounds'], 3)
             api_call.assert_called_once_with('repos/o/.github/contents/.github/shipyard/config.toml?ref=main')
+        with mock.patch.dict(os.environ, {'REPO': 'o/r'}, clear=True), \
+             mock.patch.object(runner, 'git_file', side_effect=subprocess.CalledProcessError(128, 'git')), \
+             mock.patch.object(runner.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1, '', '')):
+            with self.assertRaises(subprocess.CalledProcessError):
+                runner.load_pass_config('o/r')
 
 
 if __name__ == '__main__':
