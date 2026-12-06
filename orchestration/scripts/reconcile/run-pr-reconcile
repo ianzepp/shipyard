@@ -148,6 +148,44 @@ class Reconciler:
             'ref': 'main', 'inputs': {'issue': str(issue), 'agent': agent, 'round': str(round_),
                                      'mode': mode, 'branch': branch, 'feedback': feedback[:3000]}})
 
+    def review_after_overrule(self, number, sha, pr_comments):
+        """Rerun with the reconciler's Actions-write token, once per binding verdict."""
+        verdicts = [c.get('body') or '' for c in pr_comments
+                    if self.binding_verdict(c, sha)
+                    and challenges.same_head(challenges.judge_verdict_sha(c.get('body') or ''), sha)]
+        if not verdicts or not re.search(r'<!--\s*judge-outcome:\s*overrule\s*-->', verdicts[-1], re.I):
+            return False
+        prefix = f'<!-- pr-reconcile-review sha:{sha} '
+        markers = [c.get('body') or '' for c in pr_comments if (c.get('body') or '').startswith(prefix)]
+        runs = pages(f'{self.base}/actions/workflows/pr-review.yml/runs?event=pull_request&head_sha={sha}&per_page=100', 'workflow_runs')
+        matching = [r for r in runs if r.get('head_sha') == sha
+                    and any(p.get('number') == number for p in r.get('pull_requests', []))]
+        if markers:
+            match = re.fullmatch(re.escape(prefix) + r'run:(\d+) attempt:(\d+) -->', markers[-1])
+            if not match:
+                return True
+            run = next((r for r in matching if str(r.get('id')) == match.group(1)), None)
+            return not (run and run.get('status') == 'completed'
+                        and int(run.get('run_attempt') or 1) > int(match.group(2)))
+        completed = [r for r in matching if r.get('status') == 'completed']
+        if not completed:
+            print(f'PR {number}: waiting for a completed review to rerun')
+            return True
+        run = max(completed, key=lambda r: r.get('id') or 0)
+        current = api(f'{self.base}/pulls/{number}') or {}
+        if current.get('state') != 'open' or (current.get('head') or {}).get('sha') != sha:
+            return True
+        marker = prefix + f"run:{run['id']} attempt:{run.get('run_attempt') or 1} -->"
+        self.lock_uncertain = True
+        self.lock_state('dispatching', number, marker)
+        try:
+            api(f"{self.base}/actions/runs/{run['id']}/rerun", 'POST')
+            self.post_comment(number, marker)
+        except Exception as exc:
+            raise DispatchUncertainError('review rerun or marker write uncertain') from exc
+        self.lock_uncertain = False
+        return True
+
     def bounce(self, pr, issue, reason):
         api(f'{self.base}/pulls/{pr}', 'PATCH', {'state': 'closed'})
         self.post_comment(issue, '<!-- agent-bounced -->\n' + reason)
@@ -322,6 +360,9 @@ class Reconciler:
             if (dt.datetime.now(dt.timezone.utc) - created).total_seconds() >= 600:
                 api(f'{self.base}/issues/{number}/labels', 'POST', {'labels': ['status:stuck']})
             print(f'PR {number}: ineligible issue')
+            return
+        pr_comments = self.comments(number)
+        if self.review_after_overrule(number, sha, pr_comments):
             return
         if self.active(branch, issue):
             print(f'PR {number}: active run, waiting')

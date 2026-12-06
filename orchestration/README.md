@@ -113,8 +113,10 @@ posts `<!-- agent-challenge pr:<n> sha:<sha> round:<n> -->` on the PR, records
 `run-needs-judge` detects the live open-PR challenge before its closed-PR path, reads
 the issue, diff, review findings, and challenge, and posts a binding
 `<!-- judge-verdict sha:<sha> ... -->` on the PR with an outcome per challenged finding:
-`overrule` re-runs `pr-review`, `uphold` leaves the PR open for the next fix round with
-the verdict in context, and `needs-human` parks the issue. A verdict for a stale or
+`overrule` requests a `pr-review` rerun through the reconciler (which has Actions write
+permission); it waits for the completed rerun before proceeding. `uphold` leaves the
+PR open for the next fix round with the verdict in context, and `needs-human` parks
+the issue. A verdict for a stale or
 mismatched head is never posted. While the issue carries `needs:judge`,
 `run-pr-reconcile` waits instead of dispatching fix rounds or bouncing the PR; a
 challenge outcome does not consume a fix round.

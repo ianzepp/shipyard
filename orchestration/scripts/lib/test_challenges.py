@@ -40,15 +40,26 @@ class ChallengeParsingTest(unittest.TestCase):
         self.assertEqual(challenges.parse_open_challenge_outcome(full, 2), "overrule")
         mixed = full.replace("<!-- judge-finding: 2 OVERRULE REVIEWER -->",
                              "<!-- judge-finding: 2 UPHOLD REVIEWER -->")
-        self.assertEqual(challenges.parse_open_challenge_outcome(mixed, 2), "uphold")
+        self.assertEqual(challenges.parse_open_challenge_outcome(mixed, 2), "needs-human")
         missing = full.replace("<!-- judge-finding: 2 OVERRULE REVIEWER -->\n", "")
-        self.assertEqual(challenges.parse_open_challenge_outcome(missing, 2), "uphold")
+        self.assertEqual(challenges.parse_open_challenge_outcome(missing, 2), "needs-human")
         blocker = full.replace("none -->", "test still missing -->")
-        self.assertEqual(challenges.parse_open_challenge_outcome(blocker, 2), "uphold")
+        self.assertEqual(challenges.parse_open_challenge_outcome(blocker, 2), "needs-human")
         missing_clearance = full.replace("<!-- judge-unchallenged: none -->\n", "")
-        self.assertEqual(challenges.parse_open_challenge_outcome(missing_clearance, 2), "uphold")
+        self.assertEqual(challenges.parse_open_challenge_outcome(missing_clearance, 2), "needs-human")
         self.assertEqual(challenges.parse_open_challenge_outcome("no tag", 1), "needs-human")
 
+    def test_uphold_requires_complete_consistent_rulings(self):
+        mixed = ("<!-- judge-finding: 1 OVERRULE REVIEWER -->\n"
+                 "<!-- judge-finding: 2 UPHOLD REVIEWER -->\n"
+                 "<!-- judge-unchallenged: none -->\n<!-- judge-outcome: uphold -->")
+        self.assertEqual(challenges.parse_open_challenge_outcome(mixed, 2), "uphold")
+        all_overruled = mixed.replace("2 UPHOLD REVIEWER", "2 OVERRULE REVIEWER")
+        self.assertEqual(challenges.parse_open_challenge_outcome(all_overruled, 2), "needs-human")
+        remaining = all_overruled.replace("judge-unchallenged: none", "judge-unchallenged: missing test")
+        self.assertEqual(challenges.parse_open_challenge_outcome(remaining, 2), "uphold")
+        self.assertEqual(challenges.parse_open_challenge_outcome(mixed.replace("2 UPHOLD", "1 UPHOLD"), 2), "needs-human")
+        self.assertEqual(challenges.parse_open_challenge_outcome(mixed + "\n<!-- judge-finding: 3 UPHOLD REVIEWER -->", 2), "needs-human")
 
 if __name__ == "__main__":
     unittest.main()

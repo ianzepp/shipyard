@@ -130,14 +130,18 @@ def parse_open_challenge_outcome(ruling: str, challenged: int) -> str:
     outcome = matches[-1].lower() if matches else "needs-human"
     if outcome not in ("overrule", "uphold", "needs-human"):
         return "needs-human"
-    if outcome != "overrule":
+    if outcome == "needs-human":
         return outcome
-    verdicts = {int(number): verdict.upper() for number, verdict in FINDING_VERDICT.findall(ruling or "")}
-    if challenged < 1 or len(verdicts) < challenged:
-        return "uphold"
-    if any(verdicts.get(index) != "OVERRULE REVIEWER" for index in range(1, challenged + 1)):
-        return "uphold"
+    directives = FINDING_VERDICT.findall(ruling or "")
+    numbers = [int(number) for number, _ in directives]
+    if challenged < 1 or sorted(numbers) != list(range(1, challenged + 1)):
+        return "needs-human"
+    verdicts = {int(number): verdict.upper() for number, verdict in directives}
     unchallenged = UNCHALLENGED.findall(ruling or "")
-    if not unchallenged or unchallenged[-1].strip().lower() != "none":
-        return "uphold"
-    return "overrule"
+    if len(unchallenged) != 1 or not unchallenged[0].strip():
+        return "needs-human"
+    remaining = unchallenged[0].strip().lower() != "none"
+    upheld = any(verdict == "UPHOLD REVIEWER" for verdict in verdicts.values())
+    if outcome == "uphold":
+        return "uphold" if upheld or remaining else "needs-human"
+    return "overrule" if not upheld and not remaining else "needs-human"

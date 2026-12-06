@@ -30,6 +30,7 @@ class ReconcileTest(unittest.TestCase):
         self.statuses = []
         self.runs = []
         self.reviews = []
+        self.review_runs = []
         self.calls = []
         self.locks = {}
         self.commits = {x * 40: {'tree': {'sha': 'tree'}, 'message': 'head'} for x in 'acde'}
@@ -98,6 +99,7 @@ class ReconcileTest(unittest.TestCase):
         elif suffix == '/issues/4/parent': raise RuntimeError('HTTP 404')
         elif suffix.startswith('/issues/4/comments?'): result = [self.issue_comments]
         elif suffix.startswith('/issues/9/comments?'): result = [self.pr_comments]
+        elif suffix.startswith('/actions/workflows/pr-review.yml/runs?'): result = [{'workflow_runs': self.review_runs}]
         elif suffix.startswith('/actions/runs?'): result = [{'workflow_runs': self.runs}]
         elif suffix.startswith('/actions/runs/'): result = {'status': self.run_status}
         elif suffix == '/commits/main': result = {'sha': MAIN}
@@ -561,6 +563,80 @@ class ReconcileTest(unittest.TestCase):
         self.issue['labels'].append({'name': 'policy'})
         runner.Reconciler('org/repo', {'repo': {'gate_label': 'policy'}}, True).reconcile(self.pr)
         self.assertTrue(self.writes('/issues/9/labels'))
+
+    def test_overrule_review_rerun_uses_reconciler_and_waits_for_new_attempt(self):
+        self.pr_comments.append(self.comment(f'<!-- judge-verdict sha:{SHA} -->\n'
+                                             '<!-- judge-outcome: overrule -->'))
+        self.checks[0]['conclusion'] = 'failure'
+        self.review_runs = [{'id': 42, 'head_sha': SHA, 'status': 'completed', 'run_attempt': 1,
+                             'pull_requests': [{'number': 9}]}]
+        self.run_pr()
+        self.assertEqual(len(self.writes('/actions/runs/42/rerun')), 1)
+        self.assertFalse(self.writes('/actions/workflows/agent.yml/dispatches'))
+        self.assertIn(f'<!-- pr-reconcile-review sha:{SHA} run:42 attempt:1 -->', self.pr_comments[-1]['body'])
+        self.run_pr()
+        self.assertEqual(len(self.writes('/actions/runs/42/rerun')), 1)
+        self.assertFalse(self.writes('/actions/workflows/agent.yml/dispatches'))
+        self.review_runs[0].update(status='in_progress', run_attempt=2)
+        self.run_pr()
+        self.assertFalse(self.writes('/actions/workflows/agent.yml/dispatches'))
+        self.review_runs[0]['status'] = 'completed'
+        self.checks[0]['conclusion'] = 'success'
+        self.run_pr()
+        self.assertTrue(self.writes('/pulls/9/merge'))
+
+    def test_overrule_waits_for_matching_completed_review(self):
+        self.pr_comments.append(self.comment(f'<!-- judge-verdict sha:{SHA} -->\n'
+                                             '<!-- judge-outcome: overrule -->'))
+        self.review_runs = [{'id': 42, 'head_sha': SHA, 'status': 'completed',
+                             'pull_requests': [{'number': 8}]}]
+        self.run_pr()
+        self.assertFalse(self.writes('/actions/runs/42/rerun'))
+        self.assertFalse(self.writes('/pulls/9/merge'))
+        self.assertFalse(self.writes('/actions/workflows/agent.yml/dispatches'))
+
+    def test_overrule_rechecks_head_before_rerun(self):
+        self.pr_comments.append(self.comment(f'<!-- judge-verdict sha:{SHA} -->\n'
+                                             '<!-- judge-outcome: overrule -->'))
+        self.review_runs = [{'id': 42, 'head_sha': SHA, 'status': 'completed',
+                             'pull_requests': [{'number': 9}]}]
+        original = runner.api
+        pulls = 0
+        def changed(path, *args, **kwargs):
+            nonlocal pulls
+            if path.endswith('/pulls/9'):
+                pulls += 1
+                if pulls == 2:
+                    pr = copy.deepcopy(self.pr)
+                    pr['head']['sha'] = MAIN
+                    return pr
+            return original(path, *args, **kwargs)
+        with mock.patch.object(runner, 'api', side_effect=changed):
+            self.run_pr()
+        self.assertFalse(self.writes('/actions/runs/42/rerun'))
+
+    def test_rerun_failure_keeps_lock_to_prevent_duplicate_request(self):
+        self.pr_comments.append(self.comment(f'<!-- judge-verdict sha:{SHA} -->\n'
+                                             '<!-- judge-outcome: overrule -->'))
+        self.review_runs = [{'id': 42, 'head_sha': SHA, 'status': 'completed',
+                             'pull_requests': [{'number': 9}]}]
+        original = runner.api
+        def fail(path, *args, **kwargs):
+            if path.endswith('/actions/runs/42/rerun'):
+                raise RuntimeError('timeout')
+            return original(path, *args, **kwargs)
+        with mock.patch.object(runner, 'api', side_effect=fail):
+            with self.assertRaisesRegex(RuntimeError, 'review rerun or marker write uncertain'):
+                self.run_pr()
+        self.assertTrue(self.locks)
+        self.assertFalse(self.writes('/pulls/9/merge'))
+
+    def test_untrusted_overrule_does_not_request_review(self):
+        self.pr_comments.append(self.comment(f'<!-- judge-verdict sha:{SHA} -->\n'
+                                             '<!-- judge-outcome: overrule -->', 'bad'))
+        self.run_pr()
+        self.assertTrue(self.writes('/pulls/9/merge'))
+        self.assertFalse(self.writes('/actions/runs/42/rerun'))
 
     def test_needs_judge_pauses_dispatch_and_bounce(self):
         self.issue['labels'] = [{'name': 'status:pick'}, {'name': 'needs:judge'}]

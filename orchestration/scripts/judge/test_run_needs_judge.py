@@ -122,16 +122,15 @@ class OpenChallengeTest(unittest.TestCase):
         calls = []
         with mock.patch.object(runner, "gh", side_effect=lambda *a: calls.append(a)), \
              mock.patch.object(runner, "clear_label") as clear, \
-             mock.patch.object(runner, "trigger_pr_review") as retrigger, \
              mock.patch.object(runner, "apply_labels") as apply:
             applied = runner.route_open_challenge("overrule", 9, HEAD, "shipyard/issue-4", body, "main")
         self.assertEqual(applied, "overrule")
         clear.assert_called_once()
         apply.assert_not_called()
-        retrigger.assert_called_once_with(9, "shipyard/issue-4", HEAD)
         posted = [a for a in calls if a[1].endswith("/issues/9/comments")]
         self.assertTrue(posted)
         self.assertIn(f"<!-- judge-verdict sha:{HEAD} pr:9 issue:4 -->", posted[0][-1])
+        self.assertIn("reconciler will request a fresh pr-review", str(calls))
 
     def test_uphold_leaves_pr_open_and_needs_human_parks(self):
         for tag, expected in (("uphold", "uphold"), ("needs-human", "needs-human")):
@@ -139,10 +138,8 @@ class OpenChallengeTest(unittest.TestCase):
                 calls = []
                 with mock.patch.object(runner, "gh", side_effect=lambda *a: calls.append(a)), \
                      mock.patch.object(runner, "clear_label") as clear, \
-                     mock.patch.object(runner, "trigger_pr_review") as retrigger, \
                      mock.patch.object(runner, "apply_labels", return_value="needs-human") as apply:
                     self.assertEqual(runner.route_open_challenge(tag, 9, HEAD, "b", "ruling", "main"), expected)
-                retrigger.assert_not_called()
                 self.assertFalse(any(a[1].endswith("/pulls/9") for a in calls))
                 if tag == "needs-human":
                     apply.assert_called_once_with("needs-human")
@@ -162,40 +159,32 @@ class OpenChallengeTest(unittest.TestCase):
                 park.assert_called_once_with("needs-human")
                 self.assertNotIn("judge-verdict", str(gh.call_args_list))
 
-    def test_retrigger_reruns_completed_pull_request_workflow_not_close(self):
-        pr = {"state": "open", "head": {"sha": HEAD}}
-        runs = {"workflow_runs": [{"id": 42, "head_sha": HEAD, "status": "completed",
-                                   "pull_requests": [{"number": 9}]}]}
-        with mock.patch.object(runner, "gh_json", side_effect=[pr, runs]), \
-             mock.patch.object(runner, "gh") as gh:
-            runner.trigger_pr_review(9, "branch", HEAD)
-        gh.assert_called_once_with("api", "-X", "POST", "repos/org/repo/actions/runs/42/rerun")
+    def test_invalid_uphold_is_never_published_as_binding(self):
+        for ruling in (
+            "<!-- judge-finding: 1 OVERRULE REVIEWER -->\n<!-- judge-unchallenged: none -->\n<!-- judge-outcome: uphold -->",
+            "<!-- judge-outcome: uphold -->",
+            "<!-- judge-finding: 1 UPHOLD REVIEWER -->\n<!-- judge-finding: 1 OVERRULE REVIEWER -->\n<!-- judge-unchallenged: none -->\n<!-- judge-outcome: uphold -->",
+        ):
+            with self.subTest(ruling=ruling), mock.patch.object(runner, "gh") as gh, \
+                 mock.patch.object(runner, "apply_labels") as park, \
+                 mock.patch.object(runner, "route_open_challenge") as route:
+                self.assertEqual(runner.publish_open_ruling(9, HEAD, "b", ruling, "main", 1), "needs-human")
+                route.assert_not_called()
+                park.assert_called_once_with("needs-human")
+                self.assertNotIn("judge-verdict", str(gh.call_args_list))
 
-    def test_retrigger_waits_for_review_and_rechecks_head(self):
-        pr = {"state": "open", "head": {"sha": HEAD}}
-        runs = {"workflow_runs": [{"id": 42, "head_sha": HEAD, "status": "completed",
-                                   "pull_requests": [{"number": 9}]}]}
-        with mock.patch.object(runner, "gh_json", side_effect=[pr, {"workflow_runs": []}, pr, runs]), \
-             mock.patch.object(runner.time, "sleep") as sleep, mock.patch.object(runner, "gh") as gh:
-            runner.trigger_pr_review(9, "branch", HEAD)
-        sleep.assert_called_once_with(10)
-        gh.assert_called_once()
-        with mock.patch.object(runner, "gh_json", side_effect=[pr, {"workflow_runs": []},
-                               {"state": "open", "head": {"sha": "b" * 40}}]), \
-             mock.patch.object(runner.time, "sleep"), mock.patch.object(runner, "gh") as gh:
-            with self.assertRaisesRegex(RuntimeError, "head changed"):
-                runner.trigger_pr_review(9, "branch", HEAD)
-        gh.assert_not_called()
+    def test_valid_uphold_routes_binding_verdict(self):
+        ruling = ("<!-- judge-finding: 1 UPHOLD REVIEWER -->\n"
+                  "<!-- judge-unchallenged: none -->\n<!-- judge-outcome: uphold -->")
+        with mock.patch.object(runner, "route_open_challenge", return_value="uphold") as route:
+            self.assertEqual(runner.publish_open_ruling(9, HEAD, "b", ruling, "main", 1), "uphold")
+            route.assert_called_once()
 
-    def test_retrigger_failure_parks_without_closing(self):
-        with mock.patch.object(runner, "gh") as gh, \
-             mock.patch.object(runner, "trigger_pr_review", side_effect=RuntimeError("no run")), \
-             mock.patch.object(runner, "apply_labels") as park, \
-             mock.patch.object(runner, "clear_label") as clear:
-            self.assertEqual(runner.route_open_challenge("overrule", 9, HEAD, "b", "ruling", "main"), "needs-human")
-        park.assert_called_once_with("needs-human")
-        clear.assert_not_called()
-        self.assertNotIn("state=closed", str(gh.call_args_list))
+    def test_needs_human_does_not_publish_raw_directives(self):
+        ruling = "<!-- judge-finding: 1 OVERRULE REVIEWER -->\n<!-- judge-outcome: needs-human -->"
+        with mock.patch.object(runner, "route_open_challenge", return_value="needs-human") as route:
+            self.assertEqual(runner.publish_open_ruling(9, HEAD, "b", ruling, "main", 1), "needs-human")
+            self.assertNotIn("OVERRULE REVIEWER", route.call_args.args[4])
 
     def test_closed_failed_pr_outcome_parsing_is_unchanged(self):
         self.assertEqual(runner.parse_judge_outcome("<!-- judge-outcome: ready -->"), "ready")

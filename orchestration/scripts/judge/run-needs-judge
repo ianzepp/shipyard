@@ -15,7 +15,6 @@ import re
 import subprocess
 import sys
 import tempfile
-import time
 import tomllib
 from pathlib import Path
 from urllib.parse import quote
@@ -199,23 +198,6 @@ def find_open_challenge(is_public: bool):
     return None, None, None, stale
 
 
-def trigger_pr_review(pr_num: int, branch: str, expected_sha: str) -> None:
-    """Rerun the existing pull_request workflow, preserving its event and open PR."""
-    for attempt in range(30):
-        pr = gh_json("api", f"repos/{REPO}/pulls/{pr_num}") or {}
-        if not open_head_matches(pr, expected_sha):
-            raise RuntimeError("PR head changed before review retrigger")
-        runs = gh_json("api", f"repos/{REPO}/actions/workflows/pr-review.yml/runs?event=pull_request&head_sha={expected_sha}&per_page=100") or {}
-        for run in runs.get("workflow_runs", []):
-            if (run.get("head_sha") == expected_sha and run.get("status") == "completed"
-                    and any(p.get("number") == pr_num for p in run.get("pull_requests", []))):
-                gh("api", "-X", "POST", f"repos/{REPO}/actions/runs/{run['id']}/rerun")
-                return
-        if attempt < 29:
-            time.sleep(10)
-    raise RuntimeError(f"no completed pr-review run for PR #{pr_num} at {expected_sha}")
-
-
 def open_head_matches(pr: dict, expected_sha: str) -> bool:
     """A verdict may only bind the exact open head it adjudicated."""
     if (pr or {}).get("state") != "open":
@@ -235,21 +217,12 @@ def route_open_challenge(tag: str, pr_num: int, pr_sha: str, pr_branch: str,
         f"{ruling}\n"
     )
     gh("api", f"repos/{REPO}/issues/{pr_num}/comments", "-f", f"body={body}")
-    if tag == "overrule":
-        try:
-            trigger_pr_review(pr_num, pr_branch, pr_sha)
-        except RuntimeError as exc:
-            print(f"needs-judge: review retrigger failed: {exc}")
-            apply_labels("needs-human")
-            gh("api", f"repos/{REPO}/issues/{ISSUE}/comments", "-f",
-               "body=Judge overruled the challenge, but review could not be retriggered; operator action required.")
-            return "needs-human"
     if tag == "needs-human":
         applied = apply_labels("needs-human")
     else:
         clear_label()
         applied = tag
-    action = ("A fresh pr-review was requested." if tag == "overrule"
+    action = ("The reconciler will request a fresh pr-review." if tag == "overrule"
               else "The next fix round follows the binding verdict." if tag == "uphold"
               else "Routed to a human operator.")
     summary_body = (
@@ -268,7 +241,12 @@ def publish_open_ruling(pr_num: int, pr_sha: str, pr_branch: str, ruling: str,
                         sha_main: str, finding_count: int) -> str:
     outcome = challenges.parse_open_challenge_outcome(ruling, finding_count)
     declared = challenges.OUTCOME.findall(ruling)
-    if len(declared) != 1 or declared[0].lower() != outcome:
+    if len(declared) == 1 and declared[0].lower() == "needs-human":
+        # Do not carry potentially contradictory directives into a binding comment.
+        return route_open_challenge("needs-human", pr_num, pr_sha, pr_branch,
+                                    "Human adjudication required; no finding is ruled on.\n"
+                                    "<!-- judge-outcome: needs-human -->", sha_main)
+    if len(ruling) > 60000 or outcome == "needs-human" or len(declared) != 1 or declared[0].lower() != outcome:
         # Never publish contradictory raw directives as a binding verdict.
         apply_labels("needs-human")
         gh("api", f"repos/{REPO}/issues/{ISSUE}/comments", "-f",
@@ -443,7 +421,7 @@ Write a terse verdict with:
 
 End on the final line with EXACTLY ONE tag:
 - `<!-- judge-outcome: overrule -->` — every challenged finding is overruled and no unchallenged blocker remains.
-- `<!-- judge-outcome: uphold -->` — at least one challenged finding is upheld, or an unchallenged blocker remains.
+- `<!-- judge-outcome: uphold -->` — at least one challenged finding is upheld, or an unchallenged blocker remains. For remaining blockers use `<!-- judge-unchallenged: brief description -->`.
 - `<!-- judge-outcome: needs-human -->` — an irreducible product/language/policy tradeoff only a human can decide.
 """
             if open_challenge else
