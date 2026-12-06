@@ -280,6 +280,9 @@ class Reconciler:
                 raise
             linked = {}
         names = labels(linked)
+        if 'needs:judge' in names:
+            print(f'PR {number}: judge adjudication pending, waiting')
+            return
         ineligible = (linked.get('state') != 'open' or linked.get('assignees') or 'status:pick' not in names
                       or bool(names & {'status:parked', 'needs:human'})
                       or bool(self.gate and self.gate in names and self.ruled not in names))
@@ -295,6 +298,10 @@ class Reconciler:
         issue_comments = self.comments(issue)
         outcome_bodies = [c.get('body') or '' for c in issue_comments
                           if re.search(r'<!--\s*agent-outcome:', c.get('body') or '')]
+        # A challenge is an escalation to the Judge, not a spent fix round. It must not advance
+        # the count, or a successful overrule would look like a premature round-limit bounce.
+        outcome_bodies = [body for body in outcome_bodies
+                          if not re.search(r'<!--\s*agent-outcome:\s*challenge\b', body)]
         # Merge recovery also posts an outcome, but retains its current round.
         numbered = [int(m.group(1)) for body in outcome_bodies
                     if (m := re.search(r'\bround\s+(\d+)\s*/\s*\d+', body))]
@@ -353,6 +360,10 @@ class Reconciler:
             if blocking:
                 latest = max(blocking, key=lambda r: (r.get('submitted_at') or '', r.get('id') or 0))
                 feedback += '\nReview: ' + (latest.get('body') or '')[:2000]
+        verdicts = [c.get('body') or '' for c in pr_comments
+                    if (c.get('body') or '').strip().startswith('<!-- judge-verdict')]
+        if verdicts:
+            feedback += '\nJudge verdict (binding):\n' + verdicts[-1][:2500]
         self.marked_dispatch(issue, f'<!-- pr-reconcile-dispatch sha:{sha} round:{next_round} -->',
                              issue, branch, 't1' if next_round == 2 else 't0', next_round, 'fix', feedback)
 

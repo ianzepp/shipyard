@@ -95,6 +95,30 @@ cross-org. When a repository is cut over to event-driven reconciliation, set
 `reconciler = false` for it in the hub `repos.toml` so the 90s polling loop stops
 duplicating merges and fix dispatches.
 
+## PR review challenge mode
+
+On a fix round (round 2 or later), an implementing agent may challenge a blocking
+`pr-review` finding it can show is out of scope, contradicts an established repository
+convention, or is factually wrong. Genuine bugs, spec gaps, and security findings are
+still fixed normally. The agent writes `.shipyard-challenge.json` (or
+`.challenge-review`) with each finding, its evidence, and a basis; the file is never
+committed.
+
+`run-agent` accepts a challenge only on an open managed pull request that has blocking
+`pr-review` findings and no prior binding `<!-- judge-verdict -->` (at most one challenge
+per PR). It removes the file, commits and pushes any fixes for unchallenged findings,
+posts `<!-- agent-challenge pr:<n> sha:<sha> round:<n> -->` on the PR, records
+`<!-- agent-outcome: challenge run:<id> -->` on the issue, and applies `needs:judge`.
+
+`run-needs-judge` detects the live open-PR challenge before its closed-PR path, reads
+the issue, diff, review findings, and challenge, and posts a binding
+`<!-- judge-verdict sha:<sha> ... -->` on the PR with an outcome per challenged finding:
+`overrule` re-runs `pr-review`, `uphold` leaves the PR open for the next fix round with
+the verdict in context, and `needs-human` parks the issue. A verdict for a stale or
+mismatched head is never posted. While the issue carries `needs:judge`,
+`run-pr-reconcile` waits instead of dispatching fix rounds or bouncing the PR; a
+challenge outcome does not consume a fix round.
+
 ## GitHub App Setup & Authentication
 
 Every event-chaining workflow resolves credentials automatically in priority order:

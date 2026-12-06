@@ -275,6 +275,21 @@ $3}"
   exit 1
 }
 
+# Post a validated challenge on the open pull request, label the issue for the Judge, and end
+# the round as a Judge escalation rather than a failed fix or a no-change outcome.
+post_challenge() {  # $1 = the PR head SHA the challenge adjudicates
+  local sha=$1 body
+  body=$(printf '<!-- agent-challenge pr:%s sha:%s round:%s -->\n\n%s' \
+    "$CHALLENGE_PR" "$sha" "$ROUND" "$(cat "$CHALLENGE_MARKDOWN")")
+  "$SHIPYARD_CLI" api "repos/$REPO/issues/$CHALLENGE_PR/comments" -f body="$body" >/dev/null \
+    || fail "post the challenge on pull request #$CHALLENGE_PR"
+  "$SHIPYARD_CLI" api "repos/$REPO/issues/$ISSUE/labels" -f 'labels[]=needs:judge' >/dev/null \
+    || fail "apply needs:judge on #$ISSUE"
+  OUTCOME=challenge
+  status "challenge filed; the Judge decides" "**Challenge filed on pull request #$CHALLENGE_PR** against blocking findings the agent believes are out of scope, contrary to repository conventions, or factually wrong. The Judge adjudicates each challenged finding; the pull request stays open."
+  say "challenge posted on PR #$CHALLENGE_PR; needs:judge applied"
+}
+
 # Paths a job commits only when its issue names them. The pipeline itself (.github/) and receipts
 # (measurements belong to their timing venue; an agent's run writes its own machine's paths into
 # them) reached pull requests as strays: a receipt from a test run, and pipeline files a
@@ -492,6 +507,7 @@ $( [ -n "$BUNDLED_BRIEF" ] && printf '%s\n\n' "$BUNDLED_BRIEF" )
 ${RULED_NOTE}$( [ -n "$WIP_FROM" ] && printf '## An earlier run was cut off\n\nThe uncommitted changes in this checkout (`git status`, `git diff`) are an earlier run'"'"'s unfinished work on this issue. Read them first and carry on from them; do not start over or explore again.\n\n' )
 $( [ -n "$FEEDBACK" ] && [ "$MODE" != part ] && printf '## Round %s: the last round came back with this. Fix it\n\nThis branch already carries the earlier rounds'"'"' work: keep it and fix only what is below.\n\n%s\n\n' "$ROUND" "$FEEDBACK" )
 $( [ -n "$FEEDBACK" ] && [ "$MODE" = part ] && printf '## Earlier progress on this issue\n\nEarlier pull requests, already merged into main, did part of this issue. Their account of its "done when" items is below. Do only what is still open; do not redo or rework what is met. Finish **all** remaining in-lane items in this PR so the issue can close (`Fixes`), rather than peeling off another small slice.\n\n%s\n\n' "$FEEDBACK" )
+$( [ "${ROUND:-1}" -ge 2 ] && [ "$MODE" != merge ] && printf '## Challenging a pr-review finding (fix rounds only)\n\nGenuine bugs, spec gaps, and security issues must still be fixed normally. If a blocking `pr-review` finding is demonstrably out of scope of the issue, contradicts established repository conventions/context, or is factually wrong, you may formally challenge it instead of complying. Fix every unchallenged blocking finding in the same commit.\n\nWrite a challenge file at `.shipyard-challenge.json` (never committed) with this shape:\n\n```json\n{"findings": [{"finding": "the reviewer finding in your words", "evidence": "issue quote, repository path:line, or established pattern", "basis": "out of scope"}]}\n```\n\nThe job removes the file before committing. A challenge is accepted only on round 2 or later, on an open pull request with blocking `pr-review` findings and no prior `<!-- judge-verdict -->`; there is at most one challenge per pull request. A challenge with no concrete evidence is ignored.\n\n' )
 EOF
 AGENT_ADDENDUM=$(python3 - "$RUNNER_TEMP/lib" "$WORK" "$RUNNER_TEMP/archetypes" <<'INNER_PY'
 import sys
@@ -647,6 +663,28 @@ fi
 rebase_in_progress && fail "the agent left a rebase in progress (the job owns the branch's history)"
 rejoin_history || fail "join the rebased branch back to its tip"
 
+# Fix-round challenge: an agent may dispute a blocking pr-review finding that is clearly out of
+# scope, contrary to repository convention, or factually wrong. The job, not the agent, decides
+# eligibility and posts the trusted marker on the open pull request.
+CHALLENGE_ELIGIBLE=""; CHALLENGE_PR=""; CHALLENGE_SHA=""; CHALLENGE_MARKDOWN=""
+if [ "${ROUND:-1}" -ge 2 ] && [ "$MODE" != merge ]; then
+  for f in .shipyard-challenge.json .challenge-review; do
+    [ -f "$f" ] || continue
+    CHALLENGE_MARKDOWN=$RUNNER_TEMP/challenge-$ISSUE.md
+    CHALLENGE_OUT=$(python3 "$HERE/review-challenge" check --repo "$REPO" --issue "$ISSUE" --round "$ROUND"       --branch "$BRANCH" --file "$f" --markdown-out "$CHALLENGE_MARKDOWN" 2>"$RUNNER_TEMP/challenge.err") || CHALLENGE_OUT=""
+    if [ -n "$CHALLENGE_OUT" ]; then
+      CHALLENGE_ELIGIBLE=$(printf '%s' "$CHALLENGE_OUT" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("1" if d.get("eligible") else "")' 2>/dev/null)
+      CHALLENGE_PR=$(printf '%s' "$CHALLENGE_OUT" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("pr") or "")' 2>/dev/null)
+      CHALLENGE_SHA=$(printf '%s' "$CHALLENGE_OUT" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("sha") or "")' 2>/dev/null)
+      [ -n "$CHALLENGE_ELIGIBLE" ] || say "challenge not accepted: $(printf '%s' "$CHALLENGE_OUT" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("reason",""))' 2>/dev/null)"
+    else
+      say "challenge lookup failed: $(tail -c 300 "$RUNNER_TEMP/challenge.err" 2>/dev/null)"
+    fi
+    break
+  done
+  rm -f .shipyard-challenge.json .challenge-review
+fi
+
 # An implementer that finished cleanly and changed nothing NEVER auto-closes the issue directly:
 # zero-change runs always emit `no-change-open` so `status:reject` (CTO review) verifies on main
 # whether the work is genuinely already complete, blocked on an unexecutable lane check, or a
@@ -671,6 +709,13 @@ git add -A -- . ':!.commit-message' ':!.done-when' ':!.pr-notes.md' 2>/dev/null
 if [ "$MODE" = merge ] && MARKERS=$(git diff --cached --check HEAD 2>/dev/null | grep 'conflict marker'); then
   git reset -q -- .
   end_round "the merge round left conflict markers: $(printf '%s\n' "$MARKERS" | head -3 | tr '\n' ' ')" merge-incomplete
+fi
+# A challenge with no new fixes still escalates: it must not fall into no-change-open or wait for a
+# commit message the agent has no reason to write. The PR keeps the head its challenge names.
+if [ -n "${CHALLENGE_ELIGIBLE:-}" ] && git diff --cached --quiet; then
+  git reset -q -- .
+  post_challenge "$CHALLENGE_SHA"
+  exit 0
 fi
 # It also needs the agent's reply: a run with none (a cut stream, a provider error after which
 # the harness still exits 0) is a failure, never a finished inspection.
@@ -887,6 +932,10 @@ else
     say "could not update the pull request's description; retrying"
   done
   [ $patched = 1 ] || fail "update the pull request's description (three attempts)"
+fi
+if [ -n "$CHALLENGE_ELIGIBLE" ]; then
+  post_challenge "$(git rev-parse HEAD)"
+  exit 0
 fi
 if [ "${DISPATCH_CI:-0}" = 1 ]; then
   if [ -f .github/workflows/studio-ci.yml ]; then

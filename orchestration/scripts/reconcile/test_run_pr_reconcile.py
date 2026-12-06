@@ -507,6 +507,46 @@ class ReconcileTest(unittest.TestCase):
         runner.Reconciler('org/repo', {'repo': {'gate_label': 'policy'}}, True).reconcile(self.pr)
         self.assertTrue(self.writes('/issues/9/labels'))
 
+    def test_needs_judge_pauses_dispatch_and_bounce(self):
+        self.issue['labels'] = [{'name': 'status:pick'}, {'name': 'needs:judge'}]
+        self.checks[0]['conclusion'] = 'failure'
+        self.reviews = [{'state': 'CHANGES_REQUESTED', 'body': 'Fix the test', 'user': {'login': 'writer'}}]
+        self.run_pr()
+        self.assertFalse(self.writes('/actions/workflows/agent.yml/dispatches'))
+        self.assertFalse(self.writes('/pulls/9'))
+        self.assertFalse(self.writes('/issues/4/labels'))
+        self.pr['mergeable_state'] = 'dirty'
+        self.run_pr()
+        self.assertFalse(self.writes('/actions/workflows/agent.yml/dispatches'))
+        self.assertFalse(self.writes('/pulls/9'))
+        self.issue['labels'] = [{'name': 'status:pick'}]
+        self.checks[0]['conclusion'] = 'failure'
+        self.run_pr()
+        self.assertEqual(len(self.writes('/actions/workflows/agent.yml/dispatches')), 1)
+
+    def test_challenge_outcome_does_not_consume_a_fix_round(self):
+        self.checks[0]['conclusion'] = 'failure'
+        self.issue_comments = [
+            self.comment('<!-- agent-outcome: pr run:1 -->\n**Agent: done** · round 1/3'),
+            self.comment('<!-- agent-outcome: challenge run:2 -->\n**Agent: challenge filed** · round 99/3'),
+        ]
+        self.reviews = [{'state': 'COMMENTED', 'body': '**PR review: 1 blocking** — repair it',
+                         'user': {'login': 'writer'}}]
+        self.run_pr()
+        inputs = self.writes('/actions/workflows/agent.yml/dispatches')[0][1]['inputs']
+        self.assertEqual(inputs['round'], '2')
+        self.assertEqual(inputs['agent'], 't1')
+
+    def test_uphold_verdict_is_included_in_the_next_fix_round_feedback(self):
+        self.checks[0]['conclusion'] = 'failure'
+        self.reviews = [{'state': 'CHANGES_REQUESTED', 'body': 'Fix the test', 'user': {'login': 'writer'}}]
+        self.pr_comments = [self.comment('<!-- judge-verdict sha:' + SHA + ' pr:9 issue:4 -->\n'
+                                         '**UPHOLD REVIEWER** repair the real defect')]
+        self.run_pr()
+        feedback = self.writes('/actions/workflows/agent.yml/dispatches')[0][1]['inputs']['feedback']
+        self.assertIn('Judge verdict (binding):', feedback)
+        self.assertIn('UPHOLD REVIEWER', feedback)
+
 
 if __name__ == '__main__':
     unittest.main()
