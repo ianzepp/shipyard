@@ -108,6 +108,7 @@ def render_callers(
     include_cso: bool = False,
     include_pr_reconcile: bool = False,
     include_status_pick: bool = False,
+    include_pass: bool = False,
     explicit_secrets: bool = False,
 ) -> dict[str, str]:
     # Validate JSON array early.
@@ -640,6 +641,37 @@ jobs:
       runs_on: '{ro}'
       shipyard_ref: {ref}
 """
+    if include_pass:
+        files["pass.yml"] = f"""name: Pass
+
+on:
+  issues:
+    types: [labeled, closed]
+  workflow_dispatch:
+    inputs:
+      issue:
+        required: true
+        type: string
+      label:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+
+jobs:
+  pass:
+    uses: {SHIPYARD_REPO}/.github/workflows/shipyard-pass.yml@{ref}
+    secrets: inherit
+    with:
+      issue: ${{{{ github.event_name == 'issues' && format('{{0}}', github.event.issue.number) || inputs.issue }}}}
+      label: ${{{{ github.event_name == 'issues' && github.event.label.name || inputs.label || '' }}}}
+      event_action: ${{{{ github.event.action || '' }}}}
+      runs_on: '{ro}'
+      shipyard_ref: {ref}
+"""
     return {name: add_secret_guidance(name, content, explicit_secrets=explicit_secrets) for name, content in files.items()}
 
 
@@ -722,6 +754,7 @@ def main() -> int:
     ap.add_argument("--include-cso", action="store_true", help="Also scaffold needs-cso.yml")
     ap.add_argument("--include-audit", action="store_true", help="Also scaffold pr-audit.yml")
     ap.add_argument("--include-pr-reconcile", action="store_true", help="Also scaffold pr-reconcile.yml for event-driven PR reconciliation")
+    ap.add_argument("--include-pass", action="store_true", help="Also scaffold pass.yml")
     ap.add_argument("--include-status-pick", action="store_true", help="Also scaffold status-pick.yml")
     ap.add_argument("--explicit-secrets", action="store_true", help="Pass APP_ID/APP_PRIVATE_KEY explicitly instead of `secrets: inherit` (auto-enabled for cross-org repos)")
     ap.add_argument("--dry-run", action="store_true", help="Print actions without mutating GitHub or disk")
@@ -751,6 +784,7 @@ def main() -> int:
             include_cso=args.include_cso,
             include_pr_reconcile=args.include_pr_reconcile,
             include_status_pick=args.include_status_pick,
+            include_pass=args.include_pass,
             explicit_secrets=explicit,
         )
         write_workflows(args.workflows, files, dry=args.dry_run)

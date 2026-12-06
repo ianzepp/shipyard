@@ -128,7 +128,102 @@ def managed(pr, repo):
     return int(match.group(1)) if match else None
 
 
+def sweep_passes(repo, dry, cfg):
+    """Dispatch at most one due pass; the next tick observes its active run."""
+    pass_labels = config.pass_labels(cfg=cfg)
+    if not pass_labels or not exists(repo, 'pass.yml'):
+        return
+    # Only repository-declared passes on main are runnable by run-pass. An
+    # inherited or local scheduler configuration alone cannot authorize one.
+    content = api(f'repos/{repo}/contents/.github/shipyard/config.toml?ref=main', missing=True)
+    if content is None:
+        return
+    if content.get('type', 'file') != 'file' or content.get('encoding', 'base64') != 'base64':
+        raise ValueError('invalid repository configuration content')
+    data = base64.b64decode(''.join(content['content'].split()), validate=True)
+    if len(data) > config.ORG_ASSET_MAX_BYTES:
+        raise ValueError('repository configuration too large')
+    repo_cfg = tomllib.loads(data.decode('utf-8'))
+    pass_labels &= config.pass_labels(cfg=repo_cfg)
+    if not pass_labels:
+        return
+    if any(r['status'] in ACTIVE for r in workflow_runs(repo, 'pass.yml')):
+        return
+    base = f'repos/{repo}'
+    bots = config.trusted_bots(cfg=cfg)
+    private = api(base).get('private', False)
+    trust = {}
+
+    def trusted(login):
+        if not login:
+            return False
+        if login in bots:
+            return True
+        if login not in trust:
+            permission = api(f'{base}/collaborators/{quote(login, safe="")}/permission', missing=True) or {}
+            trust[login] = permission.get('permission') in ('write', 'maintain', 'admin')
+        return trust[login]
+
+    for label in sorted(pass_labels):
+        if any(ord(c) < 32 or ord(c) == 127 or c in '<>' for c in label):
+            raise ValueError('unsafe pass label')
+        issues = pages(f'{base}/issues?state=open&labels={quote(label, safe="")}&per_page=100')
+        for candidate in issues:
+            try:
+                if 'pull_request' in candidate or label not in labels(candidate):
+                    continue
+                number = candidate['number']
+                issue = api(f'{base}/issues/{number}')
+                summary = issue.get('issue_dependencies_summary')
+                if (issue.get('state') != 'open' or 'pull_request' in issue or label not in labels(issue)
+                        or labels(issue) & {'needs:human', 'needs-human'}
+                        or not isinstance(summary, dict) or type(summary.get('blocked_by')) is not int
+                        or summary['blocked_by'] != 0):
+                    continue
+                # A privileged dispatch must not turn an untrusted public label into
+                # an authorized pass. Match resolve-pass's closed-event trust gate.
+                if not private:
+                    if not trusted((issue.get('user') or {}).get('login')):
+                        continue
+                    timeline = pages(f'{base}/issues/{number}/timeline?per_page=100')
+                    events = [e for e in timeline if e.get('event') in ('labeled', 'unlabeled')
+                              and (e.get('label') or {}).get('name') == label]
+                    if (not events or events[-1].get('event') != 'labeled'
+                            or not trusted((events[-1].get('actor') or {}).get('login'))):
+                        continue
+                comments = pages(f'{base}/issues/{number}/comments?per_page=100')
+                pattern = re.compile(r'<!-- shipyard-pass:' + re.escape(label) + r' (done|round:(0|[1-9][0-9]*)) -->')
+                markers = []
+                for comment in comments:
+                    body = comment.get('body') or ''
+                    matches = list(pattern.finditer(body))
+                    if matches and trusted((comment.get('user') or {}).get('login')):
+                        markers.extend((m.group(1), body) for m in matches)
+                if any(marker == 'done' for marker, _ in markers):
+                    continue
+                rounds = [(int(marker[6:]), body) for marker, body in markers if marker.startswith('round:')]
+                if rounds:
+                    _, body = rounds[-1]
+                    numbers = {int(n) for n in re.findall(r'(?m)^- \[[ xX]\] #([0-9]+)(?:\s|$)', body)}
+                    if not numbers:
+                        continue
+                    subs = pages(f'{base}/issues/{number}/sub_issues?per_page=100')
+                    closed = {sub.get('number') for sub in subs if sub.get('state') == 'closed'
+                              and (not sub.get('repository_url') or sub['repository_url'].lower().endswith('/' + base.lower()))}
+                    if not numbers <= closed:
+                        continue
+                dispatch(repo, 'pass.yml', {'issue': str(number), 'label': label}, dry)
+                return
+            except (APIError, ValueError, KeyError, TypeError) as exc:
+                print(f'{repo}: pass issue #{candidate.get("number")}: {exc}', file=sys.stderr)
+
+
 def sweep(repo, dry, *, implement=True, cfg=None):
+    if cfg is not None:
+        try:
+            sweep_passes(repo, dry, cfg)
+        except (APIError, ValueError, KeyError, TypeError) as exc:
+            print(f'{repo}: pass sweep: {exc}', file=sys.stderr)
     prs = pages(f'repos/{repo}/pulls?state=open&per_page=100')
     issues = pages(f'repos/{repo}/issues?state=open&labels=status%3Aclaimed%2Cstatus%3Apick&per_page=100')
     managed_prs = [(p, managed(p, repo)) for p in prs]
@@ -247,8 +342,9 @@ def main():
                 except ValueError as exc:
                     print(f'{repo}: {exc}', file=sys.stderr)
                     failed = True
+                    cfg = None
             try:
-                sweep(repo, args.dry_run, implement=implement and repo_implement)
+                sweep(repo, args.dry_run, implement=implement and repo_implement, cfg=cfg)
             except (APIError, ValueError, KeyError, TypeError) as exc:
                 print(f'{repo}: {exc}', file=sys.stderr)
                 failed = True

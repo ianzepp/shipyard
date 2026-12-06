@@ -431,6 +431,43 @@ closes (filling the freed slot). It claims up to `[repo].max_concurrent_prs` by
 adding `agent:<default_tier>` and `status:claimed`, so no separate hub polling
 loop is required for a standalone repository.
 
+## Declarative passes
+
+Configure an enabled pass per label in `.github/shipyard/config.toml` on `main`:
+
+```toml
+[passes."pass:quality"]
+enabled = true                           # default true
+role = "auditor"                         # model role
+# prompt = ".github/shipyard/prompts/quality.md" # default none; path, org: path, or inline text
+skills = []                              # repo-relative or org: paths
+child_labels = ["status:ready", "status:auto"]
+# default_priority = "priority:p2"       # default unset (prompt falls back to priority:p2)
+max_children = 10
+max_rounds = 2
+verify_commands = []                     # shell commands run during verification
+on_complete_labels = []
+```
+
+The example values are defaults. Enabled pass labels are automatically added to
+`skip_labels`, preventing ordinary automatic issue work on the pass parent.
+Apply the configured label to an open parent: the audit may create scoped child
+issues, attach them as `sub_issues`, and make the parent `blocked_by` those
+children. Closing the last child wakes a verification pass; verification may
+complete and close the parent, create another bounded round, or request human
+review. A completed pass removes its trigger label and applies
+`on_complete_labels`. Prompts and skills are read from trusted `main` or
+configured organization assets; verification commands execute as shell code, so
+only trusted maintainers should edit configuration. Public repository issue and
+label triggers must be trusted.
+
+Generate the optional caller with `orchestration/bootstrap <owner>/<repo>
+--workflows .github/workflows --include-pass` (add `--ref` to pin the reusable
+workflow). It listens for labeled/closed issues and manual `issue`/`label`
+dispatches. **Availability:** this revision has the pass scripts but not
+`.github/workflows/shipyard-pass.yml`; the generated caller requires a ref that
+provides that reusable workflow and its matching inputs before it can run.
+
 ## Portable clock and watchdog
 
 Run `orchestration/clock` every five minutes from one machine for all repositories.
@@ -461,7 +498,13 @@ three table flags are true. Run
 responsibility; `--force` ignores cadence age but never active runs. Cadences
 come from each repository's `main:.github/shipyard/config.toml` `[workflows]`
 table. The watchdog recovers stale claims, labels orphaned managed PRs stuck,
-and nudges eligible managed PRs when the corresponding caller exists.
+and nudges eligible managed PRs when the corresponding caller exists. It also
+checks configured pass labels when `pass.yml` exists: if no pass run is active,
+it dispatches at most one open, unblocked, non-human-held, unfinished parent per
+tick, after all children listed in its latest round are closed (or if it has
+never run). Public repositories also require a trusted parent author and latest
+label application. This sweep recovers dropped closed-issue webhooks; `--dry-run`
+only previews dispatches and `--no-sweep` disables it.
 A failed API read prevents unsafe recovery rather than guessing state.
 
 For example, with credentials in a protected environment file and absolute paths,
