@@ -101,9 +101,10 @@ def parse_challenge_comment(body: str) -> dict | None:
             findings = _normalise(json.loads(base64.b64decode(encoded.group(1)).decode()))
         except (ValueError, TypeError):
             findings = None
+    if not round_match or int(round_match.group(1)) < 2 or not findings:
+        return None
     return {"pr": int(match.group(1)), "sha": match.group(2).lower(),
-            "round": int(round_match.group(1)) if round_match else 0,
-            "findings": findings or []}
+            "round": int(round_match.group(1)), "findings": findings}
 
 
 def judge_verdict_sha(body: str) -> str | None:

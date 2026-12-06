@@ -21,6 +21,13 @@ class ChallengeParsingTest(unittest.TestCase):
         self.assertEqual(len(parsed["findings"]), 1)
         self.assertNotIn("<!-- y", body)
 
+    def test_rejects_missing_invalid_findings_and_ineligible_round(self):
+        payload = challenges.challenge_markdown([{"finding": "scope", "evidence": "issue", "basis": "fact"}])
+        for suffix in ("", " round:1", " round:0"):
+            self.assertIsNone(challenges.parse_challenge_comment(f"<!-- agent-challenge pr:9 sha:abcdef0{suffix} -->\n{payload}"))
+        for payload in ("", "<!-- agent-challenge-findings: e30= -->", "<!-- agent-challenge-findings: !!!! -->"):
+            self.assertIsNone(challenges.parse_challenge_comment(f"<!-- agent-challenge pr:9 sha:abcdef0 round:2 -->\n{payload}"))
+
     def test_only_judge_verdict_headers_yield_a_sha(self):
         self.assertEqual(challenges.judge_verdict_sha("<!-- judge-verdict sha:" + "b" * 40 + " pr:9 -->"),
                          "b" * 40)

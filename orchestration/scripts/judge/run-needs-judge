@@ -15,6 +15,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 from pathlib import Path
 from urllib.parse import quote
@@ -198,22 +199,21 @@ def find_open_challenge(is_public: bool):
     return None, None, None, stale
 
 
-def trigger_pr_review(pr_num: int, branch: str) -> None:
-    """Start a fresh pr-review for an overruled PR, falling back to close/reopen."""
-    dispatched = False
-    for workflow in ("pr-review.yml",):
-        try:
-            gh("api", "-X", "POST", f"repos/{REPO}/actions/workflows/{workflow}/dispatches",
-               "-f", "ref=main", "-f", f"inputs[pr]={pr_num}")
-            dispatched = True
-            break
-        except RuntimeError as exc:
-            print(f"needs-judge: workflow_dispatch {workflow} unavailable: {str(exc)[:200]}")
-    if dispatched:
-        return
-    print(f"needs-judge: using close/reopen to re-run pr-review on PR #{pr_num}")
-    gh("api", "-X", "PATCH", f"repos/{REPO}/pulls/{pr_num}", "-f", "state=closed")
-    gh("api", "-X", "PATCH", f"repos/{REPO}/pulls/{pr_num}", "-f", "state=open")
+def trigger_pr_review(pr_num: int, branch: str, expected_sha: str) -> None:
+    """Rerun the existing pull_request workflow, preserving its event and open PR."""
+    for attempt in range(30):
+        pr = gh_json("api", f"repos/{REPO}/pulls/{pr_num}") or {}
+        if not open_head_matches(pr, expected_sha):
+            raise RuntimeError("PR head changed before review retrigger")
+        runs = gh_json("api", f"repos/{REPO}/actions/workflows/pr-review.yml/runs?event=pull_request&head_sha={expected_sha}&per_page=100") or {}
+        for run in runs.get("workflow_runs", []):
+            if (run.get("head_sha") == expected_sha and run.get("status") == "completed"
+                    and any(p.get("number") == pr_num for p in run.get("pull_requests", []))):
+                gh("api", "-X", "POST", f"repos/{REPO}/actions/runs/{run['id']}/rerun")
+                return
+        if attempt < 29:
+            time.sleep(10)
+    raise RuntimeError(f"no completed pr-review run for PR #{pr_num} at {expected_sha}")
 
 
 def open_head_matches(pr: dict, expected_sha: str) -> bool:
@@ -235,13 +235,20 @@ def route_open_challenge(tag: str, pr_num: int, pr_sha: str, pr_branch: str,
         f"{ruling}\n"
     )
     gh("api", f"repos/{REPO}/issues/{pr_num}/comments", "-f", f"body={body}")
+    if tag == "overrule":
+        try:
+            trigger_pr_review(pr_num, pr_branch, pr_sha)
+        except RuntimeError as exc:
+            print(f"needs-judge: review retrigger failed: {exc}")
+            apply_labels("needs-human")
+            gh("api", f"repos/{REPO}/issues/{ISSUE}/comments", "-f",
+               "body=Judge overruled the challenge, but review could not be retriggered; operator action required.")
+            return "needs-human"
     if tag == "needs-human":
         applied = apply_labels("needs-human")
     else:
         clear_label()
         applied = tag
-    if tag == "overrule":
-        trigger_pr_review(pr_num, pr_branch)
     action = ("A fresh pr-review was requested." if tag == "overrule"
               else "The next fix round follows the binding verdict." if tag == "uphold"
               else "Routed to a human operator.")
@@ -255,6 +262,19 @@ def route_open_challenge(tag: str, pr_num: int, pr_sha: str, pr_branch: str,
         with open(summary, "a") as sf:
             sf.write(f"**Needs Judge #{ISSUE}:** `{applied}` (open PR #{pr_num})\n")
     return applied
+
+
+def publish_open_ruling(pr_num: int, pr_sha: str, pr_branch: str, ruling: str,
+                        sha_main: str, finding_count: int) -> str:
+    outcome = challenges.parse_open_challenge_outcome(ruling, finding_count)
+    declared = challenges.OUTCOME.findall(ruling)
+    if len(declared) != 1 or declared[0].lower() != outcome:
+        # Never publish contradictory raw directives as a binding verdict.
+        apply_labels("needs-human")
+        gh("api", f"repos/{REPO}/issues/{ISSUE}/comments", "-f",
+           "body=Judge output failed validation; routed to a human without a binding verdict.")
+        return "needs-human"
+    return route_open_challenge(outcome, pr_num, pr_sha, pr_branch, ruling, sha_main)
 
 
 def parse_judge_outcome(ruling: str) -> str:
@@ -492,9 +512,8 @@ End on the final line with EXACTLY ONE machine-readable tag:
                 print(f"needs-judge: PR #{pr_num} head changed or closed during adjudication "
                       f"({pr_sha[:12]} -> {fresh_sha[:12]}); verdict not published")
                 return 0
-            outcome = challenges.parse_open_challenge_outcome(ruling, len(challenge.get("findings") or []))
-            tag = outcome if outcome in ("overrule", "uphold") else "needs-human"
-            route_open_challenge(tag, pr_num, pr_sha, pr_branch, ruling, sha_main)
+            publish_open_ruling(pr_num, pr_sha, pr_branch, ruling, sha_main,
+                                len(challenge.get("findings") or []))
             return 0
         outcome = parse_judge_outcome(ruling)
         if len(ruling) > 60000:

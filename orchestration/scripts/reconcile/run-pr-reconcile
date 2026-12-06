@@ -13,6 +13,7 @@ from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'lib'))
 import config
+import challenges
 import gh_tokens
 
 
@@ -73,6 +74,20 @@ class Reconciler:
                     raise
                 self.trust_cache[login] = False
         return self.trust_cache[login]
+
+    def binding_verdict(self, comment, head):
+        if not self.trusted((comment.get('user') or {}).get('login', '')):
+            return False
+        verdict_sha = challenges.judge_verdict_sha(comment.get('body') or '')
+        if not verdict_sha:
+            return False
+        if challenges.same_head(verdict_sha, head):
+            return True
+        try:
+            comparison = api(f'{self.base}/compare/{verdict_sha}...{head}') or {}
+            return comparison.get('status') in ('ahead', 'identical')
+        except RuntimeError:
+            return False
 
     def comments(self, number):
         comments = pages(f'{self.base}/issues/{number}/comments?per_page=100')
@@ -344,7 +359,14 @@ class Reconciler:
             except RuntimeError as exc:
                 print(f'PR {number}: branch deletion failed: {exc}')
             return
-        if any(re.search(r'<!--\s*pr-reconcile-dispatch\s+sha:' + re.escape(sha) + r'\b', c.get('body') or '') for c in issue_comments):
+        verdicts = [c.get('body') or '' for c in pr_comments
+                    if self.binding_verdict(c, sha)]
+        uphold = bool(verdicts and challenges.same_head(challenges.judge_verdict_sha(verdicts[-1]), sha)
+                      and re.search(r'<!--\s*judge-outcome:\s*uphold\s*-->', verdicts[-1], re.I))
+        dispatch_prefix = f'<!-- pr-reconcile-dispatch sha:{sha} '
+        existing = [c.get('body') or '' for c in issue_comments
+                    if (c.get('body') or '').startswith(dispatch_prefix)]
+        if any((' post-judge:uphold ' in body) == uphold for body in existing):
             return
         next_round = round_ + 1
         if next_round > self.limits['max_rounds']:
@@ -360,11 +382,10 @@ class Reconciler:
             if blocking:
                 latest = max(blocking, key=lambda r: (r.get('submitted_at') or '', r.get('id') or 0))
                 feedback += '\nReview: ' + (latest.get('body') or '')[:2000]
-        verdicts = [c.get('body') or '' for c in pr_comments
-                    if (c.get('body') or '').strip().startswith('<!-- judge-verdict')]
         if verdicts:
             feedback += '\nJudge verdict (binding):\n' + verdicts[-1][:2500]
-        self.marked_dispatch(issue, f'<!-- pr-reconcile-dispatch sha:{sha} round:{next_round} -->',
+        self.marked_dispatch(issue, f'<!-- pr-reconcile-dispatch sha:{sha} round:{next_round}'
+                             + (' post-judge:uphold' if uphold else '') + ' -->',
                              issue, branch, 't1' if next_round == 2 else 't0', next_round, 'fix', feedback)
 
 
