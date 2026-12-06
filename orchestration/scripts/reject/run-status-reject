@@ -403,9 +403,10 @@ You have read-only tools (`read`, `grep`, `find`, `ls`) in `{REPO}` at `main` (`
 # Your mandate
 1. Read the agent's note and inspect the live tree at `{sha}` to determine whether the work is **already complete**, **genuinely blocked**, or a **premature punt** by the implementer. Never trust an unverified "already done" claim or a missing `.done-when`.
 2. Check every item in the issue body's `Done when` section against the actual capabilities and configured restrictions of the agent lane, including whether approved verification can occur after merge.
+   - Always treat prohibited product/binary builds, external-toolchain or equipped-CI execution receipts, artifact/log attachment, commenting/reporting on other issues (agents have no GitHub credentials), and `.github/workflows/*` edits (GitHub App lacks `workflows` permission) as unexecutable in-lane.
    - List any unexecutable `Done when` items in `illegal_done_when` (`replacement: ""` to remove, or the legal remainder only for compound bullets).
 3. Choose the binding `outcome`:
-   - `close-completed`: all legal remaining requirements are already landed on `main` (cite concrete landing SHAs in `summary`).
+   - `close-completed`: all legal code/test requirements are already landed on `main` after scrubbing unexecutable receipt/build/workflow items (cite concrete landing SHAs in `summary` — do NOT loop implementers for receipts or workflow pushes they cannot deliver).
    - `close-not-planned`: premise is invalid, superseded, or impossible as written (cite SHAs/evidence).
    - `pick`: valid remaining in-lane work is clear and ready for immediate retry (e.g. after scrubbing illegal `Done when` items or escalating tier when a lower tier punted). Set `escalate_tier` to `"t1"` or `"t0"` if the prior agent gave up prematurely on solvable work.
    - `ready`: valid remaining work ready for backlog (without immediate pick).

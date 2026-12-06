@@ -126,6 +126,54 @@ class NamespaceTests(unittest.TestCase):
                 found = subprocess.run(["git", "--git-dir", str(origin), "show-ref", "--verify", "--quiet", "refs/heads/custom/team/dropped/7/101"]).returncode == 0
                 self.assertEqual(found, owned)
 
+    def test_workflows_path_is_always_dropped_even_when_named_in_issue(self):
+        script = (SCRIPTS / "agent/run-agent").read_text()
+        guard_def = script[script.index("GUARDED_PATHS='"):script.index("DROPPED=\"\"")]
+        functions = script[script.index('same_as() {'):script.index('# Resolve model, reasoning')]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "work"
+            root.mkdir()
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
+            git("init", "-q")
+            git("config", "user.name", "Test")
+            git("config", "user.email", "test@example.com")
+            (root / ".github/workflows").mkdir(parents=True)
+            (root / ".github/workflows/ci.yml").write_text("name: base\n")
+            (root / ".github/shipyard").mkdir(parents=True)
+            (root / ".github/shipyard/AGENTS.md").write_text("base\n")
+            git("add", ".")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            (root / ".github/workflows/ci.yml").write_text("name: mutated\n")
+            (root / ".github/workflows/new.yml").write_text("name: new\n")
+            (root / ".github/shipyard/AGENTS.md").write_text("updated\n")
+            origin = Path(td) / "origin.git"
+            subprocess.run(["git", "init", "--bare", "-q", str(origin)], check=True)
+            git("remote", "add", "origin", str(origin))
+            env = dict(
+                os.environ,
+                BRANCH="custom/team/issue-7",
+                BRANCH_PREFIX="custom/team",
+                ISSUE="7",
+                RUNNER_TEMP=td,
+                MAIN=base,
+                START=base,
+                TITLE="Add .github/workflows/new.yml and update .github/shipyard/AGENTS.md",
+                BODY="Scope includes .github/workflows/new.yml and .github/workflows/ci.yml",
+                GIT_COMMIT_NAME="Test",
+                GIT_COMMIT_EMAIL="test@example.com",
+                GITHUB_RUN_ID="102",
+            )
+            subprocess.run(
+                ["bash", "-c", guard_def + "\nDROPPED=''; DROPPED_REF=''; : > \"$RUNNER_TEMP/dropped-$ISSUE.txt\"\n" + functions + "\nsay() { :; }; drop_strays"],
+                cwd=root, env=env, check=True,
+            )
+            self.assertEqual((root / ".github/workflows/ci.yml").read_text(), "name: base\n")
+            self.assertFalse((root / ".github/workflows/new.yml").exists())
+            # Non-workflow .github/ file IS allowed because issue text named .github/
+            self.assertEqual((root / ".github/shipyard/AGENTS.md").read_text(), "updated\n")
+
     def test_triage_checks_both_prefixes_even_if_one_query_fails(self):
         triage = load("namespace_triage", "triage/triage-post")
         calls = []

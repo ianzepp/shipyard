@@ -298,10 +298,14 @@ $3}"
 # shipyard/dropped/<issue>/<run> (never a WIP ref, which the next run would resume). A run whose
 # only changes were strays ends as "no change, items left for a person", never "inspected"
 # (which would close the issue). The pull request and the status comment list what was dropped.
-# Each entry: the word the issue must contain | the pathspec it guards | names left alone (ERE).
+# Each entry: the word the issue must contain (empty = always guarded, never bypassable by issue
+# text) | the pathspec it guards | names left alone (ERE).
+# `.github/workflows/` is always guarded because the GitHub App token lacks `workflows` permission
+# and GitHub rejects every push touching it, even when an issue or plan names a workflow file.
 # Receipts directories also hold source snapshots (.fab, .rs, faber.toml), which a sweep over
 # sources may change: only run artefacts are guarded there.
-GUARDED_PATHS='.github/|.github|^$
+GUARDED_PATHS='|.github/workflows|^$
+.github/|.github|^$
 receipt|:(glob)**/receipts/**|\.(fab|rs|toml)$'
 DROPPED=""; DROPPED_REF=""
 : > "$RUNNER_TEMP/dropped-$ISSUE.txt"
@@ -321,7 +325,7 @@ drop_strays() {
   while IFS= read -r pair; do
     [ -n "$pair" ] || continue
     word=${pair%%|*}; spec=${pair#*|}; keep=${spec#*|}; spec=${spec%%|*}
-    printf '%s\n%s\n%s\n' "$TITLE" "$BODY" "${BUNDLED_BRIEF:-}" | grep -qiF -- "$word" && continue
+    [ -n "$word" ] && printf '%s\n%s\n%s\n' "$TITLE" "$BODY" "${BUNDLED_BRIEF:-}" | grep -qiF -- "$word" && continue
     { git -c core.quotePath=false diff --no-renames --name-only "$base" -- "$spec"
       git -c core.quotePath=false ls-files --others --exclude-standard -- "$spec"; } | sort -u |
       while IFS= read -r f; do
@@ -593,6 +597,10 @@ Do not:
   judges the change;
 - refactor, rename, reformat or tidy code next to your change, or add documents;
 - weaken, skip, or delete a test or check to make CI pass;
+- create, modify, or delete files under \`.github/workflows/\`: the GitHub App token lacks
+  \`workflows\` permission and GitHub rejects the push, even if the issue or a comment names a
+  workflow file; never try to work around unexecutable build/receipt criteria by editing CI
+  workflows or pipeline guards;
 - describe more than the diff does: \`.commit-message\` and \`.done-when\` say what the change does
   and what a test or a run showed, never what was intended;
 - commit, push, rebase, reset or otherwise rewrite the branch's commits (the job commits your

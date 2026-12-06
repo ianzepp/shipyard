@@ -737,6 +737,57 @@ class RunNeedsCompactTests(unittest.TestCase):
             run_mock.assert_not_called()
             self.assertFalse(any("-X" in a and "DELETE" in a for a in calls), case)
 
+    def test_main_composes_compact_overlay_and_workflow_receipt_guards(self):
+        issue_obj = {
+            "number": 10108, "id": 910108, "state": "open", "title": "Compact overlay test",
+            "body": "Body", "labels": [{"name": "needs:compact"}], "assignees": [],
+            "sub_issues_summary": {"total": 0, "completed": 0},
+            "user": {"login": "ianzepp"}, "author_association": "OWNER",
+        }
+        seen_prompt = []
+
+        def fake_gh(*args, check=True, inp=None):
+            if args == ("api", "repos/example/app"):
+                return json.dumps({"private": True})
+            if args == ("api", "repos/example/app/issues/10108"):
+                return json.dumps(issue_obj)
+            if args == ("api", "--paginate", "--slurp", "repos/example/app/pulls?state=open&per_page=100"):
+                return json.dumps([[]])
+            if args == ("api", "--paginate", "--slurp", "repos/example/app/issues/10108/comments"):
+                return json.dumps([[]])
+            if args == ("api", "repos/example/app/issues/10108/parent"):
+                return ""
+            if args == ("api", "--paginate", "--slurp", "repos/example/app/issues/10108/dependencies/blocked_by"):
+                return json.dumps([[]])
+            if args == ("api", "--paginate", "--slurp", "repos/example/app/issues/10108/dependencies/blocking"):
+                return json.dumps([[]])
+            if args[0] == "api" and "pulls?state=all" in args[1]:
+                return json.dumps([])
+            if args[:4] == ("api", "repos/example/app/issues", "-X", "POST"):
+                return json.dumps({"number": 10270, "id": 910270})
+            return "{}"
+
+        def fake_run(cmd, **kw):
+            seen_prompt.append(Path(cmd[-3]).read_text())
+            Path(cmd[-1]).write_text(json.dumps({
+                "structured_output": {"title": "Clean compacted replacement", "body": "x" * 250},
+            }))
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(self.mod, "flow_enabled", return_value=True), \
+             mock.patch.object(self.mod, "gh", side_effect=fake_gh), \
+             mock.patch.object(self.mod.subprocess, "check_output", return_value="b8a6eb0981\n"), \
+             mock.patch.object(self.mod.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(self.mod.prompts, "compose_role_overlay", return_value="REPO COMPACT OVERLAY") as overlay:
+            rc = self.mod.main()
+
+        self.assertEqual(rc, 0)
+        overlay.assert_called_once_with("compact")
+        self.assertEqual(len(seen_prompt), 1)
+        self.assertIn("REPO COMPACT OVERLAY", seen_prompt[0])
+        self.assertIn(".github/workflows/*", seen_prompt[0])
+        self.assertIn("execution receipts", seen_prompt[0])
+
 
 if __name__ == "__main__":
     unittest.main()

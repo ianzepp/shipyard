@@ -51,6 +51,7 @@ focus = "FOCUS"
 [prompts]
 review = "custom.md"
 ''')
+        self.put('.github/shipyard/AGENTS.md', 'REPO AGENTS')
         self.put('.github/shipyard/context.md', 'REPO CONTEXT')
         self.put('custom.md', 'ROLE FILE')
         packs = self.root / 'packs'
@@ -60,7 +61,7 @@ review = "custom.md"
         with mock.patch.object(prompts, 'ARCHETYPES', packs):
             result = prompts.compose_role_overlay('review', self.root)
         terms = ['Layer 1 safety', 'Layer 2:', 'FIRST\n', 'FIRST ROLE', 'SECOND\n', 'SECOND ROLE',
-                 'Layer 3:', 'REPO CONTEXT', 'ENV', 'BOUNDARY', 'Layer 4:', 'ROLE FILE', 'FOCUS']
+                 'Layer 3:', 'REPO AGENTS', 'REPO CONTEXT', 'ENV', 'BOUNDARY', 'Layer 4:', 'ROLE FILE', 'FOCUS']
         positions = [result.index(term) for term in terms]
         self.assertEqual(positions, sorted(positions))
         self.assertIn('**Ruling:**', result)
@@ -115,16 +116,19 @@ review = "custom.md"
         subprocess.run(['git', '-C', str(self.root), 'config', 'user.name', 'Test'], check=True)
         self.put('.github/shipyard/config.toml', '[prompts]\nreview="review.md"\n[review]\nfocus="TRUSTED"')
         self.put('review.md', 'SAFE')
+        self.put('.github/shipyard/AGENTS.md', 'SAFE AGENTS')
         self.put('.github/shipyard/context.md', 'SAFE CONTEXT')
         subprocess.run(['git', '-C', str(self.root), 'add', '.'], check=True)
         subprocess.run(['git', '-C', str(self.root), 'commit', '-qm', 'base'], check=True)
         subprocess.run(['git', '-C', str(self.root), 'update-ref', 'refs/remotes/origin/main', 'HEAD'], check=True)
         self.put('.github/shipyard/config.toml', '[prompts]\nreview="EVIL"')
         self.put('review.md', 'EVIL FILE')
+        self.put('.github/shipyard/AGENTS.md', 'EVIL AGENTS')
         self.put('.github/shipyard/context.md', 'EVIL CONTEXT')
         os.environ['SHIPYARD_CONFIG'] = str(self.put('override.toml', '[prompts]\nreview="EVIL ENV"'))
         result = prompts.compose_role_overlay('review', self.root, from_ref='origin/main')
         self.assertIn('SAFE', result)
+        self.assertIn('SAFE AGENTS', result)
         self.assertIn('SAFE CONTEXT', result)
         self.assertIn('TRUSTED', result)
         self.assertNotIn('EVIL', result)
@@ -206,7 +210,7 @@ review = "custom.md"
                  'agent': 'agent/run-agent', 'review': 'review/run-review',
                  'cto': 'cto/run-needs-cto', 'judge': 'judge/run-needs-judge',
                  'ceo': 'ceo/run-needs-ceo', 'audit': 'audit/run-audit',
-                 'reject': 'reject/run-status-reject'}
+                 'reject': 'reject/run-status-reject', 'compact': 'compact/run-needs-compact'}
         for role, name in roles.items():
             with self.subTest(role=role):
                 source = (scripts / name).read_text()

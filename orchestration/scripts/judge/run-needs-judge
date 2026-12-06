@@ -279,6 +279,10 @@ You have read-only tools (`read`, `grep`, `find`, `ls`) in `{REPO}` checked out 
 # Your mandate
 The previous PR attempt failed review and was closed. You are issuing **binding instructions** that both the NEXT implementing agent and the NEXT PR reviewer will follow so they do not argue over the same points again.
 
+**Pipeline capability boundaries (strict):**
+- **Never prescribe, require, or "authorize" `.github/workflows/*` edits:** Implementer agents push with a GitHub App token that lacks `workflows` permission; GitHub rejects every push touching `.github/workflows/*` regardless of what the issue or verdict says.
+- **Never require prohibited product builds, external-toolchain/equipped-CI execution receipts, artifact uploads, or cross-issue comments from an implementer PR:** Agents have no GitHub credentials and cannot run external CI/toolchains. Overrule reviewer findings that demand them. If all legal code/test work is already landed on `main` and only human/external verification remains, state that clearly and emit `<!-- judge-outcome: needs-human -->` rather than looping agents.
+
 Write a terse, evidence-driven verdict with exactly these sections:
 1. **## What to Fix** — Concrete defects, missing requirements, or real regression risks the next implementer MUST address (cite `path:line`). Say "None" if the reviewer was wrong on everything.
 2. **## What NOT to Fix (Overruled Reviewer Findings)** — Reviewer findings that are out of scope, already covered elsewhere, or factually incorrect, with `path:line` proof. Both the next implementer and PR reviewer must respect these waivers.

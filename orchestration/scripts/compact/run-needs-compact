@@ -28,6 +28,7 @@ from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import config as shipyard_config
+import prompts
 
 REPO = os.environ.get("REPO", "")
 ISSUE = int(os.environ.get("ISSUE", "0"))
@@ -583,6 +584,8 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory(prefix=f"needs-compact-{ISSUE}-", dir=os.environ.get("RUNNER_TEMP") or None) as td:
         tdir = Path(td)
+        compact_overlay = prompts.compose_role_overlay("compact")
+        overlay_block = f"\n# Repository-specific rules\n{compact_overlay}\n" if compact_overlay else ""
         prompt = f"""You are performing a **lossless technical compaction** of `{REPO}` issue #{ISSUE}: **{iss.get('title', '')}**.
 
 # Read-only workspace (your current working directory)
@@ -602,11 +605,11 @@ Issue #{ISSUE} has accumulated comments, partial landings, retries, rulings, or 
      - `### Already on main` — verified landed PRs/commits and files currently on `main` (`{sha_main}`), so nobody redoes finished work.
      - `### Binding Decisions & Starting Material` — all settled operator rulings (preserve key terms accurately; verbatim rulings are also appended automatically if needed), CTO decisions, Judge verdicts (both **Must fix** and **Settled — do not reopen**), and any recoverable closed PR head (`git fetch origin pull/<N>/head`, commit SHA) when useful.
      - `### Pitfalls & Prior Failures` — concrete bugs, CI/static-gate traps, or lane limitations encountered before (concise bullets, no raw log dumps).
-     - `### Done When` — crisp `- [ ]` checklist of the actual remaining acceptance criteria and exact targeted verification commands.
+     - `### Done When` — crisp `- [ ]` checklist of **only** verifiable, in-lane code and test acceptance criteria (plus repo-supported post-merge hooks if configured). **Never** carry forward or invent `Done When` items requiring prohibited product builds, external-toolchain/equipped-CI execution receipts, artifact uploads, commenting/reporting to other issues, or `.github/workflows/*` edits (implementer agents have no GitHub credentials and the GitHub App token cannot push workflow files). If all legal code/test work is already landed on `main` and only an external receipt or human check remains, lead **Context note** with **`Recommended Disposition: Close as completed`** (or place any genuine human-only check under `### Open Human Decision`, never inside `### Done When`).
      - `### Open Human Decision` — include only if operator input is still required (state the exact remaining decision(s) with options & recommendation); omit this section if all decisions are already settled.
 
 Be thorough, accurate, and concise. Never invent file paths, line numbers, or test results.
-
+{overlay_block}
 # Original Issue #{ISSUE}
 Labels: {', '.join(orig_label_names) or '(none)'}
 Assignees: {', '.join(a.get('login', '') for a in (iss.get('assignees') or [])) or '(none)'}
