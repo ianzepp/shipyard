@@ -601,8 +601,9 @@ def main():
         post_comment(base, number, f"{result['summary']}\n\n<!-- shipyard-pass:{label} done -->")
         finish_completion(base, number, label, settings, issue)
     else:
-        api(f'{base}/issues/{number}/labels', 'POST', {'labels': ['needs:cto']})
         post_comment(base, number, f"{result['summary']}\n\n<!-- shipyard-pass:{label} stopped -->")
+        api(f'{base}/issues/{number}/labels', 'POST', {'labels': ['needs:cto']})
+        post_comment(base, number, f'<!-- shipyard-pass:{label} routed -->')
     return 0
 
 
