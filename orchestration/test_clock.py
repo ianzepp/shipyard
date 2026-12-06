@@ -2,6 +2,7 @@ import base64
 import datetime as dt
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -563,6 +564,318 @@ class LiveTests(unittest.TestCase):
             server.shutdown()
             thread.join()
             server.server_close()
+
+
+class StageRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.stage = 'status:triage'
+        self.wf = 'status-triage.yml'
+        self.issues = {n: {'number': n, 'state': 'open', 'updated_at': timestamp(4000),
+                           'labels': [{'name': self.stage}], 'assignees': [],
+                           'user': {'login': 'author'}} for n in (1, 2, 3)}
+        self.events = {n: [{'event': 'labeled', 'label': {'name': self.stage},
+                            'created_at': timestamp(6000), 'actor': {'login': 'labeler'}}]
+                       for n in self.issues}
+        self.runs = []
+        self.calls = []
+        self.private = True
+        self.permissions = {'author': 'write', 'labeler': 'write'}
+        self.prs = []
+
+    def run_record(self, n, conclusion, seconds, status='completed', prefix='Status Triage'):
+        return {'display_title': f'{prefix} #{n}', 'status': status, 'conclusion': conclusion,
+                'created_at': timestamp(seconds), 'updated_at': timestamp(seconds)}
+
+    def api(self, endpoint, method='GET', body=None, **kwargs):
+        self.calls.append((endpoint, method, body))
+        if method != 'GET':
+            return None
+        if endpoint == 'repos/o/r':
+            return {'private': self.private}
+        if '/collaborators/' in endpoint:
+            login = endpoint.split('/collaborators/')[1].split('/')[0]
+            return {'permission': self.permissions.get(login, 'read')}
+        if '/workflows/' in endpoint:
+            wf = endpoint.split('/workflows/')[1].split('/')[0]
+            if '/runs?' in endpoint:
+                # Deliberately ignore the filter, like a forge that includes skipped noise.
+                return {'workflow_runs': self.runs}
+            return {} if wf == self.wf else None
+        if '/timeline?' in endpoint:
+            return self.events[int(endpoint.split('/issues/')[1].split('/')[0])]
+        if '/issues?' in endpoint:
+            return list(self.issues.values())
+        if '/issues/' in endpoint:
+            return self.issues[int(endpoint.rsplit('/', 1)[1])].copy()
+        if '/pulls?' in endpoint:
+            return self.prs
+        raise AssertionError(endpoint)
+
+    def recover(self, dry=False):
+        with patch.object(clock, 'api', side_effect=self.api):
+            clock.recover_stages('o/r', dry, {})
+        return [b['inputs']['issue'] for e, m, b in self.calls if m == 'POST' and '/dispatches' in e]
+
+    def test_dropped_trigger_and_skipped_noise(self):
+        self.runs = [self.run_record(1, 'skipped', 100), self.run_record(2, None, 100, 'queued')]
+        self.assertEqual(self.recover(), ['1', '3'])
+        urls = [e for e, _, _ in self.calls]
+        self.assertTrue(any('status=failure' in e for e in urls))
+        self.assertTrue(any('status=success' in e for e in urls))
+
+    def test_latest_non_skipped_run_includes_other_conclusions(self):
+        self.runs = [self.run_record(1, 'success', 2000), self.run_record(1, 'cancelled', 1000),
+                     self.run_record(2, 'failure', 2000), self.run_record(2, 'success', 1000),
+                     self.run_record(3, 'success', 2000), self.run_record(3, 'skipped', 1000)]
+        self.assertEqual(self.recover(), ['1'])
+
+    def test_success_decline_only_after_latest_label(self):
+        self.runs = [self.run_record(1, 'success', 2000), self.run_record(2, 'success', 7000),
+                     self.run_record(3, 'failure', 1000), self.run_record(3, 'success', 2000)]
+        self.assertEqual(self.recover(), ['2', '3'])
+
+    def test_breaker_backoff_rotation_and_reset(self):
+        self.runs = [self.run_record(1, 'failure', 4000), self.run_record(2, 'failure', 3000)]
+        self.assertEqual(self.recover(), ['3'])
+        self.calls.clear()
+        self.runs.append(self.run_record(3, 'failure', 100))
+        self.assertEqual(self.recover(), [])
+        self.calls.clear()
+        self.runs[-1] = self.run_record(3, 'failure', 2000)
+        self.assertEqual(self.recover(), ['1'])
+        self.calls.clear()
+        self.runs.append(self.run_record(9, 'success', 50))
+        self.assertEqual(self.recover(), ['1', '2', '3'])
+
+    def test_healthy_issue_retry_cap_and_active(self):
+        self.runs = [self.run_record(1, 'failure', 3000), self.run_record(1, 'failure', 2000),
+                     self.run_record(9, 'success', 1000), self.run_record(2, None, 10, 'in_progress')]
+        with patch('sys.stderr', new_callable=io.StringIO) as stderr:
+            self.assertEqual(self.recover(), ['3'])
+        self.assertIn('issue #1: retry cap reached', stderr.getvalue())
+        self.assertTrue(all('/dispatches' in e for e, m, _ in self.calls if m != 'GET'))
+
+    def test_retry_cap_expires_after_six_hours(self):
+        self.events[1][0]['created_at'] = timestamp(30000)
+        self.runs = [self.run_record(1, 'failure', 23000), self.run_record(1, 'failure', 22000),
+                     self.run_record(9, 'success', 1000)]
+        self.assertEqual(self.recover(), ['2', '3', '1'])
+
+    def test_public_trust_and_reverification(self):
+        self.private = False
+        self.permissions['author'] = 'read'
+        self.assertEqual(self.recover(), [])
+        self.calls.clear()
+        self.permissions['author'] = 'write'
+        self.permissions['labeler'] = 'read'
+        self.assertEqual(self.recover(), [])
+        self.calls.clear()
+        self.permissions['labeler'] = 'write'
+        original = self.api
+        reads = {'count': 0}
+        def race(endpoint, method='GET', body=None, **kw):
+            if endpoint == 'repos/o/r/issues/1':
+                reads['count'] += 1
+                if reads['count'] == 2:
+                    self.issues[1]['assignees'] = [{'login': 'someone'}]
+            return original(endpoint, method, body, **kw)
+        with patch.object(clock, 'api', side_effect=race):
+            clock.recover_stages('o/r', False, {})
+        self.assertNotIn('1', [b['inputs']['issue'] for e, m, b in self.calls if m == 'POST'])
+
+    def test_new_pr_prevents_dispatch_on_recheck(self):
+        original = self.api
+        reads = {'count': 0}
+        def race(endpoint, method='GET', body=None, **kw):
+            if '/pulls?' in endpoint:
+                reads['count'] += 1
+                if reads['count'] == 2:
+                    self.prs = [{'number': 50, 'body': 'Fixes #1', 'head': {}}]
+            return original(endpoint, method, body, **kw)
+        with patch.object(clock, 'api', side_effect=race):
+            clock.recover_stages('o/r', False, {})
+        self.assertEqual([b['inputs']['issue'] for e, m, b in self.calls if m == 'POST'], ['2', '3'])
+
+    def test_failed_history_read_never_dispatches(self):
+        original = self.api
+        def broken(endpoint, method='GET', body=None, **kw):
+            if '/runs?' in endpoint and 'status=failure' in endpoint:
+                raise clock.APIError('outage')
+            return original(endpoint, method, body, **kw)
+        with patch.object(clock, 'api', side_effect=broken), patch('sys.stderr', new_callable=io.StringIO):
+            clock.recover_stages('o/r', False, {})
+        self.assertFalse(any(m == 'POST' for _, m, _ in self.calls))
+
+    def test_six_dispatch_limit_across_workflows(self):
+        stage_one = self.issues.copy()
+        stage_two = {n + 10: {**issue, 'number': n + 10, 'labels': [{'name': 'status:plan'}]}
+                     for n, issue in self.issues.items()}
+        self.issues.update(stage_two)
+        self.events.update({n: [{'event': 'labeled', 'label': {'name': 'status:plan'},
+                                 'created_at': timestamp(6000)}] for n in stage_two})
+        # Four plan candidates follow three triage candidates; only three fit.
+        self.issues[14] = {**stage_two[11], 'number': 14}
+        self.events[14] = self.events[11]
+        original = self.api
+        def api(endpoint, method='GET', body=None, **kw):
+            if '/issues?' in endpoint:
+                self.calls.append((endpoint, method, body))
+                return list((stage_two if 'status%3Aplan' in endpoint else stage_one).values()) + (
+                    [self.issues[14]] if 'status%3Aplan' in endpoint else [])
+            if '/workflows/status-plan.yml' in endpoint and '/runs?' not in endpoint and method == 'GET':
+                self.calls.append((endpoint, method, body))
+                return {}
+            if '/workflows/status-plan.yml/runs?' in endpoint:
+                self.calls.append((endpoint, method, body))
+                return {'workflow_runs': []}
+            return original(endpoint, method, body, **kw)
+        with patch.object(clock, 'api', side_effect=api):
+            clock.recover_stages('o/r', False, {})
+        posts = [(e, b['inputs']['issue']) for e, m, b in self.calls if m == 'POST']
+        self.assertEqual(len(posts), 6)
+        self.assertEqual([n for _, n in posts], ['1', '2', '3', '11', '12', '13'])
+
+    def test_new_workflow_run_invalidates_decision(self):
+        original = self.api
+        queries = {'count': 0}
+        def race(endpoint, method='GET', body=None, **kw):
+            if '/runs?' in endpoint:
+                queries['count'] += 1
+                if queries['count'] == len(clock.TERMINAL) + len(clock.ACTIVE) + 1:
+                    self.runs.append(self.run_record(1, None, 0, 'queued'))
+            return original(endpoint, method, body, **kw)
+        with patch.object(clock, 'api', side_effect=race):
+            clock.recover_stages('o/r', False, {})
+        self.assertFalse(any(m == 'POST' for _, m, _ in self.calls))
+
+    def test_final_issue_read_before_dispatch(self):
+        original = self.api
+        reads = {'count': 0}
+        def race(endpoint, method='GET', body=None, **kw):
+            if endpoint == 'repos/o/r/issues/1':
+                reads['count'] += 1
+                if reads['count'] == 3:
+                    self.issues[1]['labels'] = []
+            return original(endpoint, method, body, **kw)
+        with patch.object(clock, 'api', side_effect=race):
+            clock.recover_stages('o/r', False, {})
+        self.assertEqual([b['inputs']['issue'] for e, m, b in self.calls if m == 'POST'], ['2', '3'])
+
+    def test_guards_and_dry_run(self):
+        self.issues[1]['labels'].append({'name': 'peer:x'})
+        self.issues[2]['labels'].append({'name': 'epic'})
+        self.issues[2]['sub_issues_summary'] = {'total': 2, 'completed': 1}
+        self.prs = [{'head': {'repo': {'full_name': 'o/r'}, 'ref': 'agent/issue-3'}}]
+        self.assertEqual(self.recover(), [])
+        self.prs = []
+        self.calls.clear()
+        self.assertEqual(self.recover(dry=True), [])
+        self.assertFalse(any(m != 'GET' for _, m, _ in self.calls))
+
+    def test_opt_in_default(self):
+        with patch.object(clock, 'read_repo_config', return_value={}), \
+             patch.object(clock, 'sweep'), patch.object(clock, 'cadence'), \
+             patch.object(clock, 'recover_stages') as recovery, \
+             patch.object(sys, 'argv', ['clock', '--repo', 'o/r']):
+            self.assertEqual(clock.main(), 0)
+            recovery.assert_not_called()
+        with patch.object(clock, 'read_repo_config', return_value={}), \
+             patch.object(clock, 'sweep'), patch.object(clock, 'cadence'), \
+             patch.object(clock, 'recover_stages') as recovery, \
+             patch.object(sys, 'argv', ['clock', '--repo', 'o/r', '--recover-stages', '--dry-run']):
+            self.assertEqual(clock.main(), 0)
+            recovery.assert_called_once_with('o/r', True, {})
+
+    def test_each_stage_and_batch_limit(self):
+        for label, wf, prefix, skip_pr in clock.STAGES:
+            with self.subTest(label=label):
+                self.setUp()
+                self.stage, self.wf = label, wf
+                self.issues = {n: {'number': n, 'state': 'open', 'updated_at': timestamp(4000),
+                                   'labels': [{'name': label}], 'assignees': []} for n in range(1, 9)}
+                self.events = {n: [{'event': 'labeled', 'label': {'name': label},
+                                    'created_at': timestamp(6000)}] for n in self.issues}
+                self.runs = [self.run_record(1, 'success', 1000, prefix=prefix)]
+                self.assertEqual(self.recover(), [str(n) for n in range(2, 8)])
+
+    def test_needs_stages_allow_open_pr(self):
+        for label, wf, prefix, _ in clock.STAGES[-2:]:
+            with self.subTest(label=label):
+                self.setUp()
+                self.wf = wf
+                self.issues[1]['labels'] = [{'name': label}]
+                self.issues = {1: self.issues[1]}
+                self.events[1][0]['label']['name'] = label
+                self.prs = [{'number': 20, 'body': 'Fixes #1', 'head': {}}]
+                self.assertEqual(self.recover(), ['1'])
+
+    def test_backoff_maximum_and_active_canary(self):
+        self.runs = [self.run_record(1, 'failure', 4000), self.run_record(2, 'failure', 3900),
+                     self.run_record(1, 'failure', 3800), self.run_record(2, 'failure', 3500)]
+        self.assertEqual(self.recover(), [])  # four failures require 60 minutes
+        self.calls.clear()
+        self.runs[-1] = self.run_record(2, 'failure', 3700)
+        self.runs.append(self.run_record(3, None, 50, 'queued'))
+        self.assertEqual(self.recover(), [])
+        self.calls.clear()
+        self.runs.pop()
+        self.assertEqual(self.recover(), ['3'])
+
+    def test_skip_guards_and_linked_pr(self):
+        self.issues[1]['labels'].append({'name': 'custom:hold'})
+        self.issues[2]['assignees'] = [{'login': 'dev'}]
+        self.events[3].append({'event': 'cross-referenced', 'source': {'issue': {
+            'state': 'open', 'pull_request': {}, 'number': 42}}})
+        with patch.object(clock, 'api', side_effect=self.api):
+            clock.recover_stages('o/r', False, {'repo': {'skip_labels': ['custom:hold']}})
+        self.assertFalse(any(m == 'POST' for _, m, _ in self.calls))
+
+    def test_open_pr_body_and_connected_event(self):
+        self.prs = [{'number': 22, 'body': 'Fixes #1', 'head': {}},
+                    {'number': 23, 'body': '', 'head': {}}]
+        self.events[2].append({'event': 'connected', 'subject': {'url': 'https://api.github.com/repos/o/r/pulls/23'}})
+        self.assertEqual(self.recover(), ['3'])
+
+    def test_equal_timestamp_label_events_use_last_actor(self):
+        self.private = False
+        self.events[1].append({'event': 'labeled', 'label': {'name': self.stage},
+                               'created_at': timestamp(6000), 'actor': {'login': 'stranger'}})
+        self.assertEqual(self.recover(), ['2', '3'])
+
+    def test_epic_without_summary_fetches_children(self):
+        self.issues[1]['labels'].append({'name': 'epic'})
+        original = self.api
+        def api(endpoint, method='GET', body=None, **kw):
+            if '/sub_issues?' in endpoint:
+                return [{'state': 'open'}]
+            return original(endpoint, method, body, **kw)
+        with patch.object(clock, 'api', side_effect=api):
+            clock.recover_stages('o/r', False, {})
+        self.assertEqual([b['inputs']['issue'] for e, m, b in self.calls if m == 'POST'], ['2', '3'])
+
+    def test_stage_gate_and_other_repo_rules(self):
+        self.issues[1]['labels'].append({'name': 'language'})
+        self.issues[2]['labels'].append({'name': 'other-repo'})
+        self.issues[3]['labels'].extend([{'name': 'language'}, {'name': 'language:ruled'}])
+        self.assertEqual(self.recover(), ['3'])
+
+    def test_latest_run_is_ordered_by_start_not_completion(self):
+        older = self.run_record(1, 'failure', 3000)
+        older['updated_at'] = timestamp(100)
+        self.runs = [older, self.run_record(1, 'success', 2000)]
+        self.assertEqual(self.recover(), ['2', '3'])
+
+    def test_latest_label_event_must_be_trusted_and_current(self):
+        self.private = False
+        self.events[1].append({'event': 'unlabeled', 'label': {'name': self.stage},
+                               'created_at': timestamp(5000), 'actor': {'login': 'labeler'}})
+        self.events[2].append({'event': 'labeled', 'label': {'name': self.stage},
+                               'created_at': timestamp(5000), 'actor': {'login': 'stranger'}})
+        self.assertEqual(self.recover(), ['3'])
+
+    def test_no_success_before_relabel_suppresses_retry(self):
+        self.runs = [self.run_record(1, 'success', 7000), self.run_record(2, 'success', 5000)]
+        self.assertEqual(self.recover(), ['1', '3'])
 
 
 if __name__ == '__main__':

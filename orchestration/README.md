@@ -535,7 +535,27 @@ tick, after all children listed in its latest round are closed (or if it has
 never run). Public repositories also require a trusted parent author and latest
 label application. This sweep recovers dropped closed-issue webhooks; `--dry-run`
 only previews dispatches and `--no-sweep` disables it.
-A failed API read prevents unsafe recovery rather than guessing state.
+Stranded event-driven stages are **off by default**. Opt in with
+`--recover-stages` only when no external reconciler dispatches them; `--no-sweep`
+disables this recovery and `--dry-run` previews it. The clock inspects existing
+`status-triage.yml`, `status-plan.yml`, `status-reject.yml`, `needs-judge.yml`,
+and `needs-cto.yml` callers. It dispatches at most six eligible, idle issues per
+tick, without changing labels. Issues must be idle for at least 15 minutes and
+have no active run for that issue. Eligibility includes trusted authors and label
+actors on public repos, no assignee, peer or disallowed skip label, no open
+sub-issues on an epic, and no open linked PR for the status stages. It rechecks
+issue eligibility before dispatch. If the latest non-skipped run after the
+current label application succeeded, it is treated as an intentional decline
+and is not retried.
+
+Run history is queried by success, failure and active status, not skipped runs.
+Two distinct failed issues since the last workflow success trip a workflow-wide
+breaker. While degraded, only one canary is dispatched after a 15, 30, then
+60 minute failure backoff; candidates with the oldest (or no) failure go first.
+Any later success resets the breaker. In healthy mode, two failures for the
+same issue within six hours stop its fast retries and produce a warning; no
+human or stranded label is applied. A failed API read prevents unsafe recovery
+rather than guessing state.
 
 For example, with credentials in a protected environment file and absolute paths,
 a single VPS cron entry is:

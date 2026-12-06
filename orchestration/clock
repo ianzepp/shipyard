@@ -12,10 +12,18 @@ import sys
 import tomllib
 from urllib.parse import quote
 
-from scripts.lib import config
+from scripts.lib import config, forge_links
 
 HERE = Path(__file__).resolve().parent
+STAGES = (
+    ('status:triage', 'status-triage.yml', 'Status Triage', True),
+    ('status:plan', 'status-plan.yml', 'Status Plan', True),
+    ('status:reject', 'status-reject.yml', 'Status Reject', True),
+    ('needs:judge', 'needs-judge.yml', 'Needs Judge', False),
+    ('needs:cto', 'needs-cto.yml', 'Needs CTO', False),
+)
 ACTIVE = {'queued', 'in_progress', 'waiting', 'pending', 'requested'}
+TERMINAL = {'failure', 'success', 'cancelled', 'timed_out', 'action_required', 'neutral', 'stale'}
 NOW = dt.datetime.now(dt.timezone.utc)
 
 
@@ -224,6 +232,195 @@ def sweep_passes(repo, dry, cfg):
                 print(f'{repo}: pass issue #{candidate.get("number")}: {exc}', file=sys.stderr)
 
 
+def stage_runs(repo, wf):
+    """Query conclusions separately so skipped event runs cannot hide history."""
+    result = []
+    for status in (*sorted(TERMINAL), *sorted(ACTIVE)):
+        runs = pages(f'repos/{repo}/actions/workflows/{wf}/runs?status={status}&per_page=100',
+                     key='workflow_runs')
+        # Some forges ignore status filters; never treat skipped runs as evidence.
+        result.extend(r for r in runs if (r.get('conclusion') == status
+                      if status in TERMINAL else r.get('status') == status))
+    return result
+
+
+def run_time(run):
+    return dt.datetime.fromisoformat((run.get('updated_at') or run['created_at']).replace('Z', '+00:00'))
+
+
+def run_started(run):
+    return dt.datetime.fromisoformat(run['created_at'].replace('Z', '+00:00'))
+
+
+def history_snapshot(runs):
+    keys = ('id', 'run_attempt', 'created_at', 'updated_at', 'status', 'conclusion', 'display_title')
+    return sorted(json.dumps({key: run.get(key) for key in keys}, sort_keys=True) for run in runs)
+
+
+def recover_stages(repo, dry, cfg):
+    """Recover dropped stage triggers using only issue and workflow history."""
+    base = f'repos/{repo}'
+    private = api(base).get('private', False)
+    bots = config.trusted_bots(cfg=cfg)
+    skip = config.skip_labels(cfg=cfg)
+    gate, ruled = config.gate_labels(cfg=cfg)
+    gate, ruled = gate or 'language', ruled or f'{gate or "language"}:ruled'
+    permissions = {}
+    prs_cache = None
+
+    def trusted(login):
+        if not login:
+            return False
+        if login in bots:
+            return True
+        if login not in permissions:
+            response = api(f'{base}/collaborators/{quote(login, safe="")}/permission', missing=True) or {}
+            permissions[login] = response.get('permission') in ('write', 'maintain', 'admin')
+        return permissions[login]
+
+    def snapshot(issue):
+        keys = ('state', 'labels', 'assignees', 'assignee', 'updated_at', 'user',
+                'author_association', 'sub_issues_summary')
+        return (json.dumps({key: issue.get(key) for key in keys}, sort_keys=True),
+                'pull_request' in issue)
+
+    def eligible(number, label, skip_pr, *, fresh=False):
+        nonlocal prs_cache
+        issue = api(f'{base}/issues/{number}')
+        present = labels(issue)
+        if (issue.get('state') != 'open' or 'pull_request' in issue or label not in present
+                or issue.get('assignees') or issue.get('assignee') or age(issue['updated_at']) < 900
+                or any(x == 'peer' or x.startswith('peer:') for x in present)):
+            return None
+        # The main stage guards allow epics, other-repo and the configured gate;
+        # reject's never_worked guard is stricter and requires a ruled gate.
+        blocked = skip - {'epic', 'other-repo', gate}
+        if label == 'status:reject':
+            blocked = set(skip) | {gate}
+            if ruled in present:
+                blocked.discard(gate)
+        if present & blocked:
+            return None
+        if label in ('status:triage', 'status:plan') and (
+                'other-repo' in present or (gate in present and ruled not in present)):
+            return None
+        if {'epic', 'status:split'} & present:
+            subs = issue.get('sub_issues_summary')
+            if subs is None:
+                children = pages(f'{base}/issues/{number}/sub_issues?per_page=100')
+                if any(child.get('state') != 'closed' for child in children):
+                    return None
+            elif subs['total'] > subs['completed']:
+                return None
+        if not private and not (issue.get('author_association') in ('OWNER', 'MEMBER', 'COLLABORATOR')
+                                or trusted((issue.get('user') or {}).get('login'))):
+            return None
+        timeline = pages(f'{base}/issues/{number}/timeline?per_page=100')
+        events = [e for e in timeline if e.get('event') in ('labeled', 'unlabeled')
+                  and (e.get('label') or {}).get('name') == label]
+        if not events:
+            return None
+        event = max(enumerate(events), key=lambda pair: (pair[1]['created_at'], pair[0]))[1]
+        if event['event'] != 'labeled' or (not private and not trusted((event.get('actor') or {}).get('login'))):
+            return None
+        if skip_pr:
+            # Cross-references can link PRs whose branches do not use the
+            # managed issue-N naming convention. Treat unknown state as open.
+            for entry in timeline:
+                source = (entry.get('source') or {}).get('issue') or {}
+                if (entry.get('event') == 'cross-referenced' and 'pull_request' in source
+                        and source.get('state') != 'closed'):
+                    return None
+            if fresh or prs_cache is None:
+                prs_cache = pages(f'{base}/pulls?state=open&per_page=100')
+            linked = set()
+            for entry in timeline:
+                subject = entry.get('subject') or {}
+                url = subject.get('url') or ''
+                match = re.search(r'/repos/' + re.escape(repo) + r'/pulls/(\d+)$', url, re.I)
+                if entry.get('event') == 'connected' and match:
+                    linked.add(int(match.group(1)))
+            for pr in prs_cache:
+                head = pr.get('head') or {}
+                match = re.search(r'(?:^|/)issue-(\d+)(?:$|[^0-9])', head.get('ref') or '')
+                if (pr.get('number') in linked or number in forge_links.issue_numbers(pr, [], repo)
+                        or ((head.get('repo') or {}).get('full_name', '').lower() == repo.lower()
+                            and match and int(match.group(1)) == number)):
+                    return None
+        return dt.datetime.fromisoformat(event['created_at'].replace('Z', '+00:00')), snapshot(issue)
+
+    remaining = 6
+    for label, wf, prefix, skip_pr in STAGES:
+        if not remaining:
+            break
+        try:
+            if not exists(repo, wf):
+                continue
+            runs = stage_runs(repo, wf)
+            successes = [r for r in runs if r.get('conclusion') == 'success']
+            failures = [r for r in runs if r.get('conclusion') == 'failure']
+            completed = [r for r in runs if r.get('conclusion') in TERMINAL]
+            latest_success = max((run_time(r) for r in successes), default=dt.datetime.min.replace(tzinfo=dt.timezone.utc))
+            pattern = re.compile(r'^' + re.escape(prefix) + r' #(\d+)\b')
+            def issue_number(run):
+                match = pattern.match(run.get('display_title') or '')
+                return int(match.group(1)) if match else None
+            since_success = [r for r in failures if run_time(r) > latest_success and issue_number(r) is not None]
+            degraded = len({issue_number(r) for r in since_success}) >= 2
+            active = [r for r in runs if r.get('status') in ACTIVE]
+            if degraded:
+                # Active probes and other runs must finish before another canary.
+                if active:
+                    continue
+                last_failure = max(run_time(r) for r in since_success)
+                delay = min(3600, 900 * 2 ** min(len(since_success) - 2, 2))
+                if (NOW - last_failure).total_seconds() < delay:
+                    continue
+            candidates = pages(f'{base}/issues?state=open&labels={quote(label, safe="")}&per_page=100')
+            ready = []
+            for candidate in candidates:
+                try:
+                    if 'pull_request' in candidate:
+                        continue
+                    number = candidate['number']
+                    state = eligible(number, label, skip_pr)
+                    if state is None or any(issue_number(r) == number for r in active):
+                        continue
+                    applied = state[0]
+                    relevant = [r for r in completed if issue_number(r) == number
+                                and run_started(r) >= applied]
+                    if relevant and max(relevant, key=run_started).get('conclusion') == 'success':
+                        continue
+                    recent = [r for r in failures if issue_number(r) == number
+                              and (NOW - run_time(r)).total_seconds() <= 21600 and run_started(r) >= applied]
+                    if not degraded and len(recent) >= 2:
+                        print(f'{repo}: {wf} issue #{number}: retry cap reached (2 failures in 6h)', file=sys.stderr)
+                        continue
+                    last = max((run_time(r) for r in failures if issue_number(r) == number),
+                               default=dt.datetime.min.replace(tzinfo=dt.timezone.utc))
+                    ready.append((last, number, state))
+                except (APIError, ValueError, KeyError, TypeError) as exc:
+                    print(f'{repo}: {wf} issue #{candidate.get("number")}: {exc}', file=sys.stderr)
+            for _, number, state in sorted(ready):
+                if not remaining:
+                    break
+                # A newly active run, failure, or success invalidates this
+                # workflow's decision; let the next tick recompute the breaker.
+                if history_snapshot(stage_runs(repo, wf)) != history_snapshot(runs):
+                    break
+                # Re-read all eligibility inputs immediately before the write.
+                if eligible(number, label, skip_pr, fresh=True) != state:
+                    continue
+                if snapshot(api(f'{base}/issues/{number}')) != state[1]:
+                    continue
+                dispatch(repo, wf, {'issue': str(number)}, dry)
+                remaining -= 1
+                if degraded:
+                    break
+        except (APIError, ValueError, KeyError, TypeError) as exc:
+            print(f'{repo}: {wf}: stage recovery: {exc}', file=sys.stderr)
+
+
 def sweep(repo, dry, *, implement=True, cfg=None):
     if cfg is not None:
         try:
@@ -315,6 +512,7 @@ def main():
     p.add_argument('--force', action='store_true')
     p.add_argument('--no-cadence', action='store_true')
     p.add_argument('--no-sweep', action='store_true')
+    p.add_argument('--recover-stages', action='store_true', help='opt in to stranded stage recovery')
     args = p.parse_args()
     try:
         repos = repositories(args)
@@ -351,6 +549,8 @@ def main():
                     cfg = None
             try:
                 sweep(repo, args.dry_run, implement=implement and repo_implement, cfg=cfg)
+                if args.recover_stages and cfg is not None:
+                    recover_stages(repo, args.dry_run, cfg)
             except (APIError, ValueError, KeyError, TypeError) as exc:
                 print(f'{repo}: {exc}', file=sys.stderr)
                 failed = True
