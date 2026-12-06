@@ -126,6 +126,62 @@ class ConfigTest(unittest.TestCase):
                 self.assertEqual(config.resolve_usage_log(), root / "cache" / "token-usage.jsonl")
 
 
+class PassConfigTest(unittest.TestCase):
+    def test_defaults_overrides_and_skip_labels(self):
+        defaults = dict(role="auditor", prompt=None, skills=[],
+                        child_labels=["status:ready", "status:auto"], default_priority=None,
+                        max_children=10, max_rounds=2, verify_commands=[], on_complete_labels=[])
+        overrides = dict(role="cto", prompt=".github/shipyard/prompts/optimize.md",
+                         skills=["docs/style.md"], child_labels=["custom"],
+                         default_priority="priority:p1", max_children=3, max_rounds=4,
+                         verify_commands=["git status"], on_complete_labels=["done"])
+        cfg = {"passes": {"example:default": {}, "example:optimize": overrides},
+               "repo": {"skip_labels": ["hold"]}}
+        self.assertEqual(config.passes_config(cfg=cfg), {"example:default": defaults, "example:optimize": overrides})
+        self.assertEqual(config.pass_config("example:optimize", cfg=cfg), overrides)
+        self.assertIsNone(config.pass_config("missing", cfg=cfg))
+        self.assertEqual(config.pass_labels(cfg=cfg), {"example:default", "example:optimize"})
+        self.assertTrue({"example:default", "example:optimize", "hold", "epic"} <= config.skip_labels(cfg=cfg))
+        result = config.passes_config(cfg=cfg)
+        result["example:optimize"]["skills"].append("other")
+        self.assertEqual(overrides["skills"], ["docs/style.md"])
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {}, clear=True):
+            path = Path(td) / ".github/shipyard/config.toml"
+            path.parent.mkdir(parents=True)
+            path.write_text('[passes."example:default"]\n[passes."example:optimize"]\nrole="cto"\nmax_rounds=4\n')
+            config.clear_cache()
+            self.assertEqual(config.pass_config("example:default", td), defaults)
+            self.assertEqual(config.pass_config("example:optimize", td), {**defaults, "role": "cto", "max_rounds": 4})
+            self.assertEqual(config.pass_labels(td), {"example:default", "example:optimize"})
+            self.assertIn("example:optimize", config.skip_labels(td))
+            config.clear_cache()
+
+    def test_invalid_configuration(self):
+        for passes in ([], None, {"": {}}, {" label": {}}, {"label ": {}}, {1: {}}, {"x": []}, {"x": {"typo": 1}}):
+            with self.subTest(passes=passes), self.assertRaises(ValueError):
+                config.passes_config(cfg={"passes": passes})
+        for key in ("max_children", "max_rounds"):
+            for value in (0, -1, True, False, 1.5, "2", None):
+                with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
+                    config.passes_config(cfg={"passes": {"x": {key: value}}})
+        for key in ("skills", "child_labels", "verify_commands", "on_complete_labels"):
+            for value in (None, "foo", [""], ["  "], [1]):
+                with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
+                    config.passes_config(cfg={"passes": {"x": {key: value}}})
+        for key in ("role", "default_priority", "prompt"):
+            for value in (None, "", "  ", 1):
+                with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
+                    config.passes_config(cfg={"passes": {"x": {key: value}}})
+        for path in ("../secret", "docs/../secret", "/etc/passwd", "C:\\secret", "docs/\x00bad", "docs\\..\\secret", "../secret file", "docs/../../secret file.md", "docs\\..\\secret file.md"):
+            for key in ("skills", "prompt"):
+                value = [path] if key == "skills" else path
+                with self.subTest(key=key, path=path), self.assertRaises(ValueError):
+                    config.passes_config(cfg={"passes": {"x": {key: value}}})
+        self.assertEqual(config.pass_config("x", cfg={"passes": {"x": {"prompt": "Inspect main and report findings."}}})["prompt"], "Inspect main and report findings.")
+        with self.assertRaises(ValueError):
+            config.skip_labels(cfg={"passes": {"x": {"typo": True}}})
+
+
 class ModelsConfigTest(unittest.TestCase):
     def test_precedence_and_inheritance(self):
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {}, clear=True):

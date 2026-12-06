@@ -373,9 +373,73 @@ def gate_labels(repo_root: str | Path | None = None, *, cfg: dict | None = None)
     return gate, ruled
 
 
+def _pass_path(value: str, field: str) -> None:
+    # Treat both separator styles as paths even on POSIX runners.
+    path = value.replace("\\", "/")
+    if "\x00" in value or path.startswith("/") or re.match(r"^[A-Za-z]:", path) or ".." in path.split("/"):
+        raise ValueError(f"{field} must be a safe repo-relative path")
+
+
+def passes_config(repo_root: str | Path | None = None, *, cfg: dict | None = None) -> dict[str, dict]:
+    """Return validated, normalized label-triggered pass configurations."""
+    passes = (load_repo_config(repo_root) if cfg is None else cfg).get("passes", {})
+    if not isinstance(passes, dict):
+        raise ValueError("passes must be a table")
+    defaults = {"role": "auditor", "prompt": None, "skills": [],
+                "child_labels": ["status:ready", "status:auto"], "default_priority": None,
+                "max_children": 10, "max_rounds": 2, "verify_commands": [],
+                "on_complete_labels": []}
+    result = {}
+    for label, settings in passes.items():
+        if not isinstance(label, str) or not label or label != label.strip():
+            raise ValueError("pass label must be a non-empty string without surrounding whitespace")
+        if not isinstance(settings, dict):
+            raise ValueError(f"pass {label!r} must be a table")
+        unknown = settings.keys() - defaults.keys()
+        if unknown:
+            raise ValueError(f"pass {label!r} has unknown keys: {sorted(map(str, unknown))}")
+        normalized = {key: list(value) if isinstance(value, list) else value for key, value in defaults.items()}
+        normalized.update(settings)
+        for key in ("role", "default_priority"):
+            value = normalized[key]
+            if (key in settings or value is not None) and (not isinstance(value, str) or not value.strip()):
+                raise ValueError(f"pass {label!r} {key} must be a non-empty string")
+        for key in ("max_children", "max_rounds"):
+            if type(normalized[key]) is not int or normalized[key] <= 0:
+                raise ValueError(f"pass {label!r} {key} must be a positive integer")
+        for key in ("skills", "child_labels", "verify_commands", "on_complete_labels"):
+            value = normalized[key]
+            if not isinstance(value, list) or any(not isinstance(x, str) or not x.strip() for x in value):
+                raise ValueError(f"pass {label!r} {key} must be a list of non-empty strings")
+            normalized[key] = list(value)
+        for path in normalized["skills"]:
+            _pass_path(path, "skills")
+        prompt = normalized["prompt"]
+        if "prompt" in settings:
+            if not isinstance(prompt, str) or not prompt.strip():
+                raise ValueError(f"pass {label!r} prompt must be a non-empty string")
+            # Paths can contain spaces; multi-line prose remains inline text.
+            if "\x00" in prompt:
+                raise ValueError("prompt must not contain NUL bytes")
+            pathlike = prompt.startswith(("/", "\\", "./", "../")) or re.match(r"^[A-Za-z]:[\\/]", prompt)
+            if pathlike or ("\n" not in prompt and "\r" not in prompt and ("/" in prompt or "\\" in prompt or prompt.endswith(".md"))):
+                _pass_path(prompt, "prompt")
+        result[label] = normalized
+    return result
+
+
+def pass_config(label: str, repo_root: str | Path | None = None, *, cfg: dict | None = None) -> dict | None:
+    return passes_config(repo_root, cfg=cfg).get(label)
+
+
+def pass_labels(repo_root: str | Path | None = None, *, cfg: dict | None = None) -> set[str]:
+    return set(passes_config(repo_root, cfg=cfg))
+
+
 def skip_labels(repo_root: str | Path | None = None, *, cfg: dict | None = None) -> set[str]:
     """Labels that mark an issue as never auto-worked (unless ruled via `gate_ruled_label`)."""
     out = set(DEFAULT_SKIP_LABELS)
+    out.update(pass_labels(repo_root, cfg=cfg))
     gate, _ = gate_labels(repo_root, cfg=cfg)
     if gate:
         out.add(gate)
