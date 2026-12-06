@@ -11,6 +11,22 @@ HERE = Path(__file__).resolve().parent
 
 
 class PlanDiscoveryTests(unittest.TestCase):
+    def test_unruled_gate_parks_without_human(self):
+        os.environ.setdefault("SHIPYARD_ORG_CONFIG_DIR", tempfile.gettempdir())
+        os.environ.setdefault("REPO", "example/app")
+        os.environ.setdefault("ISSUE", "1")
+        loader = importlib.machinery.SourceFileLoader("plan_gate_test", str(HERE / "run-status-plan"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        issue = {"labels": [{"name": mod.GATE_LABEL}, {"name": "status:plan"}, {"name": "status:auto"}]}
+        with mock.patch.object(mod, "gh_json", return_value=issue), mock.patch.object(mod, "add_labels") as add, mock.patch.object(mod, "remove_labels") as remove:
+            self.assertIn("parked", mod.apply_labels())
+        add.assert_called_once_with(["status:parked"], {mod.GATE_LABEL, "status:plan", "status:auto"})
+        self.assertIn("status:plan", remove.call_args.args[0])
+        self.assertIn("status:auto", remove.call_args.args[0])
+        self.assertNotIn(mod.GATE_LABEL, remove.call_args.args[0])
+
     def test_discovery_prompts_and_lookup_failure(self):
         os.environ.setdefault("SHIPYARD_ORG_CONFIG_DIR", tempfile.gettempdir())
         os.environ.setdefault("REPO", "example/app")

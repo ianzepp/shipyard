@@ -397,8 +397,42 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.phases, [('verify', 0)])
         self.assertTrue(self.context_subs[0]['linked_prs'][0]['pull_request']['merged'])
         self.assertEqual(self.context_subs[0]['linked_prs'][0]['files'][0]['filename'], 'src/a.py')
-        self.assertTrue(any(d == {'labels': ['needs:human']} for m, p, d in self.calls))
+        self.assertTrue(any(d == {'labels': ['needs:cto']} for m, p, d in self.calls))
+        self.assertFalse(any(d == {'labels': ['needs:human']} for m, p, d in self.calls))
         self.assertEqual(self.issues[1]['state'], 'open')
+        self.assertTrue(any('<!-- shipyard-pass:pass:a stopped -->' in c['body'] for c in self.comments))
+
+    def test_stop_is_published_before_cto_and_comment_failure_blocks_route(self):
+        self.result = {'outcome': 'needs_human', 'summary': 'Need review.', 'children': []}
+        original_api = self.api
+        def check_order(path, method='GET', data=None, **kwargs):
+            if method == 'POST' and data == {'labels': ['needs:cto']}:
+                self.assertTrue(any('Need review.\n\n<!-- shipyard-pass:pass:a stopped -->' in c['body'] for c in self.comments))
+            return original_api(path, method, data, **kwargs)
+        with mock.patch.object(runner, 'api', side_effect=check_order):
+            runner.main()
+        self.comments.clear(); self.calls.clear()
+        def fail_comment(path, method='GET', data=None, **kwargs):
+            if method == 'POST' and path.endswith('/comments'):
+                raise RuntimeError('comment failed')
+            return original_api(path, method, data, **kwargs)
+        with mock.patch.object(runner, 'api', side_effect=fail_comment):
+            with self.assertRaisesRegex(RuntimeError, 'comment failed'):
+                runner.main()
+        self.assertFalse(any(d == {'labels': ['needs:cto']} for _, _, d in self.calls))
+
+    def test_failed_cto_route_preserves_terminal_stop(self):
+        self.result = {'outcome': 'needs_human', 'summary': 'Need review.', 'children': []}
+        original_api = self.api
+        def fail_route(path, method='GET', data=None, **kwargs):
+            if method == 'POST' and data == {'labels': ['needs:cto']}:
+                raise RuntimeError('label write failed')
+            return original_api(path, method, data, **kwargs)
+        with mock.patch.object(runner, 'api', side_effect=fail_route):
+            with self.assertRaisesRegex(RuntimeError, 'label write failed'):
+                runner.main()
+        self.assertTrue(any('Need review.\n\n<!-- shipyard-pass:pass:a stopped -->' in c['body'] for c in self.comments))
+        self.assertFalse(any(' routed -->' in c['body'] for c in self.comments))
 
     def test_complete_and_round_limits(self):
         self.round_marker()
@@ -417,9 +451,14 @@ class RunnerTests(unittest.TestCase):
         self.calls.clear()
         self.result['summary'] = 'More work.'
         runner.main()
-        self.assertTrue(any(d == {'labels': ['needs:human']} for _, _, d in self.calls))
-        self.assertIn('max_rounds', self.comments[-1]['body'])
+        self.assertTrue(any(d == {'labels': ['needs:cto']} for _, _, d in self.calls))
+        self.assertTrue(any('max_rounds' in c['body'] for c in self.comments))
+        self.assertTrue(any('<!-- shipyard-pass:pass:a stopped -->' in c['body'] for c in self.comments))
         self.assertFalse(any(p.endswith('/issues') and m == 'POST' for m, p, d in self.calls))
+        self.calls.clear(); self.phases.clear()
+        runner.main()
+        self.assertFalse(self.phases)
+        self.assertFalse(any(m != 'GET' for m, _, _ in self.calls))
 
     def test_cross_repo_subissue_not_deduplicated_by_number_or_title(self):
         other = issue(2, labels=())

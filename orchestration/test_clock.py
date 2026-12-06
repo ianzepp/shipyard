@@ -358,7 +358,7 @@ class PassSweepTests(unittest.TestCase):
 
     def test_guards_and_dry_run(self):
         self.round()
-        for case in ('blocked', 'missing_summary', 'human', 'human_dash', 'done', 'active', 'open_child', 'missing_child', 'workflow_missing', 'dry'):
+        for case in ('blocked', 'missing_summary', 'human', 'human_dash', 'done', 'stopped', 'active', 'open_child', 'missing_child', 'workflow_missing', 'dry'):
             with self.subTest(case=case):
                 self.setUp()
                 self.round()
@@ -367,12 +367,58 @@ class PassSweepTests(unittest.TestCase):
                 if case == 'human': self.issue['labels'].append({'name': 'needs:human'})
                 if case == 'human_dash': self.issue['labels'].append({'name': 'needs-human'})
                 if case == 'done': self.comments.append({'body': '<!-- shipyard-pass:pass:a done -->', 'user': {'login': 'github-actions[bot]'}})
+                if case == 'stopped': self.comments.append({'body': '<!-- shipyard-pass:pass:a stopped -->\n<!-- shipyard-pass:pass:a routed -->', 'user': {'login': 'github-actions[bot]'}})
                 if case == 'active': self.runs = [{'status': 'queued'}]
                 if case == 'open_child': self.subs[0]['state'] = 'open'
                 if case == 'missing_child': self.subs = []
                 if case == 'workflow_missing': self.available = False
                 self.run_pass(case == 'dry')
                 self.assertFalse(self.writes)
+
+    def test_stopped_route_is_retried_without_dispatch(self):
+        self.comments = [{'body': 'Review needed.\n<!-- shipyard-pass:pass:a stopped -->',
+                          'user': {'login': 'github-actions[bot]'}}]
+        self.run_pass(dry=True)
+        self.assertFalse(self.writes)
+        self.run_pass()
+        self.assertEqual(self.writes, [
+            ('repos/o/r/issues/10/labels', {'labels': ['needs:cto']}),
+            ('repos/o/r/issues/10/comments', {'body': '<!-- shipyard-pass:pass:a routed -->'}),
+        ])
+        self.comments.append({'body': self.writes[-1][1]['body'], 'user': {'login': 'github-actions[bot]'}})
+        self.writes.clear()
+        self.run_pass()
+        self.assertFalse(self.writes)
+
+    def test_failed_stop_route_retries_next_sweep(self):
+        self.comments = [{'body': '<!-- shipyard-pass:pass:a stopped -->',
+                          'user': {'login': 'github-actions[bot]'}}]
+        def fail_label(endpoint, method='GET', body=None, **kw):
+            if method == 'POST' and endpoint.endswith('/labels'):
+                raise clock.APIError('label failed')
+            return self.api(endpoint, method, body, **kw)
+        with patch.object(clock, 'api', side_effect=fail_label):
+            clock.sweep_passes('o/r', False, self.cfg)
+        self.assertFalse(self.writes)
+        self.run_pass()
+        self.assertEqual(self.writes[0][1], {'labels': ['needs:cto']})
+        self.assertTrue(self.writes[1][0].endswith('/comments'))
+
+    def test_failed_route_ack_is_retried_even_if_blocked(self):
+        self.comments = [{'body': '<!-- shipyard-pass:pass:a stopped -->',
+                          'user': {'login': 'github-actions[bot]'}}]
+        self.issue['issue_dependencies_summary']['blocked_by'] = 1
+        def fail_ack(endpoint, method='GET', body=None, **kw):
+            if method == 'POST' and endpoint.endswith('/comments'):
+                raise clock.APIError('comment failed')
+            return self.api(endpoint, method, body, **kw)
+        with patch.object(clock, 'api', side_effect=fail_ack):
+            clock.sweep_passes('o/r', False, self.cfg)
+        self.assertEqual(self.writes, [('repos/o/r/issues/10/labels', {'labels': ['needs:cto']})])
+        self.writes.clear()
+        self.run_pass()
+        self.assertEqual(self.writes[0][1], {'labels': ['needs:cto']})
+        self.assertTrue(self.writes[1][0].endswith('/comments'))
 
     def test_failed_comment_or_child_read_never_dispatches(self):
         self.round()

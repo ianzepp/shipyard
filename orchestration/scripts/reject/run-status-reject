@@ -12,7 +12,7 @@ disposition (`close-completed`, `close-not-planned`, `pick`, `ready`, `plan`, `b
 
 Hard loop-stop: if the issue was ALREADY reviewed by `status:reject` once and subsequently hit
 another `no-change-open` / `<!-- agent-rejected -->` rejection, mechanically escalates to
-`status:parked` + `needs:human` (which auto-compacts when >5 comments) without calling the LLM.
+`needs:cto` or, after a CTO/Judge pass, `status:parked` for CEO review without calling the LLM.
 
 Env: REPO, ISSUE, GH_TOKEN, RUN_ID, RUN_URL, ORG_TOOLS, optional ACTOR, EVENT_NAME, GH_READ_TOKEN, MODELS_TOML.
 """
@@ -177,6 +177,11 @@ def has_open_blocking_deps() -> bool:
     return any(isinstance(b, dict) and b.get("state") == "open" for b in items)
 
 
+def has_prior_authority(comments: list[dict]) -> bool:
+    return any((c.get("body") or "").strip().startswith(("<!-- cto-opinion -->", "<!-- judge-verdict", "_CTO:"))
+               or "<!-- cto-outcome:" in (c.get("body") or "") for c in comments)
+
+
 def has_repeat_rejection_after_review(trusted_comments: list[dict]) -> bool:
     """True if a prior `<!-- reject-review ... -->` or CTO/Judge pass ALREADY ran and was
     followed by another `<!-- agent-rejected...` / `<!-- agent-outcome: no-change-open`."""
@@ -288,7 +293,7 @@ def resolve_disposition(fresh: dict, outcome: str) -> str:
     return outcome
 
 
-def apply_disposition(fresh: dict, outcome: str, escalate: str, *, resolved: bool = False) -> str:
+def apply_disposition(fresh: dict, outcome: str, escalate: str, *, resolved: bool = False, prior_authority: bool = False) -> str:
     existing = {lb["name"] for lb in (fresh.get("labels") or [])}
     if not resolved:
         outcome = resolve_disposition(fresh, outcome)
@@ -316,7 +321,11 @@ def apply_disposition(fresh: dict, outcome: str, escalate: str, *, resolved: boo
         add_labels(["status:parked"], existing)
     elif outcome == "needs-human":
         remove_labels((LABEL, "status:pick", "status:claimed", "status:ready", "status:triage", "status:plan", "status:plan-review", "status:auto"), existing)
-        add_labels(["status:parked", "needs:human"], existing)
+        if prior_authority:
+            gh("api", f"repos/{REPO}/issues/{ISSUE}/comments", "-f", "body=<!-- post-authority-park -->\nRejected after prior review; CEO decision required.")
+            add_labels(["status:parked"], existing)
+        else:
+            trigger_label("needs:cto", existing)
     elif outcome in ("close-completed", "close-not-planned"):
         reason = "completed" if outcome == "close-completed" else "not_planned"
         gh("api", "-X", "PATCH", f"repos/{REPO}/issues/{ISSUE}", "-f", "state=closed", "-f", f"state_reason={reason}")
@@ -363,14 +372,15 @@ def main() -> int:
     comments = [c for pg in cm_pages for c in (pg if isinstance(pg, list) else [pg])]
     trusted_comments = [c for c in comments if is_trusted(c)]
 
+    prior_authority = has_prior_authority(trusted_comments)
     if has_repeat_rejection_after_review(trusted_comments):
         note = (
             f"{REJECT_REVIEW_MARK}run:{RUN_ID} outcome:needs-human -->\n"
             f"**Rejection review** ([run]({RUN_URL})): **needs-human** — an agent rejected this issue again after a prior "
-            f"rejection/CTO/Judge pass. Escalating to human review instead of looping."
+            f"rejection/CTO/Judge pass. Routing for authority review instead of looping."
         )
         gh("api", f"repos/{REPO}/issues/{ISSUE}/comments", "-f", f"body={note}")
-        apply_disposition(iss, "needs-human", "none")
+        apply_disposition(iss, "needs-human", "none", prior_authority=prior_authority)
         print(f"status-reject: #{ISSUE} repeat rejection after prior review -> needs-human")
         return 0
 
@@ -481,7 +491,7 @@ Be terse, factual, and grounded in exact file paths and SHAs.
         # workflows (status-plan, status-ready, needs-compact) always see it.
         comment_body = "\n".join(comment_parts)
         gh("api", f"repos/{REPO}/issues/{ISSUE}/comments", "-f", f"body={comment_body}")
-        apply_disposition(fresh, applied, escalate, resolved=True)
+        apply_disposition(fresh, applied, escalate, resolved=True, prior_authority=prior_authority)
 
         print(f"status-reject: #{ISSUE} outcome={decision['outcome']} applied={applied}")
         summary_path = os.environ.get("GITHUB_STEP_SUMMARY")

@@ -9,7 +9,7 @@
     "failed_pr_route": {
       "type": "string",
       "enum": ["none", "judge", "cto", "plan", "ready", "park"],
-      "description": "When .triage/failed-prs.md shows a closed/failed PR for this issue: use 'park' if the issue already went through Judge or CTO before (needs:human); 'judge' if the PR failed due to a reviewer/scope disagreement; 'cto' if the PR hit a technical/architectural blocker or ambiguity; 'plan' if the spec needs clarification; 'ready' if the failure was transient/already resolved; 'none' if there is no failed PR."
+      "description": "When .triage/failed-prs.md shows a closed/failed PR for this issue: use 'park' if the issue already went through Judge or CTO before (CEO review); 'judge' if the PR failed due to a reviewer/scope disagreement; 'cto' if the PR hit a technical/architectural blocker or ambiguity; 'plan' if the spec needs clarification; 'ready' if the failure was transient/already resolved; 'none' if there is no failed PR."
     },
     "done_on_main": {
       "type": "string", "enum": ["yes", "partly", "no"],

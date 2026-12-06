@@ -176,9 +176,7 @@ def sweep_passes(repo, dry, cfg):
                 issue = api(f'{base}/issues/{number}')
                 summary = issue.get('issue_dependencies_summary')
                 if (issue.get('state') != 'open' or 'pull_request' in issue or label not in labels(issue)
-                        or labels(issue) & {'needs:human', 'needs-human'}
-                        or not isinstance(summary, dict) or type(summary.get('blocked_by')) is not int
-                        or summary['blocked_by'] != 0):
+                        or labels(issue) & {'needs:human', 'needs-human'}):
                     continue
                 # A privileged dispatch must not turn an untrusted public label into
                 # an authorized pass. Match resolve-pass's closed-event trust gate.
@@ -192,14 +190,22 @@ def sweep_passes(repo, dry, cfg):
                             or not trusted((events[-1].get('actor') or {}).get('login'))):
                         continue
                 comments = pages(f'{base}/issues/{number}/comments?per_page=100')
-                pattern = re.compile(r'<!-- shipyard-pass:' + re.escape(label) + r' (done|round:(0|[1-9][0-9]*)) -->')
+                pattern = re.compile(r'<!-- shipyard-pass:' + re.escape(label) + r' (done|stopped|routed|round:(0|[1-9][0-9]*)) -->')
                 markers = []
                 for comment in comments:
                     body = comment.get('body') or ''
                     matches = list(pattern.finditer(body))
                     if matches and trusted((comment.get('user') or {}).get('login')):
                         markers.extend((m.group(1), body) for m in matches)
-                if any(marker == 'done' for marker, _ in markers):
+                if any(marker == 'stopped' for marker, _ in markers):
+                    if not any(marker == 'routed' for marker, _ in markers) and not dry:
+                        api(f'{base}/issues/{number}/labels', 'POST', {'labels': ['needs:cto']})
+                        api(f'{base}/issues/{number}/comments', 'POST',
+                            {'body': f'<!-- shipyard-pass:{label} routed -->'})
+                    continue
+                if (any(marker == 'done' for marker, _ in markers)
+                        or not isinstance(summary, dict) or type(summary.get('blocked_by')) is not int
+                        or summary['blocked_by'] != 0):
                     continue
                 rounds = [(int(marker[6:]), body) for marker, body in markers if marker.startswith('round:')]
                 if rounds:

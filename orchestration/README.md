@@ -553,3 +553,7 @@ normal allocation and reconciliation; this clock supplies cadences and catches
 dropped events. Together they replace custom hub reconciler and polling loops.
 The callers must be installed in each target repository for their respective
 nudges to run.
+
+### Operator escalation ownership
+
+Only operators and `needs:*` flows may add `needs:human`. Mechanical `status:*` stages, pass runners, and the clock route decisions to `needs:cto` or park them for CEO review instead.
