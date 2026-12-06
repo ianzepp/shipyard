@@ -102,13 +102,25 @@ def _org_owner(repo: str) -> str:
 
 
 def _is_unauthenticated_gh_error(text: str) -> bool:
-    if any(os.environ.get(k) for k in ("GH_TOKEN", "GITHUB_TOKEN", "GH_READ_TOKEN", "SHIPYARD_API_TOKEN")):
+    if any(
+        os.environ.get(k)
+        for k in (
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "GH_READ_TOKEN",
+            "SHIPYARD_API_TOKEN",
+            "GH_ENTERPRISE_TOKEN",
+            "GITHUB_ENTERPRISE_TOKEN",
+        )
+    ):
         return False
     low = (text or "").lower()
     return (
         "gh auth login" in low
         or "not logged into any github hosts" in low
         or "populate the gh_token environment variable" in low
+        or "set the gh_token environment variable" in low
+        or "to use github cli in a github actions workflow" in low
     )
 
 
