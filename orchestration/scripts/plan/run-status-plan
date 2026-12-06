@@ -22,6 +22,7 @@ from urllib.parse import quote
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import config as shipyard_config
 import prompts
+import discovery
 import gh_tokens
 
 GATE_LABEL, GATE_RULED_LABEL = shipyard_config.gate_labels()
@@ -225,6 +226,11 @@ def main() -> int:
         print(f"skipping {REPO}#{ISSUE}: issue has an open PR")
         return 0
 
+    try:
+        discovery_mode = discovery.is_discovery(REPO, ISSUE, lambda path: gh_json("api", path), issue=iss)
+    except discovery.DiscoveryLookupError as exc:
+        return post_infra_failure(f"discovery lookup failed: {exc}")
+
     sha = subprocess.check_output(["git", "rev-parse", "--short=10", "HEAD"], text=True).strip()
     issue_thread = ORG_TOOLS / "agent" / "issue-thread"
     ruling_script = ORG_TOOLS / "agent" / "ruling"
@@ -254,6 +260,7 @@ def main() -> int:
 
         plan_addendum = prompts.compose_role_overlay("plan")
         addendum_line = f"\n- Repository-specific rules:\n{plan_addendum}" if plan_addendum else ""
+        discovery_note = ("\n**Discovery mode:** Frame Done when as concrete answered questions, reproducible measurements or evidence, or verified hypotheses reported as comments — never PRs or committed code changes.\n" if discovery_mode else "")
         prompt = f"""You clarify the specification for one GitHub issue in repository "{REPO}" at commit `{sha}` (`main`).
 Your output will be placed in a `## Plan` section at the bottom of the issue body right underneath
 the original description.
@@ -271,7 +278,7 @@ the original description.
 **Rules:**
 - **CTO rulings (`_CTO:` / `<!-- cto-opinion -->`) are binding technical authority.** Never override or reopen a settled CTO decision.
 - {plan_rule}
-- Only include verifiable, in-lane executable acceptance criteria in Done when.{addendum_line}
+- Only include verifiable, in-lane executable acceptance criteria in Done when.{addendum_line}{discovery_note}
 - Output pure Markdown only (no preamble, no closing remarks, no `<!-- plan -->` wrapper — the wrapper is added automatically). Keep it under ~200 words.
 
 Use only the sections that actually add new information (omit empty sections):

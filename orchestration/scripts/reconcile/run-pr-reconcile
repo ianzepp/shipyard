@@ -13,6 +13,7 @@ from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'lib'))
 import config
+import discovery
 import gh_tokens
 
 
@@ -230,7 +231,7 @@ class Reconciler:
     def reconcile(self, pr):
         number = pr['number']
         if (not self.branch_issue(pr) or pr.get('state') != 'open' or pr.get('draft')
-                or pr.get('assignees') or labels(pr) & {'status:stuck', 'needs:human'}):
+                or pr.get('assignees')):
             return
         if self.public and not self.trusted((pr.get('user') or {}).get('login', '')):
             return
@@ -259,8 +260,7 @@ class Reconciler:
     def _reconcile_locked(self, pr):
         number = pr['number']
         issue = self.branch_issue(pr)
-        if (not issue or pr.get('state') != 'open' or pr.get('draft') or pr.get('assignees')
-                or labels(pr) & {'status:stuck', 'needs:human'}):
+        if not issue or pr.get('state') != 'open' or pr.get('draft') or pr.get('assignees'):
             return
         if self.public and not self.trusted((pr.get('user') or {}).get('login', '')):
             print(f'PR {number}: untrusted author')
@@ -268,7 +268,7 @@ class Reconciler:
         # List endpoints omit mergeability; always use the full pull resource.
         pr = api(f'{self.base}/pulls/{number}')
         if (self.branch_issue(pr) != issue or pr.get('state') != 'open' or pr.get('draft')
-                or pr.get('assignees') or labels(pr) & {'status:stuck', 'needs:human'}):
+                or pr.get('assignees')):
             return
         if self.public and not self.trusted((pr.get('user') or {}).get('login', '')):
             return
@@ -279,6 +279,22 @@ class Reconciler:
             if '404' not in str(exc):
                 raise
             linked = {}
+        if linked:
+            try:
+                discovery_issue = discovery.is_discovery(self.repo, issue, api, issue=linked)
+            except discovery.DiscoveryLookupError as exc:
+                print(f'PR {number}: discovery lookup failed: {exc}', file=sys.stderr)
+                return
+            if discovery_issue:
+                marker = '<!-- pr-reconcile-discovery -->'
+                if not any(marker in (c.get('body') or '') for c in self.comments(number)):
+                    self.post_comment(number, marker + '\nPRs are prohibited for discovery issues and their descendants.')
+                missing = {'status:stuck', 'needs:human'} - labels(pr)
+                if missing:
+                    api(f'{self.base}/issues/{number}/labels', 'POST', {'labels': sorted(missing)})
+                return
+        if labels(pr) & {'status:stuck', 'needs:human'}:
+            return
         names = labels(linked)
         ineligible = (linked.get('state') != 'open' or linked.get('assignees') or 'status:pick' not in names
                       or bool(names & {'status:parked', 'needs:human'})
