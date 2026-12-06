@@ -343,6 +343,19 @@ class PassSweepTests(unittest.TestCase):
         self.run_pass()
         self.assertEqual(len(self.writes), 1)
 
+    def test_closed_round_dispatch_resolves_parent(self):
+        self.round()
+        self.run_pass()
+        inputs = self.writes[0][1]['inputs']
+        loader = importlib.machinery.SourceFileLoader('resolve_pass_clock_test', str(ROOT / 'scripts/pass/resolve-pass'))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        resolve = importlib.util.module_from_spec(spec)
+        loader.exec_module(resolve)
+        with patch.object(resolve, 'load_config', return_value=self.cfg), \
+             patch.object(resolve, 'api', side_effect=self.api):
+            self.assertEqual(resolve.resolve('o/r', 'workflow_dispatch', '', inputs['issue'],
+                                             inputs['label'], 'clock'), (10, 'pass:a'))
+
     def test_guards_and_dry_run(self):
         self.round()
         for case in ('blocked', 'missing_summary', 'human', 'human_dash', 'done', 'active', 'open_child', 'missing_child', 'workflow_missing', 'dry'):

@@ -657,6 +657,7 @@ on:
         type: string
 
 permissions:
+  checks: read
   contents: read
   issues: write
   pull-requests: read

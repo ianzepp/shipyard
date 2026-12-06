@@ -64,7 +64,9 @@ class RenderCallersTests(unittest.TestCase):
             text = path.read_text()
             self.assertIn('types: [labeled, closed]', text)
             self.assertIn('shipyard-pass.yml@v1', text)
-            self.assertIn('  contents: read\n  issues: write\n  pull-requests: read', text)
+            self.assertIn('  checks: read\n  contents: read\n  issues: write\n  pull-requests: read', text)
+            reusable = (HERE.parent / '.github/workflows/shipyard-pass.yml').read_text()
+            self.assertRegex(reusable, r'(?m)^      checks: read$')
             self.assertIn('    secrets: inherit', text)
             for field in ('issue', 'label'):
                 self.assertIn(f'      {field}:\n        required: true\n        type: string', text)
