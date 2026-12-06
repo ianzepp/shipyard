@@ -623,10 +623,33 @@ class OrgConfigTests(unittest.TestCase):
                 config.clear_cache()
                 self.assertEqual(config.branch_prefix(root), 'shipyard')
                 self.assertIsNone(config._org_models(Path(root), None))
+            with mock.patch.dict(os.environ, {'REPO': 'o/r', 'GITHUB_ACTIONS': 'true'}, clear=True), mock.patch.object(
+                gh_tokens,
+                'run_gh',
+                side_effect=RuntimeError(
+                    'gh api repos/o/.github/contents/.github/shipyard/models.toml?ref=main: '
+                    'gh: To use GitHub CLI in a GitHub Actions workflow, set the GH_TOKEN environment variable. Example:\n'
+                    '  env:\n'
+                    '    GH_TOKEN: ${{ github.token }}'
+                ),
+            ):
+                config.clear_cache()
+                self.assertEqual(config.branch_prefix(root), 'shipyard')
+                self.assertIsNone(config._org_models(Path(root), None))
             with mock.patch.dict(os.environ, {'REPO': 'o/r', 'GH_TOKEN': 'tok'}, clear=True), mock.patch.object(
                 gh_tokens,
                 'run_gh',
                 side_effect=RuntimeError('gh auth login'),
+            ):
+                config.clear_cache()
+                with self.assertRaisesRegex(RuntimeError, 'Unable to fetch'):
+                    config.branch_prefix(root)
+            with mock.patch.dict(os.environ, {'REPO': 'o/r', 'GH_TOKEN': 'tok', 'GITHUB_ACTIONS': 'true'}, clear=True), mock.patch.object(
+                gh_tokens,
+                'run_gh',
+                side_effect=RuntimeError(
+                    'gh: To use GitHub CLI in a GitHub Actions workflow, set the GH_TOKEN environment variable.'
+                ),
             ):
                 config.clear_cache()
                 with self.assertRaisesRegex(RuntimeError, 'Unable to fetch'):
