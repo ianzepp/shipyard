@@ -477,13 +477,17 @@ class InvocationTests(unittest.TestCase):
         observed = {}
         real_run = subprocess.run
         def run(args, **kwargs):
-            if isinstance(args, list) and any(str(x).endswith('/agent/pi-json') for x in args):
+            if isinstance(args, list) and args[0] == 'docker':
                 observed['env'] = kwargs['env']
-                observed['prompt'] = Path(args[-3]).read_text()
-                Path(args[-1]).write_text(json.dumps({'outcome': 'complete', 'summary': 'ok', 'children': []}))
-                return subprocess.CompletedProcess(args, 0)
+                observed['args'] = args
+                mount = args[args.index('--mount') + 1]
+                stage = Path(mount.split(',')[1][4:])
+                observed['mode'] = stage.stat().st_mode & 0o777
+                observed['files'] = sorted(p.name for p in (stage / 'tools/lib').iterdir())
+                observed['prompt'] = (stage / 'prompt.md').read_text()
+                return subprocess.CompletedProcess(args, 0, json.dumps({'outcome': 'complete', 'summary': 'ok', 'children': []}), '')
             return real_run(args, **kwargs)
-        env = {'GH_TOKEN': 'gh-secret', 'GH_READ_TOKEN': 'read-secret', 'REPO_DIR': '/secret-checkout',
+        env = {'SHIPYARD_PASS_IMAGE': 'local/pass:1', 'GH_TOKEN': 'gh-secret', 'GH_READ_TOKEN': 'read-secret', 'REPO_DIR': '/secret-checkout',
                'SHIPYARD_LLM_ENV': json.dumps({'GH_TOKEN': 'gh-secret', 'ALIAS': 'gh-secret', 'MODEL_KEY': 'llm-secret'})}
         with tempfile.NamedTemporaryFile() as policy, mock.patch.dict(os.environ, env), \
              mock.patch.object(runner.config, 'resolve_models_toml', return_value=Path(policy.name)), \
@@ -493,6 +497,19 @@ class InvocationTests(unittest.TestCase):
             parent['body'] = 'z' * 100000
             result = runner.invoke(settings, 'verify', 1, parent, [], [])
         self.assertEqual(result['outcome'], 'complete')
+        self.assertIn('--read-only', observed['args'])
+        self.assertIn('--cap-drop=ALL', observed['args'])
+        self.assertIn(f'--user={os.getuid()}:{os.getgid()}', observed['args'])
+        self.assertEqual(observed['args'].count('--mount'), 1)
+        self.assertTrue(any(x.endswith('dst=/input,readonly') for x in observed['args']))
+        self.assertEqual(observed['mode'], 0o700)
+        self.assertEqual(observed['files'], ['config.py', 'drivers.py', 'gh_tokens.py', 'models.py'])
+        self.assertEqual([observed['args'][i+1] for i, arg in enumerate(observed['args']) if arg == '--env'],
+                         ['HOME=/tmp', 'SHIPYARD_LLM_ENV', 'MODELS_TOML'])
+        self.assertIn('--security-opt=no-new-privileges', observed['args'])
+        self.assertIn('--pull=never', observed['args'])
+        self.assertNotIn('--privileged', observed['args'])
+        self.assertNotIn('--pid=host', observed['args'])
         self.assertNotIn('GH_TOKEN', observed['env'])
         self.assertNotIn('GH_READ_TOKEN', observed['env'])
         self.assertNotIn('REPO_DIR', observed['env'])
@@ -504,6 +521,42 @@ class InvocationTests(unittest.TestCase):
         self.assertNotIn('gh-secret', observed['prompt'])
         self.assertIn('[section truncated]', observed['prompt'])
         self.assertLess(len(observed['prompt']), 85000)
+
+    def test_isolation_unavailable_fails_closed(self):
+        settings = self.settings()
+        with tempfile.NamedTemporaryFile() as policy, \
+             mock.patch.object(runner.config, 'resolve_models_toml', return_value=Path(policy.name)), \
+             mock.patch.object(runner, 'snapshot'), \
+             mock.patch.dict(os.environ, {'SHIPYARD_PASS_IMAGE': ''}), \
+             mock.patch.object(runner.subprocess, 'run') as run:
+            with self.assertRaisesRegex(ValueError, 'SHIPYARD_PASS_IMAGE'):
+                runner.invoke(settings, 'audit', 0, issue(), [], [])
+            run.assert_not_called()
+        with tempfile.NamedTemporaryFile() as policy, \
+             mock.patch.object(runner.config, 'resolve_models_toml', return_value=Path(policy.name)), \
+             mock.patch.object(runner, 'snapshot'), \
+             mock.patch.dict(os.environ, {'SHIPYARD_PASS_IMAGE': 'local/pass:1'}), \
+             mock.patch.object(runner.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1, '', 'no daemon')) as run:
+            with self.assertRaisesRegex(ValueError, 'isolated model invocation failed'):
+                runner.invoke(settings, 'audit', 0, issue(), [], [])
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.args[0][0], 'docker')
+
+    def test_timeout_removes_isolated_container(self):
+        calls = []
+        def run(args, **kwargs):
+            calls.append(args)
+            if args[1] == 'run':
+                raise subprocess.TimeoutExpired(args, 1600)
+            return subprocess.CompletedProcess(args, 0)
+        with tempfile.NamedTemporaryFile() as policy, \
+             mock.patch.object(runner.config, 'resolve_models_toml', return_value=Path(policy.name)), \
+             mock.patch.object(runner, 'snapshot'), \
+             mock.patch.dict(os.environ, {'SHIPYARD_PASS_IMAGE': 'local/pass:1'}), \
+             mock.patch.object(runner.subprocess, 'run', side_effect=run):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                runner.invoke(self.settings(), 'audit', 0, issue(), [], [])
+        self.assertEqual(calls[1], ['docker', 'rm', '-f', calls[0][calls[0].index('--name') + 1]])
 
     def test_real_pi_harness_uses_materialized_policy_and_scrubbed_driver(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -519,10 +572,26 @@ print(json.dumps({'type':'agent_end','messages':[{'role':'assistant','content':[
             policy = root / 'policy.toml'
             policy.write_text('[providers.mock]\ndriver = "command"\ncommand = ' + json.dumps([__import__('sys').executable, str(stub)]) +
                               '\n[[roles]]\nname = "auditor"\ntier = "t1"\n[[models]]\ntier = "t1"\nprovider = "mock"\nmodel = "test"\n')
-            with mock.patch.dict(os.environ, {'GH_TOKEN': 'gh-secret', 'CAPTURE': str(capture),
+            # Exercise the real harness with a simulated container boundary. Isolation
+            # arguments are checked separately; this test needs no Docker daemon.
+            real_run = subprocess.run
+            def run(args, **kwargs):
+                if isinstance(args, list) and args[0] == 'docker':
+                    stage = Path(args[args.index('--mount') + 1].split(',')[1][4:])
+                    env = {'PATH': os.environ['PATH'], 'HOME': str(stage), 'CAPTURE': str(capture),
+                           'SHIPYARD_LLM_ENV': kwargs['env']['SHIPYARD_LLM_ENV'],
+                           'MODELS_TOML': str(stage / 'models.toml')}
+                    out = stage / 'result.json'
+                    proc = real_run(['python3', str(stage / 'tools/agent/pi-json'), '--trusted-ref', 'origin/main',
+                                     '--max-seconds', '1500', '--role', args[-1], str(stage / 'prompt.md'),
+                                     str(stage / 'schema.json'), str(out)], cwd=stage / 'checkout', env=env,
+                                    capture_output=True, text=True)
+                    return subprocess.CompletedProcess(args, proc.returncode, out.read_text() if out.exists() else '', proc.stderr)
+                return real_run(args, **kwargs)
+            with mock.patch.dict(os.environ, {'SHIPYARD_PASS_IMAGE': 'local/pass:1', 'GH_TOKEN': 'gh-secret', 'CAPTURE': str(capture),
                                               'SHIPYARD_LLM_ENV': '{"GH_TOKEN":"gh-secret"}'}), \
                  mock.patch.object(runner.config, 'resolve_models_toml', return_value=policy), \
-                 mock.patch.object(runner, 'snapshot'):
+                 mock.patch.object(runner, 'snapshot'), mock.patch.object(runner.subprocess, 'run', side_effect=run):
                 result = runner.invoke(self.settings(), 'audit', 0, issue(), [], [])
             self.assertEqual(result['summary'], 'verified')
             self.assertEqual(json.loads(capture.read_text()), {'gh': None, 'llm': None, 'read_only': '1'})
