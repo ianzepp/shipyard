@@ -5,7 +5,7 @@ import json
 import os
 import re
 from dataclasses import dataclass, field
-from typing import Mapping
+from typing import Any, Mapping
 
 
 @dataclass
@@ -75,40 +75,94 @@ def _providers(cfg: dict) -> dict[str, ProviderConfig]:
     return result
 
 
-_LEGACY = {
-    "default": ("opencode-go", "opencode-go", "deepseek-v4.1-flash", "", 30, "t2"),
-    "deepseek-flash": ("deepseek", "deepseek", "deepseek-flash", "high", 30, "t2"),
-    "glm-5.4": ("zai", "zai", "glm-5.4", "high", 45, "t1"),
-    "glm-5.3": ("zai", "zai", "glm-5.3", "high", 45, "t1"),
-    "glm-5.3-flash": ("zai", "zai", "glm-5.3-flash", "max", 30, "t2"),
-    "qwen4-35b-a3b": ("pepper", "pepper", "qwen4-35b-a3b", "low", 30, "t3"),
-    "sol": ("codex", "codex", "gpt-6.2-sol", "medium", 40, "t0"),
-    "terra": ("codex", "codex", "gpt-6.1-terra", "medium", 30, "t1"),
-    "luna": ("codex", "codex", "gpt-6-luna", "xhigh", 30, "t2"),
-    "luna-go": ("opencode-go", "opencode-go-luna", "gpt-6-luna", "xhigh", 30, "t2"),
-}
-
-
 def configured_tiers(cfg: dict) -> list[str]:
     """Return every tier named by a model row, ordered highest to lowest."""
     return sorted({row["tier"] for row in cfg.get("models", [])
                    if isinstance(row, dict) and isinstance(row.get("tier"), str) and row["tier"]})
 
 
-def legacy_model(name: str) -> tuple[str, str]:
-    if name not in _LEGACY:
-        raise ValueError(f"unknown legacy lane {name!r}")
-    return _LEGACY[name][0], _LEGACY[name][2]
+def model_alias(row: Mapping[str, Any], cfg: dict | None = None) -> str:
+    """Canonical concrete selector for a `[[models]]` row.
+
+    Uses explicit `alias` if configured; otherwise `model` if unique across configured providers,
+    or `provider/model` when multiple providers share the same model ID.
+    """
+    alias = str(row.get("alias") or "").strip()
+    if alias:
+        return alias
+    mod = str(row.get("model") or "").strip()
+    prov = str(row.get("provider") or "").strip()
+    if cfg and prov and mod:
+        provs_for_mod = {
+            str(r.get("provider") or "").strip()
+            for r in cfg.get("models", [])
+            if isinstance(r, dict) and r.get("model") == mod and r.get("provider")
+        }
+        if len(provs_for_mod) > 1:
+            return f"{prov}/{mod}"
+    return mod
 
 
-def legacy_tier(name: str) -> str:
-    if name not in _LEGACY:
-        raise ValueError(f"unknown legacy lane {name!r}")
-    return _LEGACY[name][5]
+def resolve_model_selector(
+    cfg: dict,
+    selector: str,
+    *,
+    tier: str | None = None,
+    include_disabled: bool = False,
+) -> dict | None:
+    """Resolve a concrete model selector (`provider/model`, `alias`, or `model`) from `cfg["models"]`.
+
+    Enabled rows (and enabled providers) are checked in deterministic `(tier_match, order, tier)`
+    order so a repository's `models.toml` is the single source of truth with zero hardcoded model names.
+    """
+    sel = str(selector or "").strip()
+    if not sel:
+        return None
+    provs = cfg.get("providers") if isinstance(cfg.get("providers"), dict) else {}
+    rows = []
+    for r in cfg.get("models", []):
+        if not isinstance(r, dict) or not r.get("provider") or not r.get("model"):
+            continue
+        if not include_disabled:
+            if not r.get("enabled", True):
+                continue
+            pcfg = provs.get(r["provider"])
+            if isinstance(pcfg, dict) and not pcfg.get("enabled", True):
+                continue
+        rows.append(r)
+    rows.sort(key=lambda r: (0 if (tier and r.get("tier") == tier) else 1, r.get("order", 99), str(r.get("tier") or "")))
+    if "/" in sel:
+        prov, mod = sel.split("/", 1)
+        for r in rows:
+            if r.get("provider") == prov and r.get("model") == mod:
+                return r
+    for r in rows:
+        alias = str(r.get("alias") or "").strip()
+        if alias and alias == sel:
+            return r
+    for r in rows:
+        if r.get("model") == sel:
+            return r
+    return None
+
+
+def model_selector_map(cfg: dict) -> dict[str, tuple[str, str]]:
+    """Map every configured concrete selector (`model`, `provider/model`, optional `alias`) to `(provider, model)`."""
+    out: dict[str, tuple[str, str]] = {}
+    rows = [r for r in cfg.get("models", []) if isinstance(r, dict) and r.get("provider") and r.get("model")]
+    rows.sort(key=lambda r: (not r.get("enabled", True), r.get("order", 99), str(r.get("tier") or "")))
+    for r in rows:
+        pm = (str(r["provider"]), str(r["model"]))
+        out.setdefault(f"{pm[0]}/{pm[1]}", pm)
+        out.setdefault(pm[1], pm)
+        alias = str(r.get("alias") or "").strip()
+        if alias:
+            out.setdefault(alias, pm)
+    return out
 
 
 def resolve_candidates(cfg: dict, *, role: str | None = None, tier: str | None = None,
-                       legacy_name: str | None = None) -> list[ModelCandidate]:
+                       model_name: str | None = None, legacy_name: str | None = None) -> list[ModelCandidate]:
     providers = _providers(cfg)
 
     def rows(kind, key, value):
@@ -145,19 +199,13 @@ def resolve_candidates(cfg: dict, *, role: str | None = None, tier: str | None =
         if not selected:
             raise ValueError(f"no enabled model for tier {tier!r}")
         return [candidate(row) for row in selected]
-    if legacy_name:
-        if legacy_name not in _LEGACY:
-            raise ValueError(f"unknown legacy lane {legacy_name!r}")
-        name, route, model, reasoning, budget, _ = _LEGACY[legacy_name]
-        matches = [r for r in rows("models", "provider", name)
-                   if r.get("model") == model]
-        row = {"provider": name, "route": route, "model": model,
-               "reasoning": reasoning, "budget_min": budget}
-        if matches:
-            row.update(matches[0])
-            row["route"] = matches[0].get("route") or route
-        return [candidate(row)]
-    raise ValueError("pass role, tier, or legacy_name")
+    selector = model_name or legacy_name
+    if selector:
+        matched = resolve_model_selector(cfg, selector)
+        if not matched:
+            raise ValueError(f"unknown or disabled model selector {selector!r}")
+        return [candidate(matched)]
+    raise ValueError("pass role, tier, or model_name")
 
 
 def parse_llm_env(raw: str) -> dict[str, str]:

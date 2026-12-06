@@ -1,6 +1,15 @@
 import unittest
 
-from models import ProviderConfig, build_provider_env, configured_tiers, legacy_model, legacy_tier, parse_llm_env, resolve_candidates
+from models import (
+    ProviderConfig,
+    build_provider_env,
+    configured_tiers,
+    model_alias,
+    model_selector_map,
+    parse_llm_env,
+    resolve_candidates,
+    resolve_model_selector,
+)
 
 
 class ModelsTest(unittest.TestCase):
@@ -33,7 +42,7 @@ class ModelsTest(unittest.TestCase):
 
     def test_candidates(self):
         cfg = {'providers': {'p': {'driver': 'codex'}},
-               'models': [{'tier': 't1', 'provider': 'p', 'model': 'a', 'order': 2},
+               'models': [{'tier': 't1', 'provider': 'p', 'model': 'a', 'order': 2, 'alias': 'alpha'},
                           {'tier': 't1', 'provider': 'p', 'model': 'b', 'order': 1, 'budget_min': 4}],
                'roles': [{'name': 'review', 'tier': 't1', 'budget_min': 3},
                          {'name': 'plan', 'provider': 'p', 'route': 'custom', 'model': 'c'}]}
@@ -44,9 +53,13 @@ class ModelsTest(unittest.TestCase):
         self.assertEqual([c.budget_s for c in resolve_candidates(cfg, role='review')], [180, 180])
         self.assertEqual(resolve_candidates(cfg, role='plan')[0].route, 'custom')
         self.assertEqual(configured_tiers(cfg), ['t1'])
-        self.assertEqual(legacy_model('luna-go'), ('opencode-go', 'gpt-6-luna'))
-        self.assertEqual(legacy_tier('luna-go'), 't2')
-        self.assertEqual(resolve_candidates({}, legacy_name='luna-go')[0].route, 'opencode-go-luna')
+        self.assertEqual(model_alias(cfg['models'][0]), 'alpha')
+        self.assertEqual(model_alias(cfg['models'][1]), 'b')
+        self.assertEqual(resolve_candidates(cfg, model_name='alpha')[0].model, 'a')
+        self.assertEqual(resolve_candidates(cfg, model_name='p/a')[0].model, 'a')
+        self.assertEqual(resolve_candidates(cfg, legacy_name='b')[0].budget_s, 240)
+        self.assertEqual(model_selector_map(cfg)['alpha'], ('p', 'a'))
+        self.assertEqual(model_selector_map(cfg)['p/b'], ('p', 'b'))
         with self.assertRaisesRegex(ValueError, 'invalid driver'):
             resolve_candidates({'providers': {'p': {'driver': 'wrong'}}}, tier='t1')
         with self.assertRaisesRegex(ValueError, 'requires command'):
@@ -65,35 +78,55 @@ class ModelsTest(unittest.TestCase):
         self.assertNotIn('GH_TOKEN', result)
         self.assertNotIn('GIT_CONFIG_KEY_0', result)
 
-    def test_legacy_overrides_and_role_order(self):
-        cfg = {'models': [{'tier': 't2', 'provider': 'opencode-go', 'model': 'gpt-6-luna',
-                           'route': '', 'reasoning': 'low', 'budget_min': 9},
+    def test_config_driven_selectors_and_role_order(self):
+        cfg = {'models': [{'tier': 't2', 'provider': 'prov-a', 'model': 'custom-v9',
+                           'alias': 'fast-lane', 'route': 'custom-route', 'reasoning': 'low', 'budget_min': 9},
                           {'tier': 't2', 'provider': 'x', 'model': 'ignored'}],
                'roles': [{'name': 'r', 'provider': 'x', 'model': 'disabled', 'enabled': False},
                          {'name': 'r', 'provider': 'x', 'model': 'last', 'order': 2},
                          {'name': 'r', 'provider': 'x', 'model': 'first', 'order': 1}]}
-        c = resolve_candidates(cfg, legacy_name='luna-go')[0]
-        self.assertEqual((c.route, c.reasoning, c.budget_s), ('opencode-go-luna', 'low', 540))
+        c = resolve_candidates(cfg, model_name='fast-lane')[0]
+        self.assertEqual((c.provider, c.route, c.model, c.reasoning, c.budget_s),
+                         ('prov-a', 'custom-route', 'custom-v9', 'low', 540))
+        self.assertEqual(resolve_candidates(cfg, model_name='custom-v9')[0].route, 'custom-route')
         self.assertEqual([c.model for c in resolve_candidates(cfg, role='r')], ['first', 'last'])
         with self.assertRaisesRegex(ValueError, 'no enabled role'):
             resolve_candidates(cfg, role='missing')
         with self.assertRaisesRegex(ValueError, 'no enabled model'):
             resolve_candidates(cfg, tier='t0')
-        with self.assertRaisesRegex(ValueError, 'unknown legacy lane'):
-            resolve_candidates(cfg, legacy_name='missing')
+        with self.assertRaisesRegex(ValueError, 'unknown or disabled model selector'):
+            resolve_candidates(cfg, model_name='missing')
 
-    def test_legacy_model_matches_enabled_rows_across_tiers_in_order(self):
+    def test_selector_matches_enabled_rows_across_tiers_in_order(self):
         cfg = {'models': [
-            {'tier': 't1', 'provider': 'codex', 'model': 'gpt-6.1-terra',
-             'route': 'disabled', 'order': 0, 'enabled': False},
-            {'tier': 't2', 'provider': 'codex', 'model': 'gpt-6.1-terra',
-             'route': 'later', 'order': 3},
-            {'tier': 't3', 'provider': 'codex', 'model': 'gpt-6.1-terra',
-             'route': 'chosen', 'order': 1},
+            {'tier': 't1', 'provider': 'p', 'model': 'shared-m',
+             'alias': 'sh', 'route': 'disabled', 'order': 0, 'enabled': False},
+            {'tier': 't2', 'provider': 'p', 'model': 'shared-m',
+             'alias': 'sh', 'route': 'later', 'order': 3},
+            {'tier': 't3', 'provider': 'p', 'model': 'shared-m',
+             'alias': 'sh', 'route': 'chosen', 'order': 1},
         ]}
-        self.assertEqual(resolve_candidates(cfg, legacy_name='terra')[0].route, 'chosen')
+        self.assertEqual(resolve_candidates(cfg, model_name='sh')[0].route, 'chosen')
+        self.assertEqual(resolve_candidates(cfg, model_name='shared-m')[0].route, 'chosen')
         cfg['models'][1]['enabled'] = cfg['models'][2]['enabled'] = False
-        self.assertEqual(resolve_candidates(cfg, legacy_name='terra')[0].route, 'codex')
+        self.assertIsNone(resolve_model_selector(cfg, 'sh'))
+        self.assertIsNotNone(resolve_model_selector(cfg, 'sh', include_disabled=True))
+        with self.assertRaisesRegex(ValueError, 'unknown or disabled model selector'):
+            resolve_candidates(cfg, model_name='sh')
+
+    def test_duplicate_model_across_providers_qualifies_alias_and_honors_provider_disable(self):
+        cfg = {
+            'providers': {'p1': {'enabled': False}, 'p2': {'enabled': True}},
+            'models': [
+                {'tier': 't1', 'provider': 'p1', 'model': 'shared', 'order': 1},
+                {'tier': 't1', 'provider': 'p2', 'model': 'shared', 'order': 2},
+            ],
+        }
+        self.assertEqual(model_alias(cfg['models'][0], cfg), 'p1/shared')
+        self.assertEqual(model_alias(cfg['models'][1], cfg), 'p2/shared')
+        # Provider p1 is disabled so bare 'shared' resolves to p2, and p1/shared is rejected.
+        self.assertEqual(resolve_candidates(cfg, model_name='shared')[0].provider, 'p2')
+        self.assertIsNone(resolve_model_selector(cfg, 'p1/shared'))
 
     def test_provider_schema(self):
         cfg = ProviderConfig('p', driver='command', command=['tool', '--arg'], usage_limit=['429'], extra_args=['-x'])

@@ -171,24 +171,24 @@ class RunDriverTest(unittest.TestCase):
             stub.write_text("#!/usr/bin/env python3\nimport json, os\nfrom pathlib import Path\nPath(os.environ['CAPTURE']).write_text(json.dumps(dict(os.environ)))\nprint(json.dumps({'type':'agent_end','messages':[{'role':'assistant','content':[{'type':'text','text':'done'}]}]}))\n")
             stub.chmod(0o755)
             cfg = root / 'models.toml'
-            cfg.write_text('[providers.codex]\ndriver="command"\ncommand=[' + json.dumps(str(stub)) + ']\n'
-                           '[[models]]\ntier="t3"\nprovider="codex"\nmodel="gpt-6.1-terra"\n'
-                           'route="custom"\nreasoning="high"\nbudget_min=7\n')
+            cfg.write_text('[providers.p]\ndriver="command"\ncommand=[' + json.dumps(str(stub)) + ']\n'
+                           '[[models]]\ntier="t3"\nprovider="p"\nmodel="custom-model-v2"\n'
+                           'alias="custom-alias"\nroute="custom"\nreasoning="high"\nbudget_min=7\n')
             env = dict(os.environ, MODELS_TOML=str(cfg), REPO_DIR=str(root), CAPTURE=str(root / 'capture'))
             env.pop('GITHUB_EVENT_NAME', None)
             env.pop('SHIPYARD_TRUSTED_REF', None)
             script = Path(__file__).resolve().parents[1] / 'agent/run-driver'
             snapshot, prompt, actions, final, usage = [root / x for x in ('snapshot', 'prompt', 'actions', 'final', 'usage')]
             prompt.write_text('brief')
-            resolved = subprocess.run([sys.executable, str(script), '--resolve', 'terra', str(snapshot)], env=env, check=True, capture_output=True, text=True)
-            self.assertIn('PI_MODEL=custom/gpt-6.1-terra', resolved.stdout)
+            resolved = subprocess.run([sys.executable, str(script), '--resolve', 'custom-alias', str(snapshot)], env=env, check=True, capture_output=True, text=True)
+            self.assertIn('PI_MODEL=custom/custom-model-v2', resolved.stdout)
             self.assertIn('PI_THINKING=high', resolved.stdout)
             self.assertIn('TOML_BUDGET_S=420', resolved.stdout)
             subprocess.run([sys.executable, str(script), *map(str, (snapshot, prompt, actions, final, usage))], env=env, check=True, capture_output=True)
             dispatched = json.loads((root / 'capture').read_text())
-            self.assertEqual(dispatched['SHIPYARD_MODEL'], 'gpt-6.1-terra')
+            self.assertEqual(dispatched['SHIPYARD_MODEL'], 'custom-model-v2')
             self.assertEqual(dispatched['SHIPYARD_REASONING'], 'high')
-            self.assertEqual(json.loads(usage.read_text())['candidate'], 'custom/gpt-6.1-terra')
+            self.assertEqual(json.loads(usage.read_text())['candidate'], 'custom/custom-model-v2')
 
     def test_implementer_writes_events_and_uses_frozen_configuration(self):
         import subprocess

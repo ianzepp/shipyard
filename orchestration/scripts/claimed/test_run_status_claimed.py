@@ -65,8 +65,11 @@ class ClaimedTierTests(unittest.TestCase):
         self.assertEqual(tiers, ['t0', 't1', 't2', 't3'])
         self.assertEqual(claimed.issue_tier({'agent:t3'}, tiers), 't3')
         self.assertEqual(claimed.select_agent_arg(cfg, 't3', {}, {}), 't3')
-        cfg['models'][-1].update(provider='codex', model='gpt-6.1-terra')
-        self.assertEqual(claimed.concrete_tier(cfg, 'terra'), 't3')
+        cfg['models'][-1].update(provider='custom-prov', model='brand-new-model', alias='bnm')
+        self.assertEqual(claimed.concrete_tier(cfg, 'brand-new-model'), 't3')
+        self.assertEqual(claimed.concrete_tier(cfg, 'bnm'), 't3')
+        self.assertEqual(claimed.explicit_concrete_agent(cfg, {'agent:brand-new-model'}, tiers), 'brand-new-model')
+        self.assertEqual(claimed.explicit_concrete_agent(cfg, {'agent:bnm'}, tiers), 'bnm')
 
     def test_t3_issue_dispatches_with_the_t3_lane(self):
         claimed = self.load()

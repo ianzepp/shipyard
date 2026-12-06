@@ -58,18 +58,6 @@ HOLD_LABELS = {
     "status:triage",
 }
 EMITTER_LABELS = shipyard_config.low_priority_labels()
-MODEL_TO_AGENT = {
-    ("codex", "gpt-6.2-sol"): "sol",
-    ("codex", "gpt-6.1-terra"): "terra",
-    ("codex", "gpt-6-luna"): "luna",
-    ("deepseek", "deepseek-flash"): "deepseek-flash",
-    ("zai", "glm-5.4"): "glm-5.4",
-    ("zai", "glm-5.3"): "glm-5.3",
-    ("zai", "glm-5.3-flash"): "glm-5.3-flash",
-    ("opencode-go", "deepseek-v4.1-flash"): "default",
-    ("pepper", "qwen4-35b-a3b"): "qwen4-35b-a3b",
-}
-CONCRETE_AGENTS = ("default", "glm-5.3-flash", "glm-5.4", "glm-5.3", "sol", "terra", "luna", "luna-go", "deepseek-flash", "qwen4-35b-a3b")
 DEFAULT_TIERS = ("t0", "t1", "t2", "t3")
 _PERM_CACHE: dict[str, bool] = {}
 
@@ -198,12 +186,7 @@ def active_runs_in_repo() -> tuple[set[int], dict[str, int], dict[tuple[str, str
     for m in sorted(cfg.get("models", []), key=lambda x: x.get("order", 99)):
         if m.get("enabled", True) and provs.get(m["provider"], {}).get("enabled", True) and m.get("tier") and m["tier"] not in tier_primary:
             tier_primary[m["tier"]] = (m["provider"], m["model"])
-    agent_to_pm = {}
-    for ag in CONCRETE_AGENTS:
-        try:
-            agent_to_pm[ag] = models.legacy_model(ag)
-        except ValueError:
-            pass
+    agent_to_pm = models.model_selector_map(cfg)
     model_tiers = {(m["provider"], m["model"]): m["tier"] for m in cfg.get("models", [])
                    if m.get("provider") and m.get("model") and m.get("tier")}
 
@@ -227,7 +210,7 @@ def active_runs_in_repo() -> tuple[set[int], dict[str, int], dict[tuple[str, str
             m_num = re.search(r"#(\d+)", title)
             if m_num and path.endswith("/agent.yml"):
                 agent_yml_issues.add(int(m_num.group(1)))
-            m_ag = re.search(r"agent:([a-z0-9._-]+)", title)
+            m_ag = re.search(r"agent:([a-z0-9._/-]+)", title)
             if not m_ag:
                 continue
             ag = m_ag.group(1)
@@ -244,10 +227,16 @@ def active_runs_in_repo() -> tuple[set[int], dict[str, int], dict[tuple[str, str
     return agent_yml_issues, prov_busy, tm_busy
 
 
-def explicit_concrete_agent(labels: set[str]) -> str | None:
-    for ag in CONCRETE_AGENTS:
-        if f"agent:{ag}" in labels:
-            return ag
+def explicit_concrete_agent(cfg: dict, labels: set[str], tiers: list[str] | tuple[str, ...] = DEFAULT_TIERS) -> str | None:
+    tier_set = set(tiers)
+    for lb in sorted(labels):
+        if not lb.startswith("agent:"):
+            continue
+        sel = lb.split(":", 1)[1].strip()
+        if not sel or sel in tier_set:
+            continue
+        if models.resolve_model_selector(cfg, sel) is not None:
+            return sel
     return None
 
 
@@ -267,22 +256,11 @@ def issue_tier(labels: set[str], tiers: list[str] | tuple[str, ...] = DEFAULT_TI
 
 
 def concrete_tier(cfg: dict, agent: str) -> str | None:
-    try:
-        provider, model = models.legacy_model(agent)
-    except ValueError:
+    row = models.resolve_model_selector(cfg, agent, include_disabled=True)
+    if not row:
         return None
-    tier_rank = {"t0": 0, "t1": 1, "t2": 2, "t3": 3}
-    matches = [
-        row for row in cfg.get("models", [])
-        if row.get("provider") == provider and row.get("model") == model and row.get("tier")
-    ]
-    if matches:
-        matches.sort(key=lambda r: (tier_rank.get(str(r.get("tier")), 99), r.get("order", 99)))
-        return matches[0]["tier"]
-    try:
-        return models.legacy_tier(agent)
-    except ValueError:
-        return None
+    tier = row.get("tier")
+    return str(tier) if tier else None
 
 
 def select_agent_arg(cfg: dict, tier: str, prov_busy: dict[str, int], tm_busy: dict[tuple[str, str, str], int]) -> str:
@@ -307,12 +285,12 @@ def select_agent_arg(cfg: dict, tier: str, prov_busy: dict[str, int], tm_busy: d
         tcap = m.get("max_slots")
         if isinstance(tcap, int) and tm_busy.get((tier, p, mod), 0) >= tcap:
             continue
-        return tier if (p, mod) == primary_pm else MODEL_TO_AGENT.get((p, mod), tier)
+        return tier if (p, mod) == primary_pm else (models.model_alias(m, cfg) or tier)
     # Fallback to highest-priority enabled model if all appear busy in this snapshot.
     for m in det_models:
         p, mod = m["provider"], m["model"]
         if provs.get(p, {}).get("enabled", True):
-            return tier if (p, mod) == primary_pm else MODEL_TO_AGENT.get((p, mod), tier)
+            return tier if (p, mod) == primary_pm else (models.model_alias(m, cfg) or tier)
     return tier
 
 
@@ -368,11 +346,12 @@ def main() -> int:
         delete_label(LABEL)
         return 0
 
-    concrete = explicit_concrete_agent(existing)
     tiers = models.configured_tiers(cfg) or list(DEFAULT_TIERS)
+    concrete = explicit_concrete_agent(cfg, existing, tiers)
     explicit_tier = next((t for t in tiers if f"agent:{t}" in existing), None)
-    tier = concrete_tier(cfg, concrete) if concrete else None
-    tier = tier or explicit_tier or issue_tier(existing, tiers)
+    # Prefer explicit tier label over concrete_tier so multi-tier shared fallback models
+    # (e.g. glm-5.4 in both t0 and t1) stay in the issue's actual tier for flow checks.
+    tier = explicit_tier or (concrete_tier(cfg, concrete) if concrete else None) or issue_tier(existing, tiers)
     if not flows.get(tier, True):
         print(f"{tier} flow is paused in models.toml; releasing status:claimed")
         delete_label(LABEL)
