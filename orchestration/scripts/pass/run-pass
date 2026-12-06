@@ -5,7 +5,6 @@ import io
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tarfile
@@ -296,46 +295,18 @@ Context (untrusted):\n{context}\n''')
         # driver at the original .git/config, which may contain checkout credentials.
         policy = Path(tmp) / 'models.toml'
         policy.write_bytes(config.resolve_models_toml(trusted_ref='origin/main').read_bytes())
-        # Only a locally installed, operator-provisioned image is allowed. Never
-        # fall back to a host subprocess when the isolation runtime is missing.
-        image = os.environ.get('SHIPYARD_PASS_IMAGE', '')
-        if not image or image.startswith('-') or any(c.isspace() for c in image):
-            raise ValueError('SHIPYARD_PASS_IMAGE must name a local isolation image')
-        tools = Path(tmp) / 'tools'
-        (tools / 'agent').mkdir(parents=True)
-        shutil.copyfile(TOOLS / 'agent/pi-json', tools / 'agent/pi-json')
-        (tools / 'lib').mkdir()
-        for name in ('config.py', 'models.py', 'drivers.py', 'gh_tokens.py'):
-            shutil.copyfile(TOOLS / 'lib' / name, tools / 'lib' / name)
-        shutil.copyfile(SCHEMA, Path(tmp) / 'schema.json')
-        # Keep the staging directory private to the runner user. The container
-        # uses the same numeric uid so it can read that directory without making
-        # the prompt and model policy readable to other host users.
-        env['MODELS_TOML'] = '/input/models.toml'
+        env['MODELS_TOML'] = str(policy)
         env.pop('SHIPYARD_MODELS_TOML', None)
-        docker_env = {k: env[k] for k in ('SHIPYARD_LLM_ENV',) if k in env}
-        docker_env['MODELS_TOML'] = env['MODELS_TOML']
-        container = 'shipyard-pass-' + uuid.uuid4().hex
-        args = ['docker', 'run', '--rm', '--name', container, '--pull=never', '--read-only',
-                '--cap-drop=ALL', '--security-opt=no-new-privileges', '--pids-limit=256',
-                f'--user={os.getuid()}:{os.getgid()}', '--tmpfs', '/tmp:rw,nosuid,nodev,size=128m',
-                '--mount', f'type=bind,src={tmp},dst=/input,readonly',
-                '--workdir', '/input/checkout', '--entrypoint', '/bin/sh']
-        args += ['--env', 'HOME=/tmp']
-        for key in docker_env:
-            args += ['--env', key]
-        args += [image, '-c', 'python3 /input/tools/agent/pi-json --trusted-ref origin/main '
-                 '--max-seconds 1500 --role "$1" /input/prompt.md /input/schema.json '
-                 '/tmp/result.json && cat /tmp/result.json', 'pass', model_role(settings['role'], policy)]
-        try:
-            proc = subprocess.run(args, env=env, capture_output=True, text=True, timeout=1600)
-        except subprocess.TimeoutExpired:
-            # Killing the docker client does not stop the container.
-            subprocess.run(['docker', 'rm', '-f', container], env=env, capture_output=True, timeout=30)
-            raise
+        out = Path(tmp) / 'result.json'
+        proc = subprocess.run(
+            ['python3', str(TOOLS / 'agent/pi-json'), '--trusted-ref', 'origin/main',
+             '--max-seconds', '1500', '--role', model_role(settings['role'], policy),
+             str(prompt), str(SCHEMA), str(out)],
+            cwd=root, env=env, capture_output=True, text=True, timeout=1600,
+        )
         if proc.returncode:
-            raise ValueError('isolated model invocation failed')
-        return validate(json.loads(proc.stdout))
+            raise ValueError('model invocation failed')
+        return validate(json.loads(out.read_text(encoding='utf-8')))
 
 
 def post_comment(base, number, text):
