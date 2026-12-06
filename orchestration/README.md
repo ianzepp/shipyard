@@ -464,9 +464,9 @@ label triggers must be trusted.
 Generate the optional caller with `orchestration/bootstrap <owner>/<repo>
 --workflows .github/workflows --include-pass` (add `--ref` to pin the reusable
 workflow). It listens for labeled/closed issues and manual `issue`/`label`
-dispatches. **Availability:** this revision has the pass scripts but not
-`.github/workflows/shipyard-pass.yml`; the generated caller requires a ref that
-provides that reusable workflow and its matching inputs before it can run.
+dispatches. The caller grants `checks: read` as required by the reusable pass
+workflow. On public repositories, the account used by `clock` to dispatch must
+also be trusted by the repository; otherwise the resolver rejects the wakeup.
 
 ## Portable clock and watchdog
 

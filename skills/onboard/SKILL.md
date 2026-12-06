@@ -227,9 +227,9 @@ triggers must be trusted.
 
 Scaffold the optional caller with `./orchestration/bootstrap <owner>/<repo>
 --workflows .github/workflows --include-pass`. It listens for labeled/closed
-issues and manual `issue`/`label` dispatches. The current revision does not
-contain the required reusable `shipyard-pass.yml`: use a `--ref` that provides
-it with matching inputs before enabling the caller. With safety sweeps enabled,
+issues and manual `issue`/`label` dispatches. The caller grants `checks: read`
+for the reusable pass workflow. On public repositories, the account used by
+`clock` to dispatch must be trusted by the repository. With safety sweeps enabled,
 `clock` recovers dropped close webhooks by dispatching at most one eligible,
 unblocked, unfinished pass parent per tick when its latest round's children are
 closed (or it has never run); it skips active runs and human holds. `--dry-run`
