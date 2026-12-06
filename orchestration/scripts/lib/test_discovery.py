@@ -58,6 +58,12 @@ class DiscoveryTests(unittest.TestCase):
         self.assertFalse(result)
         self.assertEqual(len(calls), 1)
 
+    def test_malformed_repository_urls_fail_closed(self):
+        path = "repos/owner/repo/issues/1/parent"
+        for url in ["not-a-url", "https://api.github.com/repos/other", "https://api.github.com/repos/other/repo?x=1", "https://api.github.com:bad/repos/other/repo", "https://user@api.github.com/repos/other/repo"]:
+            with self.subTest(url=url), self.assertRaisesRegex(discovery.DiscoveryLookupError, "repository URL"):
+                self.lookup({path: issue(2) | {"repository_url": url}}, issue=issue(1))
+
     def test_cycle_and_depth_overflow(self):
         base = "repos/owner/repo/issues/"
         with self.assertRaisesRegex(discovery.DiscoveryLookupError, "cycle"):

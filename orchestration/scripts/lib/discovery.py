@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import re
 import sys
+from urllib.parse import urlsplit
 
 try:
     from . import gh_tokens
@@ -42,8 +43,16 @@ def _issue(value, number=None):
         raise DiscoveryLookupError("malformed issue number")
     has_discovery_label(value.get("labels"))
     url = value.get("repository_url")
-    if url is not None and (not isinstance(url, str) or not url):
-        raise DiscoveryLookupError("malformed repository URL")
+    if url is not None:
+        if not isinstance(url, str) or not re.fullmatch(r"https?://[^/\s?#]+/repos/[^/\s?#]+/[^/\s?#]+", url, re.IGNORECASE):
+            raise DiscoveryLookupError("malformed repository URL")
+        try:
+            parsed = urlsplit(url)
+            if not parsed.hostname or parsed.username is not None or parsed.password is not None:
+                raise DiscoveryLookupError("malformed repository URL")
+            parsed.port  # Validate the port, if present.
+        except ValueError as exc:
+            raise DiscoveryLookupError("malformed repository URL") from exc
     return value
 
 
