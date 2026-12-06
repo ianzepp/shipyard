@@ -51,6 +51,7 @@ class NamespaceTests(unittest.TestCase):
              mock.patch.object(claimed, "MODELS_TOML", Path(td) / "absent"), \
              mock.patch.object(claimed, "AGENT_SCRIPT", SCRIPTS / "agent/run-agent"), \
              mock.patch.object(claimed, "gh_json", side_effect=[{"private": True}, {"state": "open", "labels": [{"name": "status:claimed"}]}]), \
+             mock.patch.object(claimed.discovery, "is_discovery", return_value=False), \
              mock.patch.object(claimed, "has_open_pr", return_value=False), \
              mock.patch.object(claimed, "active_runs_in_repo", return_value=(set(), {}, {})), \
              mock.patch.object(claimed, "maybe_route_rejection"), \

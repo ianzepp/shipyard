@@ -58,8 +58,8 @@ WIP_PREFIX="$BRANCH_PREFIX/wip/$ISSUE"
 HERE=$RUNNER_TEMP/agent-tools
 mkdir -p "$HERE" && TOOLS=${ORG_TOOLS:-$WORK/.github}
 find "$TOOLS/agent" -maxdepth 1 -type f -exec cp {} "$HERE/" \;
+rm -rf "$RUNNER_TEMP/lib"
 if [ -d "$TOOLS/lib" ]; then
-  rm -rf "$RUNNER_TEMP/lib"
   cp -R "$TOOLS/lib" "$RUNNER_TEMP/lib"
 fi
 rm -rf "$RUNNER_TEMP/archetypes"
@@ -73,6 +73,14 @@ T0=$(date +%s)
 PHASE="starting"; DETAIL=""; COMMENT_ID=""; FROM="?"; MAIN="?"; OUTCOME=""; NEXT_FEEDBACK=""
 MODE=${MODE:-implement}
 ROUND=${ROUND:-1}; FEEDBACK=${FEEDBACK:-}
+# Independently enforce the no-PR boundary, including direct workflow dispatches.
+python3 "$RUNNER_TEMP/lib/discovery.py" "$REPO" "$ISSUE"
+DISCOVERY_RC=$?
+case "$DISCOVERY_RC" in
+  0) MODE=discovery ;;
+  1) ;;
+  *) echo "discovery lookup failed; refusing to run" >&2; exit 2 ;;
+esac
 # One status comment per issue across every round: find it by its marker, else create it.
 MARK='<!-- agent-status -->'
 COMMENT_ID=$("$SHIPYARD_CLI" api --paginate "repos/$REPO/issues/$ISSUE/comments" \
@@ -252,7 +260,7 @@ save_wip() {
 
 fail() {
   say "$1"
-  save_wip
+  [ "$MODE" = discovery ] || save_wip
   local reply="" saved=""
   [ -s "$FINAL" ] && reply=$(printf '\n\nThe agent'\''s last reply:\n\n> %s' "$(tail -c 1200 "$FINAL" | sed 's/^/> /' | sed '1s/^> //')")
   [ -n "$WIP_SAVED" ] && saved=$(printf '\n\nThe unfinished work is saved as `%s`; %s.' "$WIP_SAVED" "$WIP_RESUMES")
@@ -380,6 +388,12 @@ MAIN=$(git rev-parse refs/remotes/origin/main)
 # run started, is still the branch tip (or there is no branch yet). A branch moved since the
 # save (a push by hand) wins instead, and the ref stays for a person to look at.
 HAVE_BRANCH=0
+WIP_REF=""
+if [ "$MODE" = discovery ]; then
+  git checkout -q -f --detach "$MAIN" || fail "checkout main"
+  git reset -q --hard "$MAIN" || fail "reset main"
+  FROM=discovery
+else
 git fetch -q origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH" 2>/dev/null && HAVE_BRANCH=1
 find_wip() {
   git ls-remote --heads origin "refs/heads/$1/*" 2>/dev/null | awk -v prefix="refs/heads/$1/" '
@@ -412,7 +426,8 @@ else
   git checkout -q -B "$BRANCH" "$MAIN" || fail "branch from main"
   FROM=new
 fi
-git clean -fdq -e target
+fi
+if [ "$MODE" = discovery ]; then git clean -ffdq -x || fail "clean main"; else git clean -fdq -e target; fi
 # A resumed cut-off: its changes go back into the checkout uncommitted (mixed reset: the
 # files stay as saved), on top of the commit that run started from.
 [ -n "$WIP_FROM" ] && { git reset -q HEAD~1 || fail "resume $WIP_FROM"; }
@@ -454,7 +469,7 @@ fi
 PLAN=$(python3 "$HERE/approved-plan" "$REPO" "$ISSUE" 2>"$RUNNER_TEMP/plan.err") \
   || { say "could not look up an approved plan: $(tail -c 300 "$RUNNER_TEMP/plan.err")"; PLAN=""; }
 BUNDLED_NUMS=""; BUNDLED_BRIEF=""
-if [ -f "$HERE/bundled-issues" ]; then
+if [ "$MODE" != discovery ] && [ -f "$HERE/bundled-issues" ]; then
   EXISTING_PR_BODY=$("$SHIPYARD_CLI" api "repos/$REPO/pulls?state=open&head=${REPO%%/*}:$BRANCH" -q '.[0].body // ""' 2>"$RUNNER_TEMP/pr-body.err") \
     || { sleep 10; EXISTING_PR_BODY=$("$SHIPYARD_CLI" api "repos/$REPO/pulls?state=open&head=${REPO%%/*}:$BRANCH" -q '.[0].body // ""' 2>"$RUNNER_TEMP/pr-body.err"); } \
     || fail "could not read existing PR body for bundled issues: $(tail -c 300 "$RUNNER_TEMP/pr-body.err")" provider-error
@@ -487,12 +502,31 @@ $THREAD
 The issue above is your task: all of it, the comments included. A maintainer comment dated after the
 approved plan below also governs the plan.
 
-$( [ -n "$PLAN" ] && printf '## The approved plan\n\nThis issue was planned and the plan passed its review. Follow it. Where the code proves a step wrong, do what is right instead and say so, with the reason, in .commit-message.\n\n%s\n\n' "$PLAN" )
+$( [ -n "$PLAN" ] && [ "$MODE" != discovery ] && printf '## The approved plan\n\nThis issue was planned and the plan passed its review. Follow it. Where the code proves a step wrong, do what is right instead and say so, with the reason, in .commit-message.\n\n%s\n\n' "$PLAN" )
 $( [ -n "$BUNDLED_BRIEF" ] && printf '%s\n\n' "$BUNDLED_BRIEF" )
 ${RULED_NOTE}$( [ -n "$WIP_FROM" ] && printf '## An earlier run was cut off\n\nThe uncommitted changes in this checkout (`git status`, `git diff`) are an earlier run'"'"'s unfinished work on this issue. Read them first and carry on from them; do not start over or explore again.\n\n' )
-$( [ -n "$FEEDBACK" ] && [ "$MODE" != part ] && printf '## Round %s: the last round came back with this. Fix it\n\nThis branch already carries the earlier rounds'"'"' work: keep it and fix only what is below.\n\n%s\n\n' "$ROUND" "$FEEDBACK" )
+$( [ -n "$FEEDBACK" ] && [ "$MODE" != discovery ] && [ "$MODE" != part ] && printf '## Round %s: the last round came back with this. Fix it\n\nThis branch already carries the earlier rounds'"'"' work: keep it and fix only what is below.\n\n%s\n\n' "$ROUND" "$FEEDBACK" )
 $( [ -n "$FEEDBACK" ] && [ "$MODE" = part ] && printf '## Earlier progress on this issue\n\nEarlier pull requests, already merged into main, did part of this issue. Their account of its "done when" items is below. Do only what is still open; do not redo or rework what is met. Finish **all** remaining in-lane items in this PR so the issue can close (`Fixes`), rather than peeling off another small slice.\n\n%s\n\n' "$FEEDBACK" )
 EOF
+if [ "$MODE" = discovery ]; then
+  DISCOVERY_ADDENDUM=$(python3 - "$RUNNER_TEMP/lib" "$WORK" "$RUNNER_TEMP/archetypes" <<'INNER_DISCOVERY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import prompts
+print(prompts.compose_role_overlay("discovery", sys.argv[2], archetypes_dir=sys.argv[3]))
+INNER_DISCOVERY
+)
+  cat >> "$BRIEF" <<EOF
+## Discovery hand-in
+
+Investigate the issue. Follow AGENTS.md and the repository-specific rules below. Local edits
+are experiments: they will be discarded and cannot become a pull request. Write findings,
+measurements, file/line citations and recommendations to .discovery-report.md. Optionally write
+.done-when JSON with items matching the issue's acceptance criteria. Do not commit or push.
+
+$DISCOVERY_ADDENDUM
+EOF
+else
 AGENT_ADDENDUM=$(python3 - "$RUNNER_TEMP/lib" "$WORK" "$RUNNER_TEMP/archetypes" <<'INNER_PY'
 import sys
 sys.path.insert(0, sys.argv[1])
@@ -609,6 +643,8 @@ why). No narrative, no restating the issue.
 - Current main is $MAIN.
 EOF
 
+fi
+
 # 3. The agent, with a budget (the whole process group dies at the budget). Its progress
 # streams into the job log, and the status comment is refreshed every minute meanwhile.
 status "implementing"
@@ -631,6 +667,37 @@ AGENT_RAN=1
 kill $REFRESH 2>/dev/null
 for _ in $(seq 1 30); do kill -0 $REFRESH 2>/dev/null || break; sleep 1; done
 kill -9 $REFRESH 2>/dev/null; wait $REFRESH 2>/dev/null
+# Discovery is single-shot: report even on cutoff or provider failure, then discard everything.
+if [ "$MODE" = discovery ]; then
+  FINDINGS=""
+  [ -s .discovery-report.md ] && FINDINGS=$(cat .discovery-report.md)
+  [ -n "$(printf '%s' "$FINDINGS" | tr -d '[:space:]')" ] || { [ ! -s "$FINAL" ] || FINDINGS=$(cat "$FINAL"); }
+  COMPLETE=1
+  [ "$RC" -eq 0 ] && [ ! -s "$FINAL.error" ] && [ -n "$(printf '%s' "$FINDINGS" | tr -d '[:space:]')" ] || COMPLETE=0
+  CHECK=""; ACCOUNT_NOTE=""
+  if [ -f .done-when ]; then
+    CHECK=$(python3 "$HERE/done-when" .done-when 2>"$RUNNER_TEMP/done-when.err") || { COMPLETE=0; ACCOUNT_NOTE="The .done-when account is malformed."; }
+    [ "$(printf '%s\n' "$CHECK" | head -n 1)" = all ] || COMPLETE=0
+    if printf '%s\n' "$CHECK" | grep -qF -- '- [ ]'; then COMPLETE=0; fi
+  fi
+  DIFF=$(python3 "$HERE/discovery-diff" "$MAIN") || COMPLETE=0
+  REPORT=$(printf '<!-- discovery-report run:%s sha:%s -->\n\n%s' "${GITHUB_RUN_ID:-}" "$MAIN" "${FINDINGS:-No findings were handed in.}")
+  [ -z "$CHECK" ] || REPORT=$(printf '%s\n\n## Done when\n\n%s' "$REPORT" "$(printf '%s\n' "$CHECK" | tail -n +2)")
+  [ -z "$ACCOUNT_NOTE" ] || REPORT=$(printf '%s\n\n%s' "$REPORT" "$ACCOUNT_NOTE")
+  if [ -n "$DIFF" ]; then
+    ESCAPED_DIFF=$(printf '%s' "$DIFF" | python3 -c 'import html, sys; print(html.escape(sys.stdin.read()), end="")')
+    REPORT=$(printf '%s\n\n<details><summary>Local experiment diff (discarded)</summary>\n\n<pre>%s</pre>\n</details>' "$REPORT" "$ESCAPED_DIFF")
+  fi
+  "$SHIPYARD_CLI" api "repos/$REPO/issues/$ISSUE/comments" -f body="$REPORT" >/dev/null || COMPLETE=0
+  # Clean before recording the outcome, including when posting fails.
+  if rebase_in_progress; then git rebase --abort || COMPLETE=0; fi
+  if [ -f "$(git rev-parse --git-dir)/MERGE_HEAD" ]; then git merge --abort || COMPLETE=0; fi
+  git reset -q --hard "$MAIN" || COMPLETE=0
+  git clean -ffdq -x || COMPLETE=0
+  if [ "$COMPLETE" = 1 ]; then OUTCOME=discovery; else OUTCOME=discovery-incomplete; fi
+  status "discovery finished" "Local experiments were discarded."
+  [ "$COMPLETE" = 1 ] && exit 0 || exit 1
+fi
 # pi writes the reply only when the agent has ended (agent_end), so a reply means it finished
 # and the budget only caught the harness shutting down: go on to the job's own proof, which
 # decides as for any other run. Without a reply, the work was cut off mid-way.
