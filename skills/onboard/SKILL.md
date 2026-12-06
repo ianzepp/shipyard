@@ -102,8 +102,10 @@ placeholder models and wrapper path. Add roles for every enabled stage, such as
 `[providers.<name>]` sets `driver`, optionally `api`, `base_url`, `base_url_env`,
 `api_key_env`, literal non-secret `env`, `env_from` (child name → source name),
 `extra_args`, `usage_limit`, or `command` argv. `[[models]]` associates `tier`,
-`provider`, `model` and optional `route`, `reasoning`, `budget_min`, `order`,
-`enabled`; `[[roles]]` maps a role `name` to a `tier`, or directly to a provider
+`provider`, `model` and optional `alias`, `route`, `reasoning`, `budget_min`, `order`,
+`enabled`; explicit aliases name models for dispatch selectors and busy counting.
+Duplicate model IDs across providers are auto-qualified as `provider/model`;
+`[[roles]]` maps a role `name` to a `tier`, or directly to a provider
 and model. Enabled candidates are ordered by `order` (default 99). See the
 [model routing reference](../../orchestration/README.md#model-routing-and-credentials)
 for the full schema and runnable examples.

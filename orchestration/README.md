@@ -152,8 +152,10 @@ all enabled stages (e.g. `triage`, `plan`, `pr-review`, `cto`, `judge`, `compact
 `base_url`, `base_url_env`, `api_key_env`, `env` (literal non-secret strings),
 `env_from` (child-variable → source-variable mapping), `extra_args` (argv array),
 `usage_limit` (regex array), and, for `command`, `command` (nonempty argv array).
-`[[models]]` rows select `tier`, `provider`, `model`, and optional `route`,
-`reasoning`, `budget_min`, `order`, `enabled`. `[[roles]]` rows select `name`
+`[[models]]` rows select `tier`, `provider`, `model`, and optional `alias`, `route`,
+`reasoning`, `budget_min`, `order`, `enabled`. An explicit `alias` names the model
+for dispatch selectors and busy counting. Duplicate model IDs across providers are
+auto-qualified as `provider/model`. `[[roles]]` rows select `name`
 and either `tier` or a direct `provider`/`model` with the same optional fields.
 Enabled candidates with the same tier or role are tried in `order` (default 99).
 A role using a tier resolves that tier's models; its `budget_min` overrides theirs.
