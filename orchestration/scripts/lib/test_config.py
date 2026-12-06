@@ -172,7 +172,7 @@ class PassConfigTest(unittest.TestCase):
             for value in (None, "", "  ", 1):
                 with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
                     config.passes_config(cfg={"passes": {"x": {key: value}}})
-        for path in ("../secret", "docs/../secret", "/etc/passwd", "C:\\secret", "docs/\x00bad", "docs\\..\\secret", "../secret file"):
+        for path in ("../secret", "docs/../secret", "/etc/passwd", "C:\\secret", "docs/\x00bad", "docs\\..\\secret", "../secret file", "docs/../../secret file.md", "docs\\..\\secret file.md"):
             for key in ("skills", "prompt"):
                 value = [path] if key == "skills" else path
                 with self.subTest(key=key, path=path), self.assertRaises(ValueError):

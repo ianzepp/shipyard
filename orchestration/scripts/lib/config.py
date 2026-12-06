@@ -418,12 +418,11 @@ def passes_config(repo_root: str | Path | None = None, *, cfg: dict | None = Non
         if "prompt" in settings:
             if not isinstance(prompt, str) or not prompt.strip():
                 raise ValueError(f"pass {label!r} prompt must be a non-empty string")
-            # Single tokens with path separators or a file extension are path-like;
-            # prose (including multi-line prompts) remains inline text.
+            # Paths can contain spaces; multi-line prose remains inline text.
             if "\x00" in prompt:
                 raise ValueError("prompt must not contain NUL bytes")
             pathlike = prompt.startswith(("/", "\\", "./", "../")) or re.match(r"^[A-Za-z]:[\\/]", prompt)
-            if pathlike or (not any(c.isspace() for c in prompt) and ("/" in prompt or "\\" in prompt or prompt.endswith(".md"))):
+            if pathlike or ("\n" not in prompt and "\r" not in prompt and ("/" in prompt or "\\" in prompt or prompt.endswith(".md"))):
                 _pass_path(prompt, "prompt")
         result[label] = normalized
     return result
