@@ -180,3 +180,8 @@ description = "Automated CSO security audit tracking issue"
 name = "security"
 color = "b60205"
 description = "Security finding"
+
+[[labels]]
+name = "discovery"
+color = "bfdadc"
+description = "Issue and descendants run in no-PR discovery mode and report findings via comments"
