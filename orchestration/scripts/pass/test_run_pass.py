@@ -177,8 +177,10 @@ class RunnerTests(unittest.TestCase):
         self.context_subs = subs
         return runner.validate(self.result)
 
-    def api(self, path, method='GET', data=None, paginate=False):
+    def api(self, path, method='GET', data=None, paginate=False, retry_not_found=False):
         self.calls.append((method, path, data))
+        if '/contents/' in path:
+            raise RuntimeError('HTTP 404 Not Found')
         if '/collaborators/' in path:
             return {'permission': 'admin'}
         if '/pulls/' in path:
@@ -565,7 +567,7 @@ print(json.dumps({'type':'agent_end','messages':[{'role':'assistant','content':[
     def test_rest_uses_input_json_and_slurped_pages(self):
         with mock.patch.object(runner.gh_tokens, 'run_gh', return_value='[[{"id": 1}], [{"id": 2}]]') as gh:
             self.assertEqual(runner.api('repos/o/r/issues?per_page=100', paginate=True), [{'id': 1}, {'id': 2}])
-            gh.assert_called_once_with(['api', 'repos/o/r/issues?per_page=100', '--paginate', '--slurp'], inp=None)
+            gh.assert_called_once_with(['api', 'repos/o/r/issues?per_page=100', '--paginate', '--slurp'], inp=None, retry_not_found=False)
         with mock.patch.object(runner.gh_tokens, 'run_gh', return_value='{}') as gh:
             runner.api('repos/o/r/issues/1/labels', 'POST', {'labels': ['ready']})
             self.assertEqual(gh.call_args.kwargs['inp'], '{"labels": ["ready"]}')
@@ -610,6 +612,31 @@ print(json.dumps({'type':'agent_end','messages':[{'role':'assistant','content':[
             with mock.patch.object(runner.subprocess, 'check_output', return_value=archive('../outside')):
                 with self.assertRaisesRegex(ValueError, 'unsafe link'):
                     runner.snapshot(Path(tmp))
+
+    def test_org_pass_config_and_assets_resolution(self):
+        with tempfile.TemporaryDirectory() as org:
+            root = Path(org)
+            conf = root / '.github/shipyard/config.toml'
+            conf.parent.mkdir(parents=True)
+            conf.write_text('[passes."org:explain"]\nprompt = "org:prompts/explain.md"\nskills = ["org:guides/style.md"]\n')
+            (root / 'prompts').mkdir()
+            (root / 'prompts/explain.md').write_text('Explain clearly.')
+            (root / 'guides').mkdir()
+            (root / 'guides/style.md').write_text('Use # line comments.')
+            with mock.patch.dict(os.environ, {'REPO': 'o/r', 'SHIPYARD_ORG_CONFIG_DIR': org}, clear=True), \
+                 mock.patch.object(runner, 'git_file', side_effect=subprocess.CalledProcessError(128, 'git')):
+                cfg = runner.load_pass_config('o/r')
+                settings = runner.config.pass_config('org:explain', cfg=cfg)
+                self.assertIsNotNone(settings)
+                self.assertEqual(runner.configured_prompt(settings['prompt']), 'Explain clearly.')
+                self.assertEqual(runner.load_skills(settings['skills']), [('org:guides/style.md', 'Use # line comments.')])
+        payload = base64.b64encode(b'[passes."org:opt"]\nmax_rounds = 3\n').decode()
+        with mock.patch.dict(os.environ, {'REPO': 'o/r'}, clear=True), \
+             mock.patch.object(runner, 'git_file', side_effect=subprocess.CalledProcessError(128, 'git')), \
+             mock.patch.object(runner, 'api', return_value={'content': payload}) as api_call:
+            cfg = runner.load_pass_config('o/r')
+            self.assertEqual(runner.config.pass_config('org:opt', cfg=cfg)['max_rounds'], 3)
+            api_call.assert_called_once_with('repos/o/.github/contents/.github/shipyard/config.toml?ref=main', retry_not_found=True)
 
 
 if __name__ == '__main__':
