@@ -237,7 +237,11 @@ print(json.dumps({'type':'message_end','message':{'role':'assistant','stopReason
 import json, os, sys
 model = os.environ['SHIPYARD_MODEL']
 if model in os.environ.get('FAIL_MODELS', '').split(','):
- print(json.dumps({'type':'message_end','message':{'role':'assistant','stopReason':'error','errorMessage':'usage limit reached for test'}}), flush=True)
+ err_msg = os.environ.get('FAIL_MSG', 'provider unavailable for test')
+ if os.environ.get('STDERR_ONLY'):
+  print(err_msg, file=sys.stderr, flush=True)
+  sys.exit(int(os.environ.get('FAIL_RC', '1')))
+ print(json.dumps({'type':'message_end','message':{'role':'assistant','stopReason':'error','errorMessage':err_msg}}), flush=True)
  sys.exit(int(os.environ.get('FAIL_RC', '0')))
 if not os.environ.get('END_ONLY'):
  print(json.dumps({'type':'message_end','message':{'role':'assistant','provider':'p','model':model,'usage':{'input':5,'output':2,'totalTokens':7}}}), flush=True)
@@ -277,6 +281,7 @@ print(json.dumps({'type':'agent_end','messages':[{'role':'assistant','content':[
         self.assertIn('run-driver: ran p/m1', result.stderr)
         self.assertEqual(error_text, '')
 
+        # Non-quota provider/driver failure still falls back to next candidate.
         result, usage, final_text, error_text = run(['m1', 'm2'], {'FAIL_MODELS': 'm1'})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(final_text, 'done m2')
@@ -297,14 +302,49 @@ print(json.dumps({'type':'agent_end','messages':[{'role':'assistant','content':[
         self.assertNotEqual(result.returncode, 0, result.stderr)
         self.assertTrue(usage['error'])
         self.assertEqual(usage['candidate'], 'p/m2')
-        self.assertIn('usage limit reached for test', error_text)
+        self.assertIn('provider unavailable for test', error_text)
 
         result, usage, final_text, error_text = run(['m1', 'm2'], {'FAIL_MODELS': 'm1,m2', 'FAIL_RC': '1'})
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(usage['candidate'], 'p/m2')
         self.assertTrue(usage['fallback_used'])
-        self.assertIn('usage limit reached for test', error_text)
+        self.assertIn('provider unavailable for test', error_text)
         self.assertIn('falling back', result.stderr)
+
+        # Usage-limit hit hands back immediately (no in-process fallback) so run-agent
+        # saves WIP and the scheduler re-dispatches under the fallback provider's slot cap.
+        result, usage, final_text, error_text = run(
+            ['m1', 'm2'],
+            {'FAIL_MODELS': 'm1', 'FAIL_MSG': 'usage limit reached for test'},
+        )
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(usage['error'])
+        self.assertFalse(usage['fallback_used'])
+        self.assertEqual(usage['candidate'], 'p/m1')
+        self.assertEqual(final_text, '')
+        self.assertIn('usage limit reached for test', error_text)
+        self.assertIn('handing back to save WIP', result.stderr)
+
+        # Usage-limit error emitted only on stderr still populates final.error for run-agent,
+        # picking the quota line even when trailing traceback lines follow it.
+        result, usage, final_text, error_text = run(
+            ['m1', 'm2'],
+            {'FAIL_MODELS': 'm1', 'FAIL_MSG': 'HTTP 429: usage_limit_reached\ntraceback tail', 'STDERR_ONLY': '1'},
+        )
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(usage['error'])
+        self.assertFalse(usage['fallback_used'])
+        self.assertEqual(usage['candidate'], 'p/m1')
+        self.assertIn('usage_limit_reached', error_text)
+
+        # Bare 429 in unrelated stderr (line number / issue number) is NOT treated as HTTP 429 quota.
+        result, usage, final_text, error_text = run(
+            ['m1', 'm2'],
+            {'FAIL_MODELS': 'm1', 'FAIL_MSG': 'crash at parser.rs:429 (#429)', 'STDERR_ONLY': '1'},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(final_text, 'done m2')
+        self.assertTrue(usage['fallback_used'])
 
     def test_termination_keeps_streamed_reply_and_cleans_temp_dir(self):
         import subprocess
