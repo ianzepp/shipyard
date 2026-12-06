@@ -124,7 +124,7 @@ class GateScriptsTest(unittest.TestCase):
         for verdict, expected in [("ready", "park"), ("language", "language")]:
             with self.subTest(verdict=verdict), mock.patch.object(mod, "gh_json", side_effect=[{"labels": [{"name": "rfc"}]}, []]), mock.patch.object(mod, "gh"), mock.patch.object(mod, "add_labels") as add, mock.patch.object(mod, "remove_labels"):
                 self.assertEqual(mod.apply_verdict(verdict, [], False), expected)
-                self.assertIn("rfc" if verdict == "language" else "needs:human", add.call_args.args[0])
+                self.assertIn("rfc" if verdict == "language" else "status:parked", add.call_args.args[0])
 
 
 if __name__ == "__main__":

@@ -192,14 +192,14 @@ def sweep_passes(repo, dry, cfg):
                             or not trusted((events[-1].get('actor') or {}).get('login'))):
                         continue
                 comments = pages(f'{base}/issues/{number}/comments?per_page=100')
-                pattern = re.compile(r'<!-- shipyard-pass:' + re.escape(label) + r' (done|round:(0|[1-9][0-9]*)) -->')
+                pattern = re.compile(r'<!-- shipyard-pass:' + re.escape(label) + r' (done|stopped|round:(0|[1-9][0-9]*)) -->')
                 markers = []
                 for comment in comments:
                     body = comment.get('body') or ''
                     matches = list(pattern.finditer(body))
                     if matches and trusted((comment.get('user') or {}).get('login')):
                         markers.extend((m.group(1), body) for m in matches)
-                if any(marker == 'done' for marker, _ in markers):
+                if any(marker in ('done', 'stopped') for marker, _ in markers):
                     continue
                 rounds = [(int(marker[6:]), body) for marker, body in markers if marker.startswith('round:')]
                 if rounds:

@@ -346,6 +346,39 @@ class StalledTriageAndReopenTests(unittest.TestCase):
         self.assertIn("#778", rejected[0])
         self.assertIn("triage cap reached", rejected[0])
 
+    def test_post_authority_parks_are_surfaced_and_not_retriaged(self):
+        parked = _issue(801, ["status:parked"])
+        legacy = _issue(802, ["status:parked"])
+        ceo_issue = _issue(999, ["needs:ceo"])
+        def is_post_authority(issue, is_public):
+            return issue["number"] == 801
+        with mock.patch.object(ceo, "fetch_open_issues", return_value=[parked, legacy]), \
+             mock.patch.object(ceo, "fetch_open_prs", return_value=[]), \
+             mock.patch.object(ceo, "fetch_active_runs", return_value={"by_workflow": {}, "agent_busy_issues": set()}), \
+             mock.patch.object(ceo, "post_authority_park", is_post_authority):
+            state = ceo.collect_repo_state(ceo_issue, is_public=False, flows={"triage": True, "status_pick": True})
+        self.assertEqual([i["number"] for i in state["post_authority_parked"]], [801])
+        self.assertEqual([i["number"] for i in state["legacy_parked_no_human"]], [802])
+        prompt = ceo.build_board_prompt(ceo_issue, state, [], "abc")
+        self.assertIn("Post-authority parks", prompt)
+        self.assertIn("#801", prompt)
+        plan = {"decision": "act", "label_ops": [{"issue": 801, "add": ["status:triage"], "remove": [], "reason": "retry"}]}
+        executed, rejected = ceo.execute_plan(plan, state, dry_run=True)
+        self.assertFalse(executed)
+        self.assertTrue(any("post-authority park" in r for r in rejected))
+
+    def test_park_marker_reads_all_pages_and_fails_closed(self):
+        issue = _issue(801, ["status:parked"])
+        pages = [[{"body": "legacy"}], [{"body": "<!-- post-authority-park -->", "author_association": "MEMBER"}]]
+        with mock.patch.object(ceo, "gh_json", return_value=pages):
+            self.assertTrue(ceo.post_authority_park(issue, True))
+        pages[-1][0]["author_association"] = "NONE"
+        with mock.patch.object(ceo, "gh_json", return_value=pages), mock.patch.object(ceo, "is_trusted", return_value=False):
+            self.assertFalse(ceo.post_authority_park(issue, True))
+        with mock.patch.object(ceo, "gh_json", return_value=None):
+            with self.assertRaises(RuntimeError):
+                ceo.post_authority_park(issue, False)
+
     def test_collect_repo_state_skips_stalled_triage_when_flow_paused_or_peer(self):
         old_triage = _issue(801, ["status:triage"], updated_at="2026-12-05T01:00:00Z")
         peer_triage = _issue(802, ["status:triage", "peer:candidate"], updated_at="2026-12-05T01:00:00Z")

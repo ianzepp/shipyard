@@ -240,8 +240,10 @@ def apply_verdict(
     if guard or verdict == "park":
         if guard:
             gh("api", f"repos/{REPO}/issues/{ISSUE}/comments", "-f",
-               f"body=**Parked:** triage suggested `{verdict}`, but {guard}.")
-        add_labels(["status:parked", "needs:human"], existing)
+               f"body=<!-- post-authority-park -->\n**Parked:** triage suggested `{verdict}`, but {guard}.")
+        if not guard:
+            gh("api", f"repos/{REPO}/issues/{ISSUE}/comments", "-f", "body=<!-- post-authority-park -->\nParked for CEO review after triage.")
+        add_labels(["status:parked"], existing)
         remove_labels((LABEL, "status:reject", "status:pick", "status:claimed", "status:ready", "status:plan", "status:plan-review", "status:auto"), existing)
         return "park"
 
@@ -463,7 +465,7 @@ answer terse (air traffic control, not a book): fields and one-line bullets, no 
    - `p3`: low-priority / secondary-target or nice-to-have polish.
 10. Failed PR routing (`failed_pr_route`): Check `.triage/failed-prs.md`.
    - If there is NO failed/closed PR for this issue, OR the failed PR came BEFORE an existing Judge/CTO ruling (already adjudicated): set `failed_pr_route: "none"`.
-   - If `Failed PR / bounce AFTER prior Judge or CTO: yes`: set `failed_pr_route: "park"` (escalates to `status:parked` + `needs:human`).
+   - If `Failed PR / bounce AFTER prior Judge or CTO: yes`: set `failed_pr_route: "park"` (escalates to `status:parked` for CEO review).
    - If an unadjudicated failed PR hit a reviewer/scope disagreement: set `failed_pr_route: "judge"` (routes to `needs:judge`).
    - If an unadjudicated failed PR hit a technical/architectural blocker or ambiguity: set `failed_pr_route: "cto"` (routes to `needs:cto`).
    - If the spec itself is unclear or needs clarification: set `failed_pr_route: "plan"`.
@@ -477,9 +479,9 @@ answer terse (air traffic control, not a book): fields and one-line bullets, no 
    - `t3`: use **only** for trivial, mechanical, or boilerplate edits (docs rework, simple renames, narrow low-risk churn).{addendum_block}{discovery_note}
 
 The bucket then follows by rule: done -> closed as completed; premise gone -> closed as not
-planned; failed PR after prior Judge/CTO -> parked (`needs:human`); failed PR review dispute ->
+planned; failed PR after prior Judge/CTO -> parked for CEO review; failed PR review dispute ->
 `judge` (`needs:judge`); failed PR technical blocker -> `cto` (`needs:cto`); design gate -> `{GATE_LABEL}`;
-an operator question or an unclear ask -> parked (`needs:human`); an unclear how -> `plan`; else
+an operator question or an unclear ask -> `needs:cto`; an unclear how -> `plan`; else
 `ready` (after its prerequisites). So answer what is true, not what bucket you prefer. For ready or
 plan, write scope_note as what already landed (SHAs) and what remains (never instruct the agent or
 planner to split the issue into smaller sub-jobs or partial PRs). Report only what you verified;

@@ -1262,6 +1262,15 @@ def trace_pick_root_blockers(
     return results
 
 
+def post_authority_park(it: dict, is_public: bool) -> bool:
+    # Read every page, and fail the sweep rather than re-triage on a failed read.
+    pages = gh_json("api", "--paginate", "--slurp", f"repos/{REPO}/issues/{it['number']}/comments?per_page=100")
+    if not isinstance(pages, list) or any(not isinstance(page, list) for page in pages):
+        raise RuntimeError("could not read parked issue comments")
+    return any("<!-- post-authority-park -->" in (c.get("body") or "")
+               and (not is_public or is_trusted(c)) for page in pages for c in page if isinstance(c, dict))
+
+
 def collect_repo_state(ceo_issue: dict, is_public: bool, flows: dict) -> dict:
     body = ceo_issue.get("body") or ""
     telemetry = parse_telemetry_json(body)
@@ -1438,6 +1447,15 @@ def collect_repo_state(ceo_issue: dict, is_public: bool, flows: dict) -> dict:
     done_parents.sort(key=prio_key)
 
     graph_cache = GraphCache(by_num, is_public)
+    post_authority_parked = []
+    for it in issues:
+        lbls = label_set(it)
+        if "status:parked" not in lbls or lbls & {"needs:human", "needs-human"} or is_unruled_language(lbls):
+            continue
+        if post_authority_park(it, is_public):
+            if it in legacy_parked_no_human:
+                legacy_parked_no_human.remove(it)
+            post_authority_parked.append(it)
     special_roots = [it for it in issues if SPECIAL_LABEL in label_set(it)]
     special_epics, special_issue_nums = trace_special_epics(special_roots, by_num, busy_issues, graph_cache)
     special_actionable = len({n for t in special_epics for n in t["actionable_nums"]})
@@ -1490,6 +1508,7 @@ def collect_repo_state(ceo_issue: dict, is_public: bool, flows: dict) -> dict:
         "done_parents": done_parents,
         "audited_done_parents": set(),
         "legacy_parked_no_human": legacy_parked_no_human,
+        "post_authority_parked": post_authority_parked,
         "unlabeled_leaf": unlabeled_leaf,
         "assigned_no_human": assigned_no_human,
         "unpicked_p0": unpicked_p0,
@@ -1687,9 +1706,9 @@ Your job is **proactive repo-wide process orchestration** — you NEVER write co
 
 # Hub Orchestration Mechanics (Live Architecture)
 1. **Event-driven label workflows (GitHub Actions):**
-   - `status:triage` -> triage role: verifies premise on `main`, closes obsolete/done issues, routes to `status:ready`, `status:plan`, `needs:judge`, `needs:cto`, `language`, or `status:parked` + `needs:human`.
+   - `status:triage` -> triage role: verifies premise on `main`, closes obsolete/done issues, routes to `status:ready`, `status:plan`, `needs:judge`, `needs:cto`, `language`, or `status:parked` for CEO review.
    - `status:plan` -> planning role: single-pass spec clarification (`<!-- plan -->`) -> `status:ready`.
-   - `needs:judge` -> judge role: T0 binding adjudication on closed failed PRs (review/idiom/static-gates/HW-verify disagreements) -> `status:ready` or `status:parked` + `needs:human`.
+   - `needs:judge` -> judge role: T0 binding adjudication on closed failed PRs (review/idiom/static-gates/HW-verify disagreements) -> `status:ready` or `status:parked` for CEO review.
    - `needs:cto` -> CTO role: binding technical decision on agent no-ops, technical deadlocks, `MAX_PARTS`, or architecture conflicts -> `ready`/`plan`/`close`/`needs-human`/`blocked`.
    - `status:ready` + (`status:auto` or `priority:p0`/`priority:p1`) -> `status-ready.yml` (deterministic, zero LLM): immediately promotes eligible unassigned issues to `status:pick`.
    - `status:pick` -> pick pipeline (cap `PR_BACKLOG_MAX = {PR_BACKLOG_MAX}` open managed PRs): skips assigned, blocked (`blocked_by > 0`), `status:claimed`, `peer:*`, and unruled `language`. Priority order: `priority:p0` -> `priority:p1` -> `unblocks` (highest fan-out) -> `language:ruled` -> `priority:p2` -> recent -> `priority:p3`/emitter. Adds `agent:<chosen>` + `status:claimed` -> `status-claimed.yml` (agent role).
@@ -1754,6 +1773,10 @@ Your job is **proactive repo-wide process orchestration** — you NEVER write co
 ## 5. Top Actionable `status:ready` ({len(state['actionable_ready'])} total, showing top 50)
 {chr(10).join(fmt_issue_line(it, audited_done_parents=audited_done_parents) for it in state['actionable_ready'][:50]) or '(none)'}
 
+## Post-authority parks (CEO decision; never return directly to triage)
+{chr(10).join(fmt_issue_line(it) for it in state.get('post_authority_parked', [])[:25]) or '  (none)'}
+Decide whether to add `needs:human`, re-scope, or close each issue.
+
 ## 6. Untriaged Backlog Pools (candidates for paced `status:triage`, WITHOUT `status:auto`)
 - **Legacy `status:parked` without `needs:human` ({len(state['legacy_parked_no_human'])} total, top 25):**
 {chr(10).join(fmt_issue_line(it) for it in state['legacy_parked_no_human'][:25]) or '  (none)'}
@@ -1766,7 +1789,7 @@ Your job is **proactive repo-wide process orchestration** — you NEVER write co
 2. **Unblock stranded `status:pick` and `status:ready` chains:** Route non-human root blockers (or open sub-issues of `status:split` roots) using `status:auto` + the right stage (`needs:judge` for failed PR review/idiom/static-gates/HW disputes, `needs:cto` for agent no-op/technical deadlocks/`MAX_PARTS`, `status:plan` for missing PR / unclear spec; `reopen_ops` for falsely closed dependencies; `wire_blocked_by_ops` for missing dependency edges; `close_ops` for verified duplicates/obsolete issues). Demote non-P0/P1 `status:pick` issues blocked solely on `needs:human`/unruled `language` back to `status:ready`.
 3. **Clean mechanical hygiene:** Strip stale `status:claimed`, re-trigger stalled `status:triage` issues (`remove: ["status:triage"], add: ["status:triage"]`), unassign non-`needs:human` issues, and send only *unaudited* 100%-done parents (Section 4) to `status:triage` (never re-triage `(audited-parent-ready)` issues from Section 5).
 4. **Top up `status:pick` up to watermark ({PICK_WATERMARK}):** Promote highest-leverage `actionable_ready` items — including `(audited-parent-ready)` items whose remaining work was confirmed by triage (`priority:p0`/`priority:p1`/highest `unblocks`/`language:ruled`/`priority:p2`) — by adding `status:pick` and removing `status:ready`/`status:auto` (stay within headroom `{pick_headroom}`).
-5. **Keep triage steadily draining intake & backlog:** Send a paced batch (up to headroom `{triage_headroom}`) of suitable legacy `status:parked` (no `needs:human`) and unassigned unlabeled leaf issues to `status:triage` (WITHOUT `status:auto`, removing `status:parked` if present); route clear language-design questions to `language`, close obvious duplicates via `close_ops`, and route operator-only notes to `status:parked` + `needs:human` so they don't keep waking intake.
+5. **Keep triage steadily draining intake & backlog:** Never send post-authority parks back to triage; decide them explicitly. Send a paced batch (up to headroom `{triage_headroom}`) of suitable legacy `status:parked` (no `needs:human`) and unassigned unlabeled leaf issues to `status:triage` (WITHOUT `status:auto`, removing `status:parked` if present); route clear language-design questions to `language`, close obvious duplicates via `close_ops`, and route operator-only notes to `status:parked` + `needs:human` so they don't keep waking intake.
 
 Return ONLY valid JSON matching the required schema.
 """
@@ -2180,6 +2203,10 @@ def execute_plan(plan: dict, state: dict, *, dry_run: bool = False) -> tuple[lis
             cap_err = check_caps_for_add(tag, add_l, existing, it, rem_l, issue_num=num)
             if cap_err:
                 rejected.append(f"{tag}: {cap_err}")
+                continue
+
+            if "status:triage" in add_l and num in {item["number"] for item in state.get("post_authority_parked", [])}:
+                rejected.append(f"{tag}: post-authority park requires CEO decision, not triage")
                 continue
 
             # Ensure clean hold-label removal before adding trigger labels

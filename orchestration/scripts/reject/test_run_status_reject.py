@@ -122,7 +122,8 @@ class RunStatusRejectTests(unittest.TestCase):
 
         self.assertEqual(rc, 0)
         run_mock.assert_not_called()
-        self.assertTrue(any("labels[]=status:parked" in a and "labels[]=needs:human" in a for a, _ in calls))
+        self.assertTrue(any("labels[]=needs:cto" in a for a, _ in calls))
+        self.assertFalse(any("labels[]=needs:human" in a for a, _ in calls))
         self.assertTrue(any("-X" in a and "DELETE" in a and "status%3Areject" in a[-1] for a, _ in calls))
 
     def test_pick_outcome_scrubs_illegal_done_when_escalates_tier_and_comments_before_labels(self):
@@ -394,6 +395,18 @@ class RunStatusRejectTests(unittest.TestCase):
         self.assertNotIn("agent:t2", existing_custom)
         self.assertTrue(any("DELETE" in a and "agent%3Acustom-foo" in a[-1] for a in calls))
         self.assertTrue(any("labels[]=agent:t1" in a for a in calls))
+
+    def test_human_disposition_routes_by_authority_history(self):
+        issue = {"labels": [{"name": "status:reject"}, {"name": "status:auto"}]}
+        for prior in (False, True):
+            with self.subTest(prior=prior), mock.patch.object(self.mod, "gh", return_value="{}") as gh:
+                self.mod.apply_disposition(issue, "needs-human", "none", resolved=True, prior_authority=prior)
+                calls = str(gh.call_args_list)
+                self.assertNotIn("labels[]=needs:human", calls)
+                self.assertIn("labels[]=status:parked" if prior else "labels[]=needs:cto", calls)
+                self.assertEqual("post-authority-park" in calls, prior)
+        self.assertTrue(self.mod.has_prior_authority([{"body": "<!-- judge-verdict -->"}]))
+        self.assertFalse(self.mod.has_prior_authority([{"body": "<!-- reject-review -->"}]))
 
     def test_apply_disposition_ready_blocked_and_close_variants(self):
         # ready without auto/p1 adds status:ready and drops status:reject

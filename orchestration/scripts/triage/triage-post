@@ -276,7 +276,7 @@ def derive(a, unproven_cases, sha_on_main, ruled=False, has_failed_pr=False, fai
     if not a["premise_valid"]:
         return "close-not-planned", "it cannot be worked as written"
     if failed_after_judge_or_cto:
-        return "park", "a PR failed after a prior Judge/CTO pass; escalating to needs:human"
+        return "park", "a PR failed after a prior Judge/CTO pass; parked for CEO review"
     # A ruled issue (`language:ruled`) is a language change the operator approved: the change itself
     # routes nowhere; a question beyond the ruling is an operator question (11-25: #446 and #147, ruled
     # epics at their closing audit, parked as "language" again).
@@ -288,9 +288,9 @@ def derive(a, unproven_cases, sha_on_main, ruled=False, has_failed_pr=False, fai
     if fpr == "cto":
         return "cto", "a failed PR hit a technical/architectural blocker needing CTO ruling"
     if fpr == "park":
-        return "park", "a failed PR needs a human decision (needs:human)"
+        return "cto", "a failed PR needs CTO review"
     if a["operator_question"].strip().lower() not in NON_ANSWERS or not a["ask_clear"]:
-        return "park", "a decision only the operator can make comes first"
+        return "cto", "an unclear ask or operator question needs CTO review"
     if fpr == "plan":
         return "plan", "a failed PR showed the spec needs clarification"
     if not a["how_clear"]:

@@ -272,10 +272,9 @@ def main():
         if os.environ.get('RUN_URL'): body += '\n\n' + os.environ['RUN_URL']
         api(issue_path + '/comments', 'POST', {'body': body})
     def human(why, rationale=()):
-        api(issue_path + '/labels', 'POST', {'labels': ['needs:human']})
         outcome('needs-human', why, rationale)
     if any(MARKER in (c.get('body') or '') and trusted_comment(c, repo, cache) for c in comments):
-        human('Previous stuck outcome exists; refusing to retry automatically')
+        print('Previous stuck outcome exists; refusing to retry automatically')
         return
     linked = issue_number(pr, repo)
     linked_path = f'{base}/issues/{linked}'
