@@ -80,7 +80,19 @@ def child_comments(base, number, bots, cache, budget):
         entry = {'body': comment['body'][:4000], 'user': {'login': (comment.get('user') or {}).get('login')},
                  'created_at': comment.get('created_at')}
         size = len(json.dumps(entry, ensure_ascii=False).encode('utf-8')) + 2
-        if size <= budget:
+        if size > budget:
+            body = entry['body']
+            low, high = 0, len(body)
+            while low < high:
+                mid = (low + high + 1) // 2
+                entry['body'] = body[:mid]
+                if len(json.dumps(entry, ensure_ascii=False).encode('utf-8')) + 2 <= budget:
+                    low = mid
+                else:
+                    high = mid - 1
+            entry['body'] = body[:low]
+            size = len(json.dumps(entry, ensure_ascii=False).encode('utf-8')) + 2
+        if entry['body'] and size <= budget:
             selected.append(entry)
             budget -= size
     return selected

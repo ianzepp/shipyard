@@ -426,6 +426,20 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.issues[1]['state'], 'closed')
         self.assertTrue(any('Synthesis of findings.' in c['body'] for c in self.comments))
 
+    def test_child_reports_fit_small_and_multibyte_budgets(self):
+        for body, budget in [('<!-- discovery-report -->\n' + 'x' * 4000, 60000 // 20),
+                             ('<!-- discovery-report -->\n' + '😀' * 4000, 12000),
+                             ('<!-- discovery-report -->\n' + '"\n' * 4000, 3000)]:
+            comment = {'body': body, 'user': {'login': 'trusted'}}
+            with self.subTest(budget=budget), mock.patch.object(runner, 'api', return_value=[comment]):
+                selected = runner.child_comments('repos/o/r', 8, ['trusted'], {}, budget)
+                self.assertEqual(len(selected), 1)
+                self.assertTrue(selected[0]['body'].startswith('<!-- discovery-report -->'))
+                self.assertLess(len(selected[0]['body']), len(body))
+                size = len(json.dumps(selected, ensure_ascii=False).encode('utf-8'))
+                self.assertLessEqual(size, budget)
+                self.assertGreater(size, budget - 10)
+
     def test_child_trust_cache_is_scoped_to_repository(self):
         first, second = issue(8, state='closed'), issue(9, state='closed')
         second['repository_url'] = 'https://api.github.com/repos/other/repo'
