@@ -175,6 +175,7 @@ class RunnerTests(unittest.TestCase):
     def invoke(self, settings, phase, round_no, issue, comments, subs):
         self.phases.append((phase, round_no))
         self.context_subs = subs
+        self.invoked_settings = settings
         return runner.validate(self.result)
 
     def api(self, path, method='GET', data=None, paginate=False):
@@ -197,6 +198,8 @@ class RunnerTests(unittest.TestCase):
         if path.endswith('/comments'):
             self.comments.append({'body': data['body'], 'user': {'login': 'github-actions[bot]'}})
             return {}
+        if path.endswith('/parent'):
+            raise RuntimeError('HTTP 404 Not Found')
         if '/timeline?' in path:
             return self.timelines.get(n, [])
         if '/sub_issues?' in path:
@@ -385,6 +388,92 @@ class RunnerTests(unittest.TestCase):
             runner.main()
         self.assertFalse(any(m != 'GET' for m, _, _ in self.calls))
 
+    def test_discovery_child_comments_and_zero_pr_completion(self):
+        self.config = '[passes."pass:a"]\nchild_labels = ["discovery"]\n'
+        self.subs = [issue(8, state='closed'), issue(9, state='closed')]
+        self.round_marker(1)
+        self.result = {'outcome': 'complete', 'summary': 'Synthesis of findings.', 'children': []}
+        original = self.api
+        comments = [
+            {'body': '<!-- discovery-report run:1 -->\n' + 'x' * 30000, 'user': {'login': 'trusted'}},
+            {'body': 'secret outsider content', 'user': {'login': 'outsider'}},
+            {'body': '<!-- agent-status --> transient', 'user': {'login': 'trusted'}},
+            {'body': '<!-- agent-outcome: discovery run:1 --> transient', 'user': {'login': 'trusted'}},
+            {'body': 'recent substantive', 'user': {'login': 'trusted'}},
+        ]
+        def api(path, method='GET', data=None, paginate=False):
+            if '/collaborators/outsider/' in path:
+                return {'permission': 'read'}
+            if '/issues/8/comments?' in path:
+                self.assertTrue(paginate)
+                return comments
+            if '/issues/9/comments?' in path:
+                return [{'body': 'second child', 'user': {'login': 'trusted'}}]
+            return original(path, method, data, paginate)
+        with mock.patch.object(runner, 'api', side_effect=api):
+            runner.main()
+        self.assertTrue(self.invoked_settings['_discovery'])
+        first, second = self.context_subs
+        self.assertEqual(first['linked_prs'], [])
+        bodies = [c['body'] for c in first['comments']]
+        self.assertTrue(bodies[0].startswith('<!-- discovery-report'))
+        self.assertIn('recent substantive', bodies)
+        self.assertNotIn('outsider', str(bodies))
+        self.assertNotIn('agent-status', str(bodies))
+        self.assertNotIn('agent-outcome', str(bodies))
+        self.assertLess(len(json.dumps(first['comments']).encode()), 12000)
+        self.assertEqual(second['comments'][0]['body'], 'second child')
+        self.assertEqual(self.issues[1]['state'], 'closed')
+        self.assertTrue(any('Synthesis of findings.' in c['body'] for c in self.comments))
+
+    def test_child_reports_fit_small_and_multibyte_budgets(self):
+        for body, budget in [('<!-- discovery-report -->\n' + 'x' * 4000, 60000 // 20),
+                             ('<!-- discovery-report -->\n' + '😀' * 4000, 12000),
+                             ('<!-- discovery-report -->\n' + '"\n' * 4000, 3000)]:
+            comment = {'body': body, 'user': {'login': 'trusted'}}
+            with self.subTest(budget=budget), mock.patch.object(runner, 'api', return_value=[comment]):
+                selected = runner.child_comments('repos/o/r', 8, ['trusted'], {}, budget)
+                self.assertEqual(len(selected), 1)
+                self.assertTrue(selected[0]['body'].startswith('<!-- discovery-report -->'))
+                self.assertLess(len(selected[0]['body']), len(body))
+                size = len(json.dumps(selected, ensure_ascii=False).encode('utf-8'))
+                self.assertLessEqual(size, budget)
+                self.assertGreater(size, budget - 10)
+
+    def test_child_trust_cache_is_scoped_to_repository(self):
+        first, second = issue(8, state='closed'), issue(9, state='closed')
+        second['repository_url'] = 'https://api.github.com/repos/other/repo'
+        self.subs = [first, second]
+        self.round_marker(1)
+        self.result = {'outcome': 'complete', 'summary': 'done', 'children': []}
+        original = self.api
+        def api(path, method='GET', data=None, paginate=False):
+            if '/collaborators/same/' in path:
+                return {'permission': 'read' if path.startswith('repos/other/repo/') else 'write'}
+            if ('/issues/8/comments?' in path or '/issues/9/comments?' in path):
+                return [{'body': 'finding', 'user': {'login': 'same'}}]
+            return original(path, method, data, paginate)
+        with mock.patch.object(runner, 'api', side_effect=api):
+            runner.main()
+        self.assertEqual(len(self.context_subs[0]['comments']), 1)
+        self.assertEqual(self.context_subs[1]['comments'], [])
+
+    def test_discovery_ancestry_and_lookup_failure(self):
+        original = self.api
+        def api(path, method='GET', data=None, paginate=False):
+            if path.endswith('/issues/1/parent'):
+                return issue(20, labels=('discovery',))
+            return original(path, method, data, paginate)
+        with mock.patch.object(runner, 'api', side_effect=api):
+            self.result = {'outcome': 'complete', 'summary': 'done', 'children': []}
+            runner.main()
+            self.assertTrue(self.invoked_settings['_discovery'])
+        self.issues[1]['state'] = 'open'
+        self.comments.clear()
+        with mock.patch.object(runner.discovery, 'is_discovery', side_effect=runner.discovery.DiscoveryLookupError('failed')):
+            with self.assertRaises(runner.discovery.DiscoveryLookupError):
+                runner.main()
+
     def test_verify_receives_linked_pr_details_and_files(self):
         existing = issue(8, state='closed')
         self.issues[8] = existing
@@ -509,6 +598,26 @@ class RunnerTests(unittest.TestCase):
 class InvocationTests(unittest.TestCase):
     def settings(self):
         return runner.config.pass_config('pass:a', cfg={'passes': {'pass:a': {}}})
+
+    def test_discovery_prompts_for_audit_and_verify(self):
+        settings = self.settings()
+        settings['_discovery'] = True
+        prompts = []
+        def run(args, **kwargs):
+            prompts.append(Path(args[-3]).read_text())
+            Path(args[-1]).write_text(json.dumps({'outcome': 'complete', 'summary': 'ok', 'children': []}))
+            return subprocess.CompletedProcess(args, 0, '', '')
+        with tempfile.NamedTemporaryFile() as policy, \
+             mock.patch.object(runner.config, 'resolve_models_toml', return_value=Path(policy.name)), \
+             mock.patch.object(runner, 'snapshot'), mock.patch.object(runner, 'model_role', return_value='auditor'), \
+             mock.patch.object(runner.subprocess, 'run', side_effect=run):
+            runner.invoke(settings, 'audit', 0, issue(), [], [])
+            runner.invoke(settings, 'verify', 1, issue(), [], [])
+        for prompt in prompts:
+            self.assertIn('scoped research or experiment', prompt)
+            self.assertIn('synthesize trusted child comments', prompt)
+            self.assertIn('zero linked PRs', prompt)
+            self.assertIn('comprehensive final synthesis report', prompt)
 
     def test_credentials_scrubbed_and_verify_output_bounded(self):
         settings = self.settings()

@@ -470,6 +470,34 @@ dispatches. The caller grants `checks: read` as required by the reusable pass
 workflow. On public repositories, the account used by `clock` to dispatch must
 also be trusted by the repository; otherwise the resolver rejects the wakeup.
 
+## Discovery workflows
+
+Apply `discovery` to a research issue to run a single-shot investigation instead
+of a code-change PR. Discovery is inherited through parent issue ancestry, so
+children of a discovery parent need not carry the label themselves. The agent
+posts its findings as an issue comment, including a truncated diff of local
+experiments, and discards those changes rather than opening a PR. An optional
+`.github/shipyard/prompts/discovery.md` on trusted main supplies a per-repository
+prompt overlay.
+
+For autonomous multi-wave research, configure a declarative pass, for example:
+
+```toml
+[passes."pass:discovery"]
+role = "auditor"
+child_labels = ["discovery", "status:ready", "status:auto"]
+max_children = 10
+max_rounds = 3
+verify_commands = []
+```
+
+Apply `pass:discovery` to a parent question. The audit plans scoped research
+children; once they close, verification reads trusted child comments (including
+reports, even with no PRs), and can plan follow-up waves up to `max_rounds` or
+post a final synthesis on the parent and close it. Adding `discovery` to the
+parent also enables discovery planning through ancestry. As with other passes,
+reaching the round limit without completion routes the issue for human review.
+
 ## Portable clock and watchdog
 
 Run `orchestration/clock` every five minutes from one machine for all repositories.
