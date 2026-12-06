@@ -28,7 +28,7 @@ class GateScriptsTest(unittest.TestCase):
         root = Path(self.tmp.name) / ".shipyard"
         root.mkdir()
         (root / "config.toml").write_text('[repo]\ngate_label = "rfc"\ngate_ruled_label = "approved"\n')
-        self.env = mock.patch.dict(os.environ, {"REPO_DIR": self.tmp.name, "REPO": "org/repo", "ISSUE": "1"}, clear=True)
+        self.env = mock.patch.dict(os.environ, {"REPO_DIR": self.tmp.name, "SHIPYARD_ORG_CONFIG_DIR": self.tmp.name, "REPO": "org/repo", "ISSUE": "1"}, clear=True)
         self.env.start()
         config.clear_cache()
 

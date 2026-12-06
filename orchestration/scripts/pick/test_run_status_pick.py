@@ -47,6 +47,7 @@ class StatusPickTest(unittest.TestCase):
         runner._PERM_CACHE.clear()
         self.private = False
         self.toml = b'[repo]\n'
+        self.org_toml = None
         self.prs = []
         self.claimed = []
         self.pick = []
@@ -60,10 +61,16 @@ class StatusPickTest(unittest.TestCase):
     def gh(self, args, **kwargs):
         self.assertEqual(args[0], 'api')
         path = args[1]
+        if path.startswith("repos/org/.github/contents/"):
+            if self.org_toml is None or "models.toml" in path:
+                raise RuntimeError("HTTP 404")
+            return json.dumps({"content": base64.b64encode(self.org_toml).decode()})
         method = args[args.index('-X') + 1] if '-X' in args else 'GET'
         data = json.loads(kwargs['inp']) if kwargs.get('inp') else None
         prefix = 'repos/org/repo'
         suffix = path[len(prefix):]
+        if suffix == '/contents/.github/shipyard/models.toml?ref=main':
+            raise RuntimeError('HTTP 404')
         if suffix == '/contents/.github/shipyard/config.toml?ref=main':
             if self.toml is None:
                 raise RuntimeError('HTTP 404 not found')
@@ -208,6 +215,16 @@ class StatusPickTest(unittest.TestCase):
         self.details[70] = issue(70, ['status:pick', 'priority:p0'], blocked=2)
         runner.main()
         self.assertEqual(self.claimed_writes(), [])
+
+    def test_inherited_org_implement_setting(self):
+        self.org_toml = b'[repo]\nimplement=false\n'
+        self.pick = [issue(80, ['status:pick', 'priority:p0'])]
+        with mock.patch.dict(os.environ, {"SHIPYARD_ORG_CONFIG_DIR": "", "REPO": "org/repo"}):
+            runner.main()
+            self.assertEqual(self.claimed_writes(), [])
+            self.toml = b'[repo]\nimplement=true\n'
+            runner.main()
+            self.assertTrue(self.claimed_writes())
 
     def test_implement_false_drains_without_claiming_new_picks(self):
         self.toml = b'[repo]\nimplement = false\n'

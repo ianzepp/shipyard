@@ -76,10 +76,19 @@ def dispatch(repo, wf, inputs, dry):
 
 
 def read_repo_config(repo):
-    content = api(f'repos/{repo}/contents/.github/shipyard/config.toml?ref=main', missing=True)
-    if content is None:
-        return {}
-    return tomllib.loads(base64.b64decode(content['content']).decode('utf-8'))
+    cfg = config.explicit_repo_config()
+    if cfg is None:
+        content = api(f'repos/{repo}/contents/.github/shipyard/config.toml?ref=main', missing=True)
+        cfg = tomllib.loads(base64.b64decode(content['content']).decode('utf-8')) if content else {}
+    def org_api(path):
+        try:
+            content = api(path, missing=True)
+            if content is None:
+                raise RuntimeError("HTTP 404")
+            return content
+        except APIError:
+            raise RuntimeError("organization API request failed") from None
+    return config.remote_org_config(repo, cfg, org_api)
 
 
 def cadence(repo, dry, force, *, cfg=None):

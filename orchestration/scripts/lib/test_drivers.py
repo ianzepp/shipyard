@@ -44,6 +44,23 @@ sys.exit(int(os.environ.get('STUB_RC', '0')))
         cfg = models.ProviderConfig('example', driver=driver, env_from={'MAPPED': 'KEY'}, **kw)
         return models.ModelCandidate('example', 'route', 'model', 'high', 60, driver, cfg)
 
+    def test_trusted_ref_inherits_org_models_without_untrusted_fallback(self):
+        import subprocess
+        org = self.root / 'org'
+        org_path = org / '.github/shipyard/models.toml'
+        org_path.parent.mkdir(parents=True)
+        org_path.write_text('inherit_runner=false\n[[models]]\ntier="t1"\nmodel="org"\n')
+        repo = self.root / 'repo'
+        repo.mkdir()
+        subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+        subprocess.run(['git', '-C', str(repo), 'config', 'user.email', 'test@example.com'], check=True)
+        subprocess.run(['git', '-C', str(repo), 'config', 'user.name', 'Test'], check=True)
+        (repo / 'README').write_text('trusted')
+        subprocess.run(['git', '-C', str(repo), 'add', '.'], check=True)
+        subprocess.run(['git', '-C', str(repo), 'commit', '-qm', 'base'], check=True)
+        with patch.dict(os.environ, {'REPO_DIR': str(repo), 'SHIPYARD_ORG_CONFIG_DIR': str(org)}):
+            self.assertEqual(drivers.load_config('HEAD')['models'][0]['model'], 'org')
+
     def test_dynamic_pi_cleanup_success_and_failure(self):
         c = self.candidate('pi', base_url='https://example.test', api='openai-completions', api_key_env='API_KEY')
         for rc in (0, 1):

@@ -17,15 +17,22 @@ def load_config(trusted_ref=None):
         return shipyard_config.load_models_config()
     root = shipyard_config.find_repo_root()
     repo = shipyard_config._repo_models(root, trusted_ref)
+    org = None
     try:
+        org = shipyard_config._org_models(root, trusted_ref)
         needs_fallback = repo is None
-        if repo is not None:
+        if org is not None:
+            with org.open('rb') as f:
+                needs_fallback = tomllib.load(f).get('inherit_runner', True)
+        elif repo is not None:
             with repo.open('rb') as f:
                 needs_fallback = bool(tomllib.load(f).get('inherit_runner', False))
         if needs_fallback:
             fallback = shipyard_config._fallback_models()
             if root is not None and fallback.resolve().is_relative_to(root.resolve()):
                 raise ValueError('untrusted checkout cannot be used as a models fallback')
+        if org is not None:
+            return shipyard_config._merged_org_models(org, repo)
         if repo is not None:
             return shipyard_config._load_repo_models(repo)[0]
         fallback = shipyard_config._fallback_models()
@@ -36,6 +43,8 @@ def load_config(trusted_ref=None):
     finally:
         if repo is not None:
             repo.unlink(missing_ok=True)
+        if org is not None:
+            org.unlink(missing_ok=True)
 
 
 def run(candidate, prompt_file, *, mode='role', role='', schema_file='', trusted=True,

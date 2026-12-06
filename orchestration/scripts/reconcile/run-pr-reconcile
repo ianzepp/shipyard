@@ -362,13 +362,16 @@ def main():
     if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repo):
         raise ValueError('invalid REPO')
     base = 'repos/' + repo
-    try:
-        contents = api(base + '/contents/.github/shipyard/config.toml?ref=main')
-        cfg = tomllib.loads(base64.b64decode(contents['content']).decode('utf-8'))
-    except RuntimeError as exc:
-        if '404' not in str(exc):
-            raise
-        cfg = {}
+    cfg = config.explicit_repo_config()
+    if cfg is None:
+        try:
+            contents = api(base + '/contents/.github/shipyard/config.toml?ref=main')
+            cfg = tomllib.loads(base64.b64decode(contents['content']).decode('utf-8'))
+        except RuntimeError as exc:
+            if '404' not in str(exc):
+                raise
+            cfg = {}
+    cfg = config.remote_org_config(repo, cfg, api)
     info = api(base)
     runner = Reconciler(repo, cfg, not info.get('private', False))
     if runner.public and os.environ.get('EVENT_NAME') == 'workflow_dispatch' and not runner.trusted(os.environ.get('ACTOR', '')):

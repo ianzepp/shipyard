@@ -117,7 +117,7 @@ class ClaimedTierTests(unittest.TestCase):
                 f'python3 {shlex.quote(str(events))} --commit-usage "$RUNNER_TEMP/usage" 0\n')
             issue = {'state': 'open', 'labels': [{'name': 'status:claimed'}, {'name': 'agent:t3'}]}
             env = {'GH_TOKEN': 'token', 'RUNNER_TEMP': td, 'MODELS_TOML': str(cfg),
-                   'REPO_DIR': td, 'TOKEN_USAGE_LOG': str(root / 'usage.jsonl'), 'PATH': os.environ['PATH']}
+                   'REPO_DIR': td, 'SHIPYARD_ORG_CONFIG_DIR': td, 'TOKEN_USAGE_LOG': str(root / 'usage.jsonl'), 'PATH': os.environ['PATH']}
             with mock.patch.dict(os.environ, env, clear=True), \
                  mock.patch.object(claimed, 'MODELS_TOML', cfg), \
                  mock.patch.object(claimed, 'AGENT_SCRIPT', agent), \

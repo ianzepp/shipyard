@@ -49,6 +49,8 @@ class ReconcileTest(unittest.TestCase):
     def gh(self, args, **kwargs):
         self.assertEqual(args[0], 'api')
         path = args[1]
+        if path.startswith("repos/org/.github/contents/"):
+            raise RuntimeError("HTTP 404")
         method = args[args.index('-X') + 1] if '-X' in args else 'GET'
         data = json.loads(kwargs['inp']) if kwargs.get('inp') else None
         self.calls.append((path, method, data))

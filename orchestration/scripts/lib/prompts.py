@@ -52,11 +52,9 @@ def compose_role_overlay(role: str, repo_root: str | Path | None = None, *, from
         for path in (".github/shipyard/config.toml", ".github/shipyard.toml", ".shipyard/config.toml"):
             text = read(path)
             if text is not None:
-                try:
-                    cfg = tomllib.loads(text)
-                    break
-                except tomllib.TOMLDecodeError:
-                    continue
+                cfg = tomllib.loads(text)
+                break
+        cfg = config.layer_org_config(cfg)
     else:
         cfg = config.load_repo_config(root)
     repo = cfg.get("repo", {})
@@ -88,7 +86,8 @@ def compose_role_overlay(role: str, repo_root: str | Path | None = None, *, from
     val = prompt_cfg.get(role) if isinstance(prompt_cfg, dict) else None
     if isinstance(val, str) and val.strip():
         value = val.strip()
-        text = read(value) if len(value) < 260 and "\n" not in value else None
+        text = (config.read_org_asset(value) if value.startswith("org:") else
+                read(value) if len(value) < 260 and "\n" not in value else None)
         if text is not None:
             if text.strip():
                 layer4.append(text.strip())
