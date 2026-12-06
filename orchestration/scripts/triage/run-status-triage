@@ -207,6 +207,7 @@ def apply_verdict(
     failed_after_judge_or_cto: bool,
     is_p0: bool = False,
     priority: str | None = None,
+    agent_tier: str | None = None,
 ) -> str:
     fresh = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
     existing = {lb["name"] for lb in (fresh.get("labels") or [])}
@@ -261,6 +262,9 @@ def apply_verdict(
             existing.discard("status:auto")
         if (prio in ("p0", "p1") or bool({"priority:p0", "priority:p1"} & existing)) and "status:auto" not in existing:
             add_prio.append("status:auto")
+        tier = (agent_tier or "").strip().lower()
+        if tier in ("t1", "t2", "t3") and not ({"agent:t0", "agent:t1", "agent:t2", "agent:t3"} & existing):
+            add_prio.append(f"agent:{tier}")
         if add_prio:
             add_labels(add_prio, existing)
 
@@ -459,7 +463,11 @@ answer terse (air traffic control, not a book): fields and one-line bullets, no 
    - If the failure was purely transient or already unblocked on main: set `failed_pr_route: "ready"`.
 11. Unexecutable `Done when` items (`illegal_done_when`): Check every line in the issue body's `Done when` section for requirements that an agent lane cannot legally execute (unavailable hardware, external production credentials, prohibited workspace-wide sweeps/benchmarks, etc.).
    - For any `Done when` line that requires an action an agent lane cannot legally execute, include it in `illegal_done_when` with the exact line from the issue body, a short `reason`, and `replacement: ""` to remove it completely (or, ONLY for a compound bullet that also contains a distinct legal in-lane requirement, set `replacement` to just the legal remainder).
-   - Evaluate `done_on_main` (question 1) against the remaining legal requirements after removing/cleaning any `illegal_done_when` items.{addendum_block}
+   - Evaluate `done_on_main` (question 1) against the remaining legal requirements after removing/cleaning any `illegal_done_when` items.
+12. Assign implementer tier (`agent_tier`: `t1` / `t2` / `t3`) based strictly on **implementation complexity and discovery depth**, independent of `priority` (`p3` does NOT mean `t3`, and `p2` does NOT force `t2`):
+   - `t2` (**default**): use for most well-defined implementations, bugs, tests, and scoped features.
+   - `t1`: use **only** when significant discovery, research, or cross-cutting/multi-subsystem complexity is involved.
+   - `t3`: use **only** for trivial, mechanical, or boilerplate edits (docs rework, simple renames, narrow low-risk churn).{addendum_block}
 
 The bucket then follows by rule: done -> closed as completed; premise gone -> closed as not
 planned; failed PR after prior Judge/CTO -> parked (`needs:human`); failed PR review dispute ->
@@ -534,6 +542,7 @@ cite paths and SHAs.
         failed_after = bool(rec_meta.get("failed_after_judge_or_cto"))
         is_p0 = bool(rec_meta.get("p0"))
         prio = rec_meta.get("priority")
+        agent_tier = rec_meta.get("agent_tier")
         illegal_done_when = rec_meta.get("illegal_done_when") or []
 
         if illegal_done_when and not verdict.startswith("close"):
@@ -555,7 +564,7 @@ cite paths and SHAs.
                 print(f"status-triage: #{ISSUE} scrubbed {len(scrubbed)} illegal Done-when item(s) (emptied={emptied})")
 
         gh("api", f"repos/{REPO}/issues/{ISSUE}/comments", "-f", f"body={record_md}")
-        applied = apply_verdict(verdict, blocked, failed_after, is_p0=is_p0, priority=prio)
+        applied = apply_verdict(verdict, blocked, failed_after, is_p0=is_p0, priority=prio, agent_tier=agent_tier)
         print(f"status-triage: #{ISSUE} verdict={verdict} applied={applied}")
         summary = os.environ.get("GITHUB_STEP_SUMMARY")
         if summary:

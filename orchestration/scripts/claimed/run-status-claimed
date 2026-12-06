@@ -246,9 +246,7 @@ def issue_tier(labels: set[str], tiers: list[str] | tuple[str, ...] = DEFAULT_TI
             return t
     if labels & {"priority:p0", "priority:p1", "remediate:p0", "remediate:p1"}:
         return "t1"
-    if "priority:p3" in labels and "t3" in tiers:
-        return "t3"
-    if labels & EMITTER_LABELS or "priority:p3" in labels:
+    if labels & EMITTER_LABELS:
         return "t2"
     if labels & {"rsi", "split", GATE_RULED_LABEL}:
         return "t1"

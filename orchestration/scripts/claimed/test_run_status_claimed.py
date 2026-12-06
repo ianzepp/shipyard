@@ -64,6 +64,7 @@ class ClaimedTierTests(unittest.TestCase):
         tiers = claimed.models.configured_tiers(cfg)
         self.assertEqual(tiers, ['t0', 't1', 't2', 't3'])
         self.assertEqual(claimed.issue_tier({'agent:t3'}, tiers), 't3')
+        self.assertEqual(claimed.issue_tier({'priority:p3'}, tiers), 't2')
         self.assertEqual(claimed.select_agent_arg(cfg, 't3', {}, {}), 't3')
         cfg['models'][-1].update(provider='custom-prov', model='brand-new-model', alias='bnm')
         self.assertEqual(claimed.concrete_tier(cfg, 'brand-new-model'), 't3')
