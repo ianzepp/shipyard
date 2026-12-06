@@ -482,7 +482,7 @@ This issue is labeled `needs:cto` because it has named blockers, open architectu
 4. End with **## Unblock Verdict**:
    - State clearly whether the issue is now **UNBLOCKED** (`status:ready` or `status:plan`), **ALREADY LANDED / CLOSE**, **NEEDS HARDWARE RECEIPT** (`needs:metal` / `needs:cuda`), **STILL BLOCKED ON `#M`** (and why), or **NEEDS HUMAN** (only if irreducible — e.g. unruled `language` syntax/semantics or paid cloud spend).
    - Give concise, actionable next-step instructions so the next agent run can execute without re-debating the decision.
-   - When prescribing verification commands, specify targeted test filters (leave unfiltered crate/workspace runs to CI).
+   - When prescribing verification commands, specify targeted test filters (leave unfiltered crate/workspace runs to CI). Never prescribe prohibited product builds, external-toolchain/equipped-CI execution receipts, artifact uploads, cross-issue comments, or `.github/workflows/*` edits for an agent PR (implementer agents have no GitHub credentials and the GitHub App token lacks `workflows` permission).
    - **Required machine-readable directive:** on the final line of your response, emit EXACTLY ONE tag:
      `<!-- cto-outcome: ready | plan | close-completed | close-not-planned | needs-human | needs-metal | needs-cuda | blocked | triage -->`
 

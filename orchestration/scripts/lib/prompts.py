@@ -73,9 +73,10 @@ def compose_role_overlay(role: str, repo_root: str | Path | None = None, *, from
                 except (OSError, UnicodeError):
                     pass
     layer3 = []
-    context = (read(".github/shipyard/context.md") or "").strip()
-    if context:
-        layer3.append(context)
+    for ctx_path in (".github/shipyard/AGENTS.md", ".github/shipyard/context.md"):
+        context = (read(ctx_path) or "").strip()
+        if context:
+            layer3.append(context)
     structured = cfg.get("context", {})
     if isinstance(structured, dict):
         for key in ("environment", "trust_boundaries", "sensitive_paths", "invariants"):

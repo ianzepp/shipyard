@@ -282,7 +282,7 @@ the original description.
 **Rules:**
 - **CTO rulings (`_CTO:` / `<!-- cto-opinion -->`) are binding technical authority.** Never override or reopen a settled CTO decision.
 - {plan_rule}
-- Only include verifiable, in-lane executable acceptance criteria in Done when.{addendum_line}{discovery_note}
+- Only include verifiable, in-lane executable code/test acceptance criteria in Done when. Never require prohibited product builds, external-toolchain or equipped-CI execution receipts, artifact uploads, commenting/reporting on other issues, or `.github/workflows/*` edits (implementer agents have no GitHub credentials and the GitHub App token lacks `workflows` permission). Never scope or "authorize" `.github/workflows/*` edits for an agent PR; if workflow changes or human-only verification are needed, list them under Open Questions.{addendum_line}{discovery_note}
 - Output pure Markdown only (no preamble, no closing remarks, no `<!-- plan -->` wrapper — the wrapper is added automatically). Keep it under ~200 words.
 
 Use only the sections that actually add new information (omit empty sections):
