@@ -198,7 +198,7 @@ class ReconcileTest(unittest.TestCase):
         self.pr['head']['sha'] = 'c' * 40
         self.run_pr()
         dispatch = self.writes('/actions/workflows/agent.yml/dispatches')
-        self.assertEqual(dispatch[-1][1]['inputs']['agent'], 't0')
+        self.assertEqual(dispatch[-1][1]['inputs']['agent'], 't1')
         self.assertEqual(dispatch[-1][1]['inputs']['round'], '3')
         self.issue_comments.append(self.comment('<!-- agent-outcome: pr run:3 -->'))
         self.pr['head']['sha'] = 'd' * 40
@@ -560,6 +560,15 @@ class ReconcileTest(unittest.TestCase):
         self.issue['labels'].append({'name': 'policy'})
         runner.Reconciler('org/repo', {'repo': {'gate_label': 'policy'}}, True).reconcile(self.pr)
         self.assertTrue(self.writes('/issues/9/labels'))
+
+
+    def test_explicit_t0_issue_stays_on_t0_for_fix_rounds(self):
+        self.checks[0]['conclusion'] = 'failure'
+        self.issue['labels'].append({'name': 'agent:t0'})
+        self.run_pr()
+        dispatch = self.writes('/actions/workflows/agent.yml/dispatches')
+        self.assertEqual(dispatch[-1][1]['inputs']['agent'], 't0')
+        self.assertEqual(dispatch[-1][1]['inputs']['round'], '2')
 
 
 if __name__ == '__main__':
