@@ -129,6 +129,29 @@ class ClaimedTierTests(unittest.TestCase):
             self.assertFalse(rec['error'])
             self.assertEqual((root / 'final').read_text(), 'done')
 
+    def test_failed_run_keeps_claimed_when_outcome_posted_and_releases_when_missing(self):
+        claimed = self.load()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            agent = root / 'agent'
+            agent.write_text('#!/bin/sh\n')
+            issue = {'state': 'open', 'labels': [{'name': 'status:claimed'}, {'name': 'agent:t1'}]}
+            for posted, expect_delete in [(True, False), (False, True)]:
+                with self.subTest(posted=posted), \
+                     mock.patch.dict(os.environ, {'GH_TOKEN': 'token', 'RUNNER_TEMP': td}, clear=True), \
+                     mock.patch.object(claimed, 'AGENT_SCRIPT', agent), \
+                     mock.patch.object(claimed, 'gh_json', side_effect=[{'private': True}, issue]), \
+                     mock.patch.object(claimed, 'has_open_pr', return_value=False), \
+                     mock.patch.object(claimed, 'active_runs_in_repo', return_value=(set(), {}, {})), \
+                     mock.patch.object(claimed, 'run_posted_outcome', return_value=posted), \
+                     mock.patch.object(claimed, 'delete_label') as del_lbl, \
+                     mock.patch.object(claimed.subprocess, 'run', return_value=mock.Mock(returncode=1)):
+                    self.assertEqual(claimed.main(), 1)
+                    if expect_delete:
+                        del_lbl.assert_called_once_with('status:claimed')
+                    else:
+                        del_lbl.assert_not_called()
+
 
 if __name__ == '__main__':
     unittest.main()

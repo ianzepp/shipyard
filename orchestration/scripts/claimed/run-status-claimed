@@ -123,6 +123,16 @@ def status_reject_workflow_active() -> bool:
     return isinstance(wf, dict) and wf.get("state") == "active"
 
 
+def run_posted_outcome() -> bool:
+    """Return True if run-agent posted an `<!-- agent-outcome: ... run:<RUN_ID> -->` comment for this run."""
+    if not RUN_ID or RUN_ID == "0":
+        return False
+    pat = re.compile(rf"<!--\s*agent-outcome:\s*[a-z-]+\s+run:{re.escape(str(RUN_ID))}\s*-->")
+    pages = gh_json("api", "--paginate", "--slurp", f"repos/{REPO}/issues/{ISSUE}/comments", check=False) or []
+    comments = [c for pg in pages for c in (pg if isinstance(pg, list) else [pg])]
+    return any(isinstance(c, dict) and is_trusted(c) and pat.search(c.get("body") or "") for c in comments)
+
+
 def run_ended_no_change_open() -> bool:
     if not RUN_ID or RUN_ID == "0":
         return False
@@ -401,8 +411,15 @@ def main() -> int:
 
     proc = subprocess.run(["bash", str(script_copy)], env=env)
     if proc.returncode != 0 and not has_open_pr():
-        print(f"status-claimed: run-agent exited {proc.returncode} with no open PR; releasing {LABEL}")
-        delete_label(LABEL)
+        if run_posted_outcome():
+            # Keep status:claimed when run-agent recorded a structured outcome (provider-error,
+            # cut-off, proof-failed, etc.): prevents status-pick from re-claiming back onto an
+            # exhausted provider before reconciler reads the outcome, and avoids a duplicate
+            # status-claimed.yml trigger when reconciler dispatches the retry via agent.yml.
+            print(f"status-claimed: run-agent exited {proc.returncode} with recorded outcome; keeping {LABEL} for reconciler")
+        else:
+            print(f"status-claimed: run-agent exited {proc.returncode} with no open PR or outcome; releasing {LABEL}")
+            delete_label(LABEL)
     elif proc.returncode == 0:
         try:
             maybe_route_rejection(flows)

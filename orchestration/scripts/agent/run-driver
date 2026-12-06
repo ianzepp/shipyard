@@ -17,7 +17,9 @@ import models
 # Exit codes of a gtimeout kill (124 = timeout, 137 = -k SIGKILL, 143 = SIGTERM).
 KILL_EXIT_CODES = {124, 137, 143}
 USAGE_LIMIT_RE = re.compile(
-    r'usage_limit_reached|usage limit has been reached|"code"\s*:\s*"?1308"?|Usage limit reached for',
+    r'usage_limit_reached|usage limit has been reached|usage limit reached|'
+    r'"code"\s*:\s*"?130[28]"?|rate[_ ]limit|too many requests|'
+    r'(?:http(?:/[0-9.]+)?\s+|status(?:\s+code)?[\s:=]+|\()429\b|\b429(?::|\s+too many requests)',
     re.I,
 )
 
@@ -59,7 +61,13 @@ def stream_sink(out, errors):
 
 
 def run_candidates(candidates, prompt, trusted, events):
-    """Run candidates in order, falling back on a usage limit or driver failure.
+    """Run candidates in order, falling back on non-quota driver failures.
+
+    Usage-limit hits do NOT fail over in-process: doing so bypasses per-provider
+    slot caps (thundering herd into the fallback provider) and runs a slower
+    fallback inside whatever remains of the primary model's outer budget. Instead,
+    return non-zero with the error recorded so `run-agent` saves WIP and the
+    scheduler re-dispatches under the fallback provider's slot cap and full budget.
 
     Returns (index of the candidate that ran last, exit code, fallback_used).
     """
@@ -85,10 +93,27 @@ def run_candidates(candidates, prompt, trusted, events):
         if result.returncode in KILL_EXIT_CODES:
             print(f"run-driver: {model} was killed at its budget; not falling back", file=sys.stderr)
             return index, result.returncode, fallback_used
-        cause = 'usage limit' if usage_limit_hit(candidate, (result.stderr or '') + '\n' + '\n'.join(errors)) else 'provider/driver error'
-        if not has_fallback:
-            print(f"run-driver: {model} failed ({cause}); no candidate left", file=sys.stderr)
-            return index, result.returncode or (1 if len(candidates) > 1 else 0), fallback_used
+        combined = (result.stderr or '') + '\n' + '\n'.join(errors)
+        is_usage_limit = usage_limit_hit(candidate, combined)
+        cause = 'usage limit' if is_usage_limit else 'provider/driver error'
+        if is_usage_limit or not has_fallback:
+            if not errors:
+                err_lines = [line.strip() for line in (result.stderr or '').splitlines() if line.strip()]
+                matched = [line for line in err_lines if is_usage_limit and usage_limit_hit(candidate, line)]
+                summary = (matched[-1] if matched else (err_lines[-1] if err_lines else f'{model} failed ({cause})'))[:300]
+                events.stdin.write(json.dumps({
+                    'type': 'message_end',
+                    'message': {'role': 'assistant', 'stopReason': 'error', 'errorMessage': summary},
+                }) + '\n')
+                events.stdin.flush()
+            if is_usage_limit and has_fallback:
+                print(
+                    f"run-driver: {model} failed ({cause}); handing back to save WIP and reschedule under fallback slot caps",
+                    file=sys.stderr,
+                )
+            else:
+                print(f"run-driver: {model} failed ({cause}); no candidate left", file=sys.stderr)
+            return index, result.returncode or (1 if (len(candidates) > 1 or is_usage_limit) else 0), fallback_used
         print(f"run-driver: {model} failed ({cause}); falling back to next candidate", file=sys.stderr)
         fallback_used = True
     raise AssertionError('no candidates')
