@@ -358,7 +358,7 @@ class PassSweepTests(unittest.TestCase):
 
     def test_guards_and_dry_run(self):
         self.round()
-        for case in ('blocked', 'missing_summary', 'human', 'human_dash', 'done', 'active', 'open_child', 'missing_child', 'workflow_missing', 'dry'):
+        for case in ('blocked', 'missing_summary', 'human', 'human_dash', 'done', 'stopped', 'active', 'open_child', 'missing_child', 'workflow_missing', 'dry'):
             with self.subTest(case=case):
                 self.setUp()
                 self.round()
@@ -367,6 +367,7 @@ class PassSweepTests(unittest.TestCase):
                 if case == 'human': self.issue['labels'].append({'name': 'needs:human'})
                 if case == 'human_dash': self.issue['labels'].append({'name': 'needs-human'})
                 if case == 'done': self.comments.append({'body': '<!-- shipyard-pass:pass:a done -->', 'user': {'login': 'github-actions[bot]'}})
+                if case == 'stopped': self.comments.append({'body': '<!-- shipyard-pass:pass:a stopped -->', 'user': {'login': 'github-actions[bot]'}})
                 if case == 'active': self.runs = [{'status': 'queued'}]
                 if case == 'open_child': self.subs[0]['state'] = 'open'
                 if case == 'missing_child': self.subs = []

@@ -75,7 +75,7 @@ class RecoveryTests(unittest.TestCase):
     def outcome(self):
         return [d['body'] for p, m, d in self.writes() if p.endswith('/comments')]
     def assert_human(self, reason):
-        self.assertTrue(any(d == {'labels': ['needs:human']} for _, _, d in self.writes()))
+        self.assertFalse(any(d == {'labels': ['needs:human']} for _, _, d in self.writes()))
         self.assertTrue(any('stuck-outcome: needs-human' in c and reason in c for c in self.outcome()), self.outcome())
         self.assertFalse(any(m == 'DELETE' and 'status%3Astuck' in p for p, m, _ in self.writes()))
         self.assertFalse(any(p.endswith('/merge') or m == 'PATCH' for p, m, _ in self.writes()))
@@ -126,7 +126,7 @@ class RecoveryTests(unittest.TestCase):
         self.calls.clear(); self.model_mock.reset_mock()
         with patch.object(runner, 'api', side_effect=self.api): runner.main()
         self.model_mock.assert_not_called()
-        self.assert_human('Previous stuck outcome')
+        self.assertEqual(self.writes(), [])
         self.assertFalse(any(d == {'labels': ['status:pick']} for _, _, d in self.writes()))
 
     def test_human(self):
@@ -167,7 +167,7 @@ class RecoveryTests(unittest.TestCase):
 
     def test_loop_and_already_human(self):
         self.comments = [{'user': {'login': 'bot'}, 'body': '<!-- stuck-outcome: close run:1 -->'}]
-        runner.main(); self.assert_human('Previous stuck outcome'); self.model_mock.assert_not_called()
+        runner.main(); self.assertEqual(self.writes(), []); self.model_mock.assert_not_called()
         self.calls.clear(); self.pr['labels'].append({'name': 'needs:human'})
         runner.main(); self.assertEqual(self.writes(), []); self.model_mock.assert_not_called()
 

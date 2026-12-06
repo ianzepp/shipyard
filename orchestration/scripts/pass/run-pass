@@ -72,7 +72,7 @@ def active(issue, label):
 
 
 def markers(comments, label, base, bots):
-    pattern = re.compile(r'<!-- shipyard-pass:' + re.escape(label) + r' (done|round:(0|[1-9][0-9]*)) -->')
+    pattern = re.compile(r'<!-- shipyard-pass:' + re.escape(label) + r' (done|stopped|round:(0|[1-9][0-9]*)) -->')
     found = []
     cache = {}
     for comment in comments:
@@ -532,6 +532,8 @@ def main():
     comments = api(f'{base}/issues/{number}/comments?per_page=100', paginate=True)
     bots = config.trusted_bots(cfg=cfg)
     state = markers(comments, label, base, bots)
+    if 'stopped' in state:
+        return 0
     if 'done' in state:
         finish_completion(base, number, label, settings, issue)
         return 0
@@ -599,8 +601,8 @@ def main():
         post_comment(base, number, f"{result['summary']}\n\n<!-- shipyard-pass:{label} done -->")
         finish_completion(base, number, label, settings, issue)
     else:
-        post_comment(base, number, result['summary'])
-        api(f'{base}/issues/{number}/labels', 'POST', {'labels': ['needs:human']})
+        api(f'{base}/issues/{number}/labels', 'POST', {'labels': ['needs:cto']})
+        post_comment(base, number, f"{result['summary']}\n\n<!-- shipyard-pass:{label} stopped -->")
     return 0
 
 

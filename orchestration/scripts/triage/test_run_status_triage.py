@@ -255,6 +255,24 @@ class TriageScrubIllegalDoneWhenTests(unittest.TestCase):
         self.assertNotEqual(proc_bad.returncode, 0)
         self.assertIn("no valid answer", proc_bad.stderr)
 
+    def test_unclear_ask_routes_to_cto_and_post_authority_failure_parks(self):
+        loader = importlib.machinery.SourceFileLoader("triage_post_routing", str(HERE / "triage-post"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        tp = importlib.util.module_from_spec(spec)
+        loader.exec_module(tp)
+        answers = {"cto_close": "none", "done_on_main": "no", "premise_valid": True,
+                   "language_change": False, "failed_pr_route": "none", "operator_question": "",
+                   "ask_clear": False, "how_clear": False}
+        self.assertEqual(tp.derive(answers, [], False)[0], "cto")
+        self.assertEqual(tp.derive(answers, [], False, failed_after_judge_or_cto=True)[0], "park")
+        from unittest import mock
+        with mock.patch.object(self.mod, "gh_json", side_effect=[{"labels": [{"name": "status:triage"}]}, []]), \
+             mock.patch.object(self.mod, "gh") as gh, mock.patch.object(self.mod, "add_labels") as add, \
+             mock.patch.object(self.mod, "remove_labels"):
+            self.assertEqual(self.mod.apply_verdict("park", [], False), "park")
+        add.assert_called_once_with(["status:parked"], {"status:triage"})
+        self.assertIn("post-authority-park", str(gh.call_args))
+
     def test_extract_cited_cases_resolves_short_corpus_suite_paths(self):
         loader = importlib.machinery.SourceFileLoader("triage_post_mod", str(HERE / "triage-post"))
         spec = importlib.util.spec_from_loader(loader.name, loader)

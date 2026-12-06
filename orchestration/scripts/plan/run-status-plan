@@ -160,7 +160,7 @@ def apply_labels() -> str:
     fresh = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
     existing = {lb["name"] for lb in (fresh.get("labels") or [])}
     if GATE_LABEL in existing and GATE_RULED_LABEL not in existing:
-        add_labels(["status:parked", "needs:human"], existing)
+        add_labels(["status:parked"], existing)
         remove_labels((LABEL, "status:reject", "status:plan-review", "status:auto", "status:ready", "status:pick", "status:claimed"), existing)
         return f"parked (unruled {GATE_LABEL})"
 
