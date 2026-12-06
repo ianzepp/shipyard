@@ -616,6 +616,10 @@ def gate_labels(repo_root: str | Path | None = None, *, cfg: dict | None = None)
 def _pass_path(value: str, field: str) -> None:
     # Treat both separator styles as paths even on POSIX runners.
     path = value.replace("\\", "/")
+    if value.startswith("org:"):
+        path = value[4:].replace("\\", "/")
+        if not path:
+            raise ValueError(f"{field} must be a safe org-relative path")
     if "\x00" in value or path.startswith("/") or re.match(r"^[A-Za-z]:", path) or ".." in path.split("/"):
         raise ValueError(f"{field} must be a safe repo-relative path")
 
@@ -635,11 +639,16 @@ def passes_config(repo_root: str | Path | None = None, *, cfg: dict | None = Non
             raise ValueError("pass label must be a non-empty string without surrounding whitespace")
         if not isinstance(settings, dict):
             raise ValueError(f"pass {label!r} must be a table")
-        unknown = settings.keys() - defaults.keys()
+        enabled = settings.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise ValueError(f"pass {label!r} enabled must be a boolean")
+        unknown = settings.keys() - defaults.keys() - {"enabled"}
         if unknown:
             raise ValueError(f"pass {label!r} has unknown keys: {sorted(map(str, unknown))}")
+        if not enabled:
+            continue
         normalized = {key: list(value) if isinstance(value, list) else value for key, value in defaults.items()}
-        normalized.update(settings)
+        normalized.update({key: value for key, value in settings.items() if key != "enabled"})
         for key in ("role", "default_priority"):
             value = normalized[key]
             if (key in settings or value is not None) and (not isinstance(value, str) or not value.strip()):
@@ -661,7 +670,7 @@ def passes_config(repo_root: str | Path | None = None, *, cfg: dict | None = Non
             # Paths can contain spaces; multi-line prose remains inline text.
             if "\x00" in prompt:
                 raise ValueError("prompt must not contain NUL bytes")
-            pathlike = prompt.startswith(("/", "\\", "./", "../")) or re.match(r"^[A-Za-z]:[\\/]", prompt)
+            pathlike = prompt.startswith(("org:", "/", "\\", "./", "../")) or re.match(r"^[A-Za-z]:[\\/]", prompt)
             if pathlike or ("\n" not in prompt and "\r" not in prompt and ("/" in prompt or "\\" in prompt or prompt.endswith(".md"))):
                 _pass_path(prompt, "prompt")
         result[label] = normalized
@@ -708,38 +717,142 @@ def strip_label_prefixes(repo_root: str | Path | None = None) -> tuple[str, ...]
 ORG_ASSET_MAX_BYTES = 65536
 
 
-def read_org_asset(value: str) -> str:
-    """Read an explicitly org-scoped asset from the trusted checkout only."""
+def _org_asset_files(value: str, *, directory_ok: bool = False) -> dict[str, bytes]:
+    """Read an org file or bundle, bounded in total, without following symlinks."""
     if not value.startswith("org:"):
         raise ValueError("org asset must start with org:")
-    relative = Path(value[4:])
-    if not value[4:] or relative.is_absolute() or ".." in relative.parts:
+    _pass_path(value, "org asset")
+    relative = value[4:]
+    if "\\" in relative or relative in (".", ""):
         raise ValueError("unsafe org asset path")
-    directory = os.environ.get("SHIPYARD_ORG_CONFIG_DIR", "").strip()
-    if not directory:
+    checkout = os.environ.get("SHIPYARD_ORG_CONFIG_DIR", "").strip()
+    files: dict[str, bytes] = {}
+    total = 0
+
+    def add(name: str, data: bytes) -> None:
+        nonlocal total
+        _pass_path(name, "org asset")
+        if not name or "\\" in name:
+            raise ValueError("unsafe org asset path")
+        total += len(data)
+        if total > ORG_ASSET_MAX_BYTES:
+            raise ValueError("org asset exceeds byte limit")
+        files[name] = data
+
+    if checkout:
+        root = Path(checkout).resolve()
+        path = root / relative
+        # Never follow a symlink, even one that happens to point inside the checkout.
+        current = root
+        for part in Path(relative).parts:
+            current = current / part
+            if current.is_symlink():
+                raise ValueError("org asset path contains symlink")
+        if path.is_dir():
+            if not directory_ok:
+                raise ValueError("organization asset is not a file")
+            def walk_error(error: OSError) -> None:
+                raise error
+            for base, dirs, names in os.walk(path, followlinks=False, onerror=walk_error):
+                dirs.sort()
+                for name in dirs:
+                    if (Path(base) / name).is_symlink():
+                        raise ValueError("org asset path contains symlink")
+                for name in sorted(names):
+                    child = Path(base) / name
+                    if child.is_symlink() or not child.is_file():
+                        raise ValueError("invalid org asset file")
+                    with child.open("rb") as f:
+                        add(child.relative_to(path).as_posix(), f.read(ORG_ASSET_MAX_BYTES - total + 1))
+        else:
+            if not path.is_file():
+                raise ValueError("organization asset not found or not a regular file")
+            with path.open("rb") as f:
+                add(path.name, f.read(ORG_ASSET_MAX_BYTES + 1))
+    else:
         repo = os.environ.get("REPO", "")
         if not repo:
             raise ValueError("org asset requires a repository")
+        owner = _org_owner(repo)
         try:
             from . import gh_tokens
         except ImportError:
             import gh_tokens
-        def api(path):
-            return json.loads(gh_tokens.run_gh(["api", path], retry_not_found=True))
-        from urllib.parse import quote
-        data = _org_contents(repo, quote(relative.as_posix(), safe="/"), api)
-        if data is None:
+
+        def api(endpoint: str) -> dict:
+            try:
+                return json.loads(gh_tokens.run_gh(["api", endpoint], retry_not_found=True))
+            except (RuntimeError, OSError, subprocess.TimeoutExpired):
+                raise RuntimeError("Unable to fetch organization asset") from None
+
+        # Inspect the trusted tree rather than Contents API's symlink-dereferenced
+        # response. Blob reads use immutable SHAs from that single tree snapshot.
+        tree = api(f"repos/{owner}/.github/git/trees/main?recursive=1")
+        if not isinstance(tree, dict) or tree.get("truncated") or not isinstance(tree.get("tree"), list):
+            raise ValueError("invalid or truncated organization tree")
+        entries = tree["tree"]
+        entry = next((e for e in entries if isinstance(e, dict) and e.get("path") == relative), None)
+        if entry is None:
             raise ValueError("organization asset not found")
-        return data.decode("utf-8")
-    root = Path(directory).resolve()
-    path = (root / relative).resolve()
-    if not path.is_relative_to(root):
-        raise ValueError("org asset path escapes checkout")
-    with path.open("rb") as f:
-        data = f.read(ORG_ASSET_MAX_BYTES + 1)
-    if len(data) > ORG_ASSET_MAX_BYTES:
-        raise ValueError("org asset exceeds byte limit")
-    return data.decode("utf-8")
+        if entry.get("type") == "tree" and entry.get("mode") == "040000" and directory_ok:
+            selected = [e for e in entries if isinstance(e, dict) and isinstance(e.get("path"), str)
+                        and e["path"].startswith(relative + "/")]
+            prefix = relative + "/"
+        else:
+            selected = [entry]
+            prefix = relative.rpartition("/")[0]
+            prefix = prefix + "/" if prefix else ""
+        for item in sorted(selected, key=lambda e: e["path"]):
+            name = item["path"][len(prefix):]
+            _pass_path(name, "org asset")
+            if item.get("type") == "tree" and item.get("mode") == "040000":
+                continue
+            if item.get("type") != "blob" or item.get("mode") not in ("100644", "100755"):
+                raise ValueError("invalid org asset file")
+            size = item.get("size")
+            if type(size) is not int or size < 0 or total + size > ORG_ASSET_MAX_BYTES:
+                raise ValueError("org asset exceeds byte limit")
+            sha = item.get("sha")
+            if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+                raise ValueError("invalid org asset blob")
+            blob = api(f"repos/{owner}/.github/git/blobs/{sha}")
+            try:
+                if blob.get("encoding") != "base64":
+                    raise ValueError
+                encoded = "".join(blob["content"].split())
+                if len(encoded) > 4 * ((size + 2) // 3):
+                    raise ValueError
+                data = base64.b64decode(encoded, validate=True)
+            except (AttributeError, KeyError, TypeError, ValueError):
+                raise ValueError("invalid org asset blob") from None
+            if len(data) != size:
+                raise ValueError("invalid org asset blob size")
+            add(name, data)
+    if not files:
+        raise ValueError("organization asset is empty")
+    return files
+
+
+def read_org_asset(value: str) -> str:
+    """Read an explicitly org-scoped UTF-8 file from the trusted source."""
+    return next(iter(_org_asset_files(value).values())).decode("utf-8")
+
+
+def resolve_pass(label: str, repo_root: str | Path | None = None, *, cfg: dict | None = None) -> dict | None:
+    """Resolve org pass assets; bundle files are base64-encoded, keyed by relative path."""
+    settings = pass_config(label, repo_root, cfg=cfg)
+    if settings is None:
+        return None
+    prompt = settings["prompt"]
+    if prompt and prompt.startswith("org:"):
+        settings["prompt"] = read_org_asset(prompt)
+    settings["skills"] = [
+        {"source": skill, "files": {name: base64.b64encode(data).decode("ascii")
+                                     for name, data in _org_asset_files(skill, directory_ok=True).items()}}
+        if skill.startswith("org:") else {"source": skill}
+        for skill in settings["skills"]
+    ]
+    return settings
 
 
 def prompt_addendum(stage: str, repo_root: str | Path | None = None) -> str:

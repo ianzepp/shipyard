@@ -305,11 +305,22 @@ and lists replace org values, except `trusted_bots`, `skip_labels`,
 In particular, `required_checks` is replaced, not unioned. An inherited named
 entry can be disabled with `enabled = false`.
 
-Prompt values may use `org:path/to/file.md` to read a file from the org source
-rather than the consumer checkout. Paths must be relative and cannot traverse
-outside the org checkout; assets are limited to 64 KiB. Inline prompt text and
-ordinary repo-relative prompt paths retain their existing meaning. The `org:`
-asset support currently applies to prompt overlays, not skill bundles.
+Prompt values and pass `prompt` and `skills` paths may use `org:path/to/file`
+to read from the org source rather than the consumer checkout. Org skill paths
+may name a file or a directory bundle. Paths must be relative and cannot
+traverse outside the org checkout or contain symlinks; each asset or bundle is
+limited to 64 KiB in total. Remote assets are read from the `main` Git tree and
+its immutable blobs, never from a pull request. Inline prompt text and ordinary
+repo-relative paths retain their existing meaning. A repo can disable an
+inherited pass with `enabled = false`.
+
+`orchestration/scripts/pass/resolve-pass LABEL` reads the repo and org config
+from `main` without a checkout (or uses `SHIPYARD_CONFIG` and
+`SHIPYARD_ORG_CONFIG_DIR` when set). It emits JSON or `null` for a missing or
+disabled pass. Org prompt references are replaced by their UTF-8 contents;
+`skills` entries contain `source` and, for org assets, a `files` object mapping
+bundle-relative filenames to base64-encoded bytes. Repo skill entries retain
+only their `source` for the consumer to resolve in its own checkout.
 
 Repositories can customize prompts, labels, and local proof checks without modifying Shipyard:
 
