@@ -315,10 +315,12 @@ def record(path):
             for x in illegal_raw
         )
     )
+    agent_tier = str(a.get("agent_tier") or "t2").strip().lower() if isinstance(a, dict) else ""
     ok = (isinstance(a, dict) and a.get("cto_close", "none") in ("none", "completed", "not_planned")
           and a.get("failed_pr_route", "none") in ("none", "judge", "cto", "plan", "ready", "park")
           and a.get("done_on_main") in ("yes", "partly", "no")
           and a.get("size") in ("s", "m", "l", "xl")
+          and agent_tier in ("t1", "t2", "t3")
           and all(isinstance(a.get(k), str) for k in keys)
           and all(isinstance(a.get(k), bool) for k in ("premise_valid", "language_change", "ask_clear", "how_clear", "one_job"))
           and isinstance(a.get("prerequisites"), list) and all(isinstance(x, int) for x in a["prerequisites"])
@@ -362,6 +364,7 @@ def record(path):
              f"| Clear what is wanted? | {yn(a['ask_clear'])} |", f"| Clear how to build it? | {yn(a['how_clear'])} |",
              f"| One agent job? | {yn(a['one_job'])} |",
              f"| Estimated size | `size:{a['size']}` |",
+             f"| Agent tier | `agent:{agent_tier}` |",
              f"| Must wait for | {', '.join(f'#{x}' for x in pre) or 'nothing'} |", ""]
     prio = str(a.get("priority") or "").lower()
     if prio not in ("p0", "p1", "p2", "p3"):
@@ -402,6 +405,7 @@ def record(path):
                 "blocked_by": pre,
                 "priority": prio,
                 "p0": prio == "p0",
+                "agent_tier": agent_tier,
                 "failed_after_judge_or_cto": bool(meta.get("failed_after_judge_or_cto")),
                 "scope_note": (a.get("scope_note") or "").strip(),
                 "illegal_done_when": illegal_items,

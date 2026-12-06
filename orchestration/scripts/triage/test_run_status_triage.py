@@ -333,6 +333,34 @@ class TriageScrubIllegalDoneWhenTests(unittest.TestCase):
         src = (HERE.parent / "review" / "post-review").read_text()
         self.assertNotIn('"labels": ["status:triage"]', src)
 
+    def test_agent_tier_schema_and_apply_verdict_preserves_existing_tier(self):
+        from unittest import mock
+
+        schema = json.loads((HERE / "schema.json").read_text())
+        self.assertIn("agent_tier", schema["required"])
+        self.assertEqual(schema["properties"]["agent_tier"]["enum"], ["t1", "t2", "t3"])
+
+        # Applies agent:t2 when no explicit agent:t* label exists.
+        added = []
+        issue_no_tier = {"state": "open", "labels": [{"name": "status:triage"}], "sub_issues_summary": {"total": 0, "completed": 0}}
+        with mock.patch.object(self.mod, "gh_json", side_effect=[issue_no_tier, [], issue_no_tier]), \
+             mock.patch.object(self.mod, "add_labels", side_effect=lambda lbs, ex: (added.extend(lbs), ex.update(lbs))), \
+             mock.patch.object(self.mod, "remove_labels"), \
+             mock.patch.object(self.mod, "wire_blocked_by"):
+            self.mod.apply_verdict("ready", [], False, priority="p3", agent_tier="t2")
+        self.assertIn("agent:t2", added)
+        self.assertIn("priority:p3", added)
+
+        # Does NOT overwrite an existing explicit agent:t0 label.
+        added.clear()
+        issue_with_t0 = {"state": "open", "labels": [{"name": "status:triage"}, {"name": "agent:t0"}], "sub_issues_summary": {"total": 0, "completed": 0}}
+        with mock.patch.object(self.mod, "gh_json", side_effect=[issue_with_t0, [], issue_with_t0]), \
+             mock.patch.object(self.mod, "add_labels", side_effect=lambda lbs, ex: (added.extend(lbs), ex.update(lbs))), \
+             mock.patch.object(self.mod, "remove_labels"), \
+             mock.patch.object(self.mod, "wire_blocked_by"):
+            self.mod.apply_verdict("ready", [], False, priority="p2", agent_tier="t2")
+        self.assertNotIn("agent:t2", added)
+
 
 if __name__ == "__main__":
     unittest.main()

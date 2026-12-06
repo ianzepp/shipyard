@@ -2,7 +2,7 @@
   "type": "object",
   "additionalProperties": false,
   "required": ["asks", "cto_close", "failed_pr_route", "done_on_main", "done_evidence", "premise_valid", "premise_note", "language_change",
-               "ask_clear", "how_clear", "one_job", "size", "prerequisites", "operator_question", "tree_check", "cross_check", "priority", "p0", "illegal_done_when"],
+               "ask_clear", "how_clear", "one_job", "size", "prerequisites", "operator_question", "tree_check", "cross_check", "priority", "p0", "agent_tier", "illegal_done_when"],
   "properties": {
     "asks": {"type": "string", "description": "What it asks, in one line."},
     "cto_close": {"type": "string", "enum": ["none", "completed", "not_planned"], "description": "Set to completed or not_planned ONLY when a binding CTO ruling explicitly directs closing the issue; otherwise none."},
@@ -40,6 +40,11 @@
     },
     "p0": {"type": "boolean", "description": "True ONLY when priority is p0 (broken build, broken CI/pipeline, or broken release). False otherwise."},
     "p0_reason": {"type": "string", "description": "When priority is p0, p1, or p3: why, in one sentence, with the evidence (a failing case, a commit, the waiting issues). Empty for p2."},
+    "agent_tier": {
+      "type": "string",
+      "enum": ["t1", "t2", "t3"],
+      "description": "Recommended implementer tier based strictly on implementation complexity and discovery depth (independent of priority urgency): t2 (DEFAULT) for most well-defined implementations, fixes, tests, and scoped features; t1 ONLY when significant discovery, research, or cross-cutting/multi-subsystem complexity is involved; t3 ONLY for trivial, mechanical, or boilerplate edits (docs rework, simple renames, narrow low-risk churn)."
+    },
     "illegal_done_when": {
       "type": "array",
       "items": {
