@@ -18,7 +18,7 @@ class ClaimedDispatchTests(unittest.TestCase):
         step = workflow.split('- name: Run Status Claimed', 1)[1].split('run: python3', 1)[0]
         self.assertIn("GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.AGENT_TOKEN || github.token }}", step)
         self.assertIn("CHAINING_TOKEN_AVAILABLE: ${{ (steps.app-token.outputs.token != '' || secrets.AGENT_TOKEN != '') && '1' || '0' }}", step)
-        with mock.patch.dict(os.environ, {'REPO': 'example/app', 'ISSUE': '123', 'GH_TOKEN': 'token'}):
+        with mock.patch.dict(os.environ, {'REPO': 'example/app', 'ISSUE': '123', 'GH_TOKEN': 'token', 'SHIPYARD_ORG_CONFIG_DIR': tempfile.gettempdir()}):
             loader = importlib.machinery.SourceFileLoader('claimed_dispatch_test', str(HERE / 'run-status-claimed'))
             spec = importlib.util.spec_from_loader(loader.name, loader)
             claimed = importlib.util.module_from_spec(spec)
@@ -46,7 +46,7 @@ class ClaimedDispatchTests(unittest.TestCase):
 
 class ClaimedTierTests(unittest.TestCase):
     def load(self):
-        with mock.patch.dict(os.environ, {'REPO': 'example/app', 'ISSUE': '123', 'GH_TOKEN': 'token'}):
+        with mock.patch.dict(os.environ, {'REPO': 'example/app', 'ISSUE': '123', 'GH_TOKEN': 'token', 'SHIPYARD_ORG_CONFIG_DIR': tempfile.gettempdir()}):
             loader = importlib.machinery.SourceFileLoader('claimed_tier_test', str(HERE / 'run-status-claimed'))
             spec = importlib.util.spec_from_loader(loader.name, loader)
             claimed = importlib.util.module_from_spec(spec)

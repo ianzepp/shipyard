@@ -143,7 +143,7 @@ def _org_data(name: str) -> bytes | None:
     except ImportError:
         import gh_tokens
     def api(path):
-        return json.loads(gh_tokens.run_gh(["api", path]))
+        return json.loads(gh_tokens.run_gh(["api", path], retry_not_found=True))
     return _org_contents(repo, ".github/shipyard/" + name, api)
 
 
@@ -385,7 +385,10 @@ def _load_repo_models(repo: Path) -> tuple[dict, bool]:
 
 
 def _org_models(root: Path | None, trusted_ref: str | None) -> Path | None:
-    if trusted_ref is not None and root is not None:
+    explicit = explicit_repo_config()
+    if explicit is not None:
+        settings = inherit_org_config(explicit, {}).get("repo", {})
+    elif trusted_ref is not None and root is not None:
         repo_cfg = {}
         for path in (".github/shipyard/config.toml", ".github/shipyard.toml", ".shipyard/config.toml"):
             result = subprocess.run(
@@ -658,7 +661,7 @@ def read_org_asset(value: str) -> str:
         except ImportError:
             import gh_tokens
         def api(path):
-            return json.loads(gh_tokens.run_gh(["api", path]))
+            return json.loads(gh_tokens.run_gh(["api", path], retry_not_found=True))
         from urllib.parse import quote
         data = _org_contents(repo, quote(relative.as_posix(), safe="/"), api)
         if data is None:

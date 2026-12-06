@@ -2,6 +2,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -10,6 +11,7 @@ HERE = Path(__file__).resolve().parent
 
 
 def load_module():
+    os.environ.setdefault("SHIPYARD_ORG_CONFIG_DIR", tempfile.gettempdir())
     os.environ.setdefault("REPO", "example/app")
     os.environ.setdefault("ISSUE", "10115")
     os.environ.setdefault("RUN_ID", "99999")

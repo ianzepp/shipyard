@@ -11,6 +11,11 @@ import config
 
 class ConfigTest(unittest.TestCase):
     def setUp(self):
+        self.org = tempfile.TemporaryDirectory()
+        self.addCleanup(self.org.cleanup)
+        self.env = mock.patch.dict(os.environ, {"SHIPYARD_ORG_CONFIG_DIR": self.org.name})
+        self.env.start()
+        self.addCleanup(self.env.stop)
         config.clear_cache()
 
     def tearDown(self):
@@ -547,7 +552,7 @@ class OrgConfigTests(unittest.TestCase):
             with mock.patch.object(gh_tokens, 'run_gh', return_value=json.dumps({'content': payload})) as api:
                 config.clear_cache()
                 self.assertEqual(config.branch_prefix(root), 'org')
-                api.assert_called_once_with(['api', 'repos/o/.github/contents/.github/shipyard/config.toml?ref=main'])
+                api.assert_called_once_with(['api', 'repos/o/.github/contents/.github/shipyard/config.toml?ref=main'], retry_not_found=True)
             with mock.patch.object(gh_tokens, 'run_gh', side_effect=RuntimeError('HTTP 404')):
                 config.clear_cache()
                 self.assertEqual(config.branch_prefix(root), 'shipyard')
@@ -574,3 +579,45 @@ class OrgConfigTests(unittest.TestCase):
                 self.assertEqual(cfg['repo']['branch_prefix'], 'explicit')
                 self.assertEqual(cfg['repo']['trusted_bots'], ['org-bot'])
                 self.assertEqual(config.explicit_repo_config()['repo']['branch_prefix'], 'explicit')
+
+    def test_trusted_models_explicit_opt_out(self):
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as org:
+            root = Path(td)
+            baseline = Path(org) / '.github/shipyard/models.toml'
+            baseline.parent.mkdir(parents=True)
+            baseline.write_text('[[models]]\ntier="org"\nmodel="org"\n')
+            explicit = root / 'override.toml'
+            explicit.write_text('[repo]\ninherit_org=false\n')
+            with mock.patch.dict(os.environ, {'SHIPYARD_ORG_CONFIG_DIR': org, 'SHIPYARD_CONFIG': str(explicit)}, clear=True):
+                with mock.patch.object(config, '_org_data', side_effect=AssertionError('org fetched')):
+                    self.assertIsNone(config._org_models(root, 'HEAD'))
+
+    def test_lane_org_404_retries_installation_token(self):
+        import base64
+        import json
+        import gh_tokens
+        payload = json.dumps({'content': base64.b64encode(b'[repo]\nbranch_prefix="org"\n').decode()})
+        missing = mock.Mock(returncode=1, stderr='HTTP 404', stdout='')
+        success = mock.Mock(returncode=0, stderr='', stdout=payload)
+        with tempfile.TemporaryDirectory() as root, mock.patch.dict(os.environ, {'REPO': 'o/r', 'GH_READ_TOKEN': 'read', 'GH_TOKEN': 'install'}, clear=True), mock.patch.object(gh_tokens, '_read_token_disabled', False), mock.patch.object(gh_tokens.subprocess, 'run', side_effect=[missing, success]) as run:
+            config.clear_cache()
+            self.assertEqual(config.branch_prefix(root), 'org')
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual(run.call_args_list[0].kwargs['env']['GH_TOKEN'], 'read')
+            self.assertNotIn('env', run.call_args_list[1].kwargs)
+
+    def test_lane_org_retry_missing_and_failure(self):
+        import gh_tokens
+        missing = mock.Mock(returncode=1, stderr='HTTP 404', stdout='')
+        forbidden = mock.Mock(returncode=1, stderr='HTTP 403 secret', stdout='')
+        with tempfile.TemporaryDirectory() as root, mock.patch.dict(os.environ, {'REPO': 'o/r', 'GH_READ_TOKEN': 'read', 'GH_TOKEN': 'install'}, clear=True), mock.patch.object(gh_tokens, '_read_token_disabled', False):
+            with mock.patch.object(gh_tokens.subprocess, 'run', side_effect=[missing, missing]) as run:
+                config.clear_cache()
+                self.assertEqual(config.branch_prefix(root), 'shipyard')
+                self.assertEqual(run.call_count, 2)
+            with mock.patch.object(gh_tokens.subprocess, 'run', side_effect=[missing, forbidden]) as run:
+                config.clear_cache()
+                with self.assertRaisesRegex(RuntimeError, 'Unable to fetch') as caught:
+                    config.branch_prefix(root)
+                self.assertNotIn('secret', str(caught.exception))
+                self.assertEqual(run.call_count, 2)

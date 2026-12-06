@@ -7,12 +7,13 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 import tomllib
 import unittest
 from unittest import mock
 
 HERE = Path(__file__).resolve().parent
-with mock.patch.dict(os.environ, {"REPO": "owner/repo", "ISSUE": "0"}):
+with mock.patch.dict(os.environ, {"REPO": "owner/repo", "ISSUE": "0", "SHIPYARD_ORG_CONFIG_DIR": tempfile.gettempdir()}):
     loader = importlib.machinery.SourceFileLoader("run_needs_cto", str(HERE / "run-needs-cto"))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     cto = importlib.util.module_from_spec(spec)
@@ -280,7 +281,8 @@ class AdvisorTests(unittest.TestCase):
             self.assertIn('--raw', args)
             Path(args[-1]).write_text(opinion)
             return subprocess.CompletedProcess(args, 0, '', '')
-        with mock.patch.object(cto, 'ISSUE', 42), mock.patch.object(cto, 'EVENT_NAME', 'issues'), \
+        with mock.patch.dict(os.environ, {'SHIPYARD_ORG_CONFIG_DIR': tempfile.gettempdir()}), \
+             mock.patch.object(cto, 'ISSUE', 42), mock.patch.object(cto, 'EVENT_NAME', 'issues'), \
              mock.patch.object(cto, 'MODELS_TOML', Path('/nonexistent')), mock.patch.object(cto, 'gh_json', api), \
              mock.patch.object(cto, 'fetch_linked_issues', return_value=''), mock.patch.object(cto, 'fetch_failed_pr_summary', return_value=''), \
              mock.patch.object(cto, 'gh') as gh, mock.patch.object(cto, 'apply_labels', return_value='ready') as route, \

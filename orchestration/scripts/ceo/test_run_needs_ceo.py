@@ -2,6 +2,8 @@
 import importlib.machinery
 import importlib.util
 import unittest
+import os
+import tempfile
 from pathlib import Path
 from unittest import mock
 
@@ -16,6 +18,7 @@ def _load_ceo():
     return mod
 
 
+os.environ["SHIPYARD_ORG_CONFIG_DIR"] = tempfile.gettempdir()
 ceo = _load_ceo()
 
 

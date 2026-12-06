@@ -126,6 +126,7 @@ def run_gh(
     timeout: int = 90,
     inp: str | None = None,
     check: bool = True,
+    retry_not_found: bool = False,
 ) -> str:
     global _read_token_disabled
     read_tok = os.environ.get("GH_READ_TOKEN") or ""
@@ -156,8 +157,9 @@ def run_gh(
         timeout=timeout,
         env=env,
     )
-    if proc.returncode != 0 and use_read and fallback_tok and _is_forbidden_error(proc.stderr or proc.stdout):
-        _read_token_disabled = True
+    if proc.returncode != 0 and use_read and fallback_tok and (_is_forbidden_error(proc.stderr or proc.stdout) or (retry_not_found and "http 404" in (proc.stderr or proc.stdout).lower())):
+        if _is_forbidden_error(proc.stderr or proc.stdout):
+            _read_token_disabled = True
         proc = subprocess.run(
             command,
             capture_output=True,

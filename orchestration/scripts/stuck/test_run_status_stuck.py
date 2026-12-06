@@ -36,7 +36,7 @@ class RecoveryTests(unittest.TestCase):
         self.verdict = 'merge'
         self.pr_reads = 0
         self.on_fresh = None
-        self.env = patch.dict(os.environ, {'REPO': 'org/repo', 'PR': '42', 'ACTOR': 'actor',
+        self.env = patch.dict(os.environ, {'SHIPYARD_ORG_CONFIG_DIR': tempfile.gettempdir(), 'REPO': 'org/repo', 'PR': '42', 'ACTOR': 'actor',
                                           'EVENT_NAME': 'pull_request', 'RUN_ID': '123', 'RUN_URL': 'https://run'}, clear=False)
         self.env.start()
         self.addCleanup(self.env.stop)
@@ -316,6 +316,13 @@ class RecoveryTests(unittest.TestCase):
 
 
 class ModelTests(unittest.TestCase):
+    def setUp(self):
+        self.org = tempfile.TemporaryDirectory()
+        self.addCleanup(self.org.cleanup)
+        env = patch.dict(os.environ, {'SHIPYARD_ORG_CONFIG_DIR': self.org.name})
+        env.start()
+        self.addCleanup(env.stop)
+
     def test_role_fallback_and_override(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {'MODELS_TOML': tmp + '/models.toml'}, clear=False):
             os.environ.pop('STUCK_ROLE', None)
