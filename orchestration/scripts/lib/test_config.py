@@ -677,3 +677,109 @@ class OrgConfigTests(unittest.TestCase):
                     config.branch_prefix(root)
                 self.assertNotIn('secret', str(caught.exception))
                 self.assertEqual(run.call_count, 2)
+
+
+class OrgPassAssetsTest(unittest.TestCase):
+    def test_lane_pass_assets_merge_override_disable_and_bundle(self):
+        import base64
+        with tempfile.TemporaryDirectory() as org, tempfile.TemporaryDirectory() as repo:
+            orgroot, root = Path(org), Path(repo)
+            conf = orgroot / '.github/shipyard/config.toml'
+            conf.parent.mkdir(parents=True)
+            conf.write_text('[passes.review]\nprompt="org:prompt.md"\nskills=["org:skills/check"]\nmax_rounds=4\n[passes.other]\nrole="cto"\n')
+            (orgroot / 'prompt.md').write_text('trusted prompt')
+            skill = orgroot / 'skills/check'
+            (skill / 'references').mkdir(parents=True)
+            (skill / 'SKILL.md').write_text('instructions')
+            (skill / 'references/ref.txt').write_text('reference')
+            cfgfile = root / '.github/shipyard/config.toml'
+            cfgfile.parent.mkdir(parents=True)
+            cfgfile.write_text('[passes.review]\nmax_rounds=2\n[passes.other]\nenabled=false\n')
+            with mock.patch.dict(os.environ, {'SHIPYARD_ORG_CONFIG_DIR': org}, clear=True):
+                config.clear_cache()
+                resolved = config.resolve_pass('review', root)
+                self.assertEqual(resolved['prompt'], 'trusted prompt')
+                self.assertEqual(resolved['max_rounds'], 2)
+                self.assertEqual(resolved['skills'][0]['source'], 'org:skills/check')
+                self.assertEqual({k: base64.b64decode(v) for k, v in resolved['skills'][0]['files'].items()},
+                                 {'SKILL.md': b'instructions', 'references/ref.txt': b'reference'})
+                self.assertNotIn('other', config.pass_labels(root))
+                cfgfile.write_text('[passes.review]\nprompt="repo-prompt.md"\nskills=["repo-skill"]\n')
+                config.clear_cache()
+                override = config.resolve_pass('review', root)
+                self.assertEqual(override['prompt'], 'repo-prompt.md')
+                self.assertEqual(override['skills'], [{'source': 'repo-skill'}])
+                self.assertEqual(override['max_rounds'], 4)
+                cfgfile.write_text('[repo]\ninherit_org=false\n')
+                config.clear_cache()
+                self.assertIsNone(config.resolve_pass('review', root))
+                config.clear_cache()
+
+    def test_org_pass_path_guards_and_bundle_limits(self):
+        with tempfile.TemporaryDirectory() as org, tempfile.TemporaryDirectory() as outside:
+            root = Path(org)
+            (root / 'bundle').mkdir()
+            (root / 'bundle/a').write_bytes(b'a' * 40000)
+            (root / 'bundle/b').write_bytes(b'b' * 30000)
+            (root / 'link').symlink_to(outside, target_is_directory=True)
+            with mock.patch.dict(os.environ, {'SHIPYARD_ORG_CONFIG_DIR': org}, clear=True):
+                for path in ('org:../secret', 'org:/secret', 'org:C:\\secret', 'org:a\\..\\secret', 'org:', 'org:link/file'):
+                    with self.subTest(path=path), self.assertRaises(ValueError):
+                        config.resolve_pass('x', cfg={'passes': {'x': {'skills': [path]}}})
+                with self.assertRaisesRegex(ValueError, 'byte limit'):
+                    config.resolve_pass('x', cfg={'passes': {'x': {'skills': ['org:bundle']}}})
+                (root / 'bundle/b').unlink()
+                (root / 'bundle/link').symlink_to(Path(outside), target_is_directory=True)
+                with self.assertRaisesRegex(ValueError, 'symlink'):
+                    config.resolve_pass('x', cfg={'passes': {'x': {'skills': ['org:bundle']}}})
+                (root / 'bundle/link').unlink()
+                (root / 'bundle/..\\escape').write_text('bad name')
+                with self.assertRaises(ValueError):
+                    config.resolve_pass('x', cfg={'passes': {'x': {'skills': ['org:bundle']}}})
+                with self.assertRaises(ValueError):
+                    config.pass_config('x', cfg={'passes': {'x': {'prompt': 'org:../secret'}}})
+                with self.assertRaises(ValueError):
+                    config.pass_config('x', cfg={'passes': {'x': {'enabled': 'false'}}})
+
+    def test_remote_tree_main_blobs_and_symlink_rejection(self):
+        import base64
+        import json
+        import gh_tokens
+        sha = 'a' * 40
+        entries = [{'path': 'pack', 'type': 'tree', 'mode': '040000'},
+                   {'path': 'pack/SKILL.md', 'type': 'blob', 'mode': '100644', 'size': 2, 'sha': sha}]
+        calls = []
+        def run(args, **kwargs):
+            calls.append(args[1])
+            if '/git/trees/' in args[1]:
+                return json.dumps({'tree': entries, 'truncated': False})
+            return json.dumps({'encoding': 'base64', 'content': base64.b64encode(b'ok').decode()})
+        with mock.patch.dict(os.environ, {'REPO': 'acme/project'}, clear=True), mock.patch.object(gh_tokens, 'run_gh', side_effect=run):
+            result = config.resolve_pass('x', cfg={'passes': {'x': {'skills': ['org:pack']}}})
+            self.assertEqual(base64.b64decode(result['skills'][0]['files']['SKILL.md']), b'ok')
+            self.assertEqual(calls, ['repos/acme/.github/git/trees/main?recursive=1', f'repos/acme/.github/git/blobs/{sha}'])
+            entries[1]['mode'] = '120000'
+            with self.assertRaisesRegex(ValueError, 'invalid org asset'):
+                config.resolve_pass('x', cfg={'passes': {'x': {'skills': ['org:pack']}}})
+            entries[1]['mode'] = '100644'
+            entries[1]['size'] = config.ORG_ASSET_MAX_BYTES + 1
+            with self.assertRaisesRegex(ValueError, 'byte limit'):
+                config.resolve_pass('x', cfg={'passes': {'x': {'skills': ['org:pack']}}})
+
+    def test_remote_prompt_file_and_failure_are_safe(self):
+        import json
+        import gh_tokens
+        sha = 'b' * 40
+        def run(args, **kwargs):
+            if '/git/trees/' in args[1]:
+                return json.dumps({'tree': [{'path': 'prompt.md', 'type': 'blob', 'mode': '100644',
+                                             'size': 4, 'sha': sha}]})
+            return json.dumps({'encoding': 'base64', 'content': 'c2FmZQ=='})
+        with mock.patch.dict(os.environ, {'REPO': 'acme/project'}, clear=True), mock.patch.object(gh_tokens, 'run_gh', side_effect=run):
+            self.assertEqual(config.resolve_pass('x', cfg={'passes': {'x': {'prompt': 'org:prompt.md'}}})['prompt'], 'safe')
+        with mock.patch.dict(os.environ, {'REPO': 'acme/project'}, clear=True), mock.patch.object(gh_tokens, 'run_gh', side_effect=RuntimeError('403 secret')):
+            with self.assertRaisesRegex(RuntimeError, '^Unable to fetch organization asset$'):
+                config.read_org_asset('org:prompt.md')
+        with mock.patch.dict(os.environ, {'REPO': 'acme/project'}, clear=True), mock.patch.object(gh_tokens, 'run_gh', return_value=json.dumps({'tree': [], 'truncated': True})):
+            with self.assertRaisesRegex(ValueError, 'truncated'):
+                config.read_org_asset('org:prompt.md')
