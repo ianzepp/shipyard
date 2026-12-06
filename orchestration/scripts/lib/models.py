@@ -78,6 +78,7 @@ def _providers(cfg: dict) -> dict[str, ProviderConfig]:
 _LEGACY = {
     "default": ("opencode-go", "opencode-go", "deepseek-v4.1-flash", "", 30, "t2"),
     "deepseek-flash": ("deepseek", "deepseek", "deepseek-flash", "high", 30, "t2"),
+    "glm-5.4": ("zai", "zai", "glm-5.4", "high", 45, "t1"),
     "glm-5.3": ("zai", "zai", "glm-5.3", "high", 45, "t1"),
     "glm-5.3-flash": ("zai", "zai", "glm-5.3-flash", "max", 30, "t2"),
     "qwen4-35b-a3b": ("pepper", "pepper", "qwen4-35b-a3b", "low", 30, "t3"),
