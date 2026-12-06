@@ -333,6 +333,14 @@ class LabelsTests(unittest.TestCase):
             "description": "Queued for read-only audit research and report",
         }])
 
+    def test_discovery_label(self):
+        with (HERE / "labels.toml").open("rb") as source:
+            labels = tomllib.load(source)["labels"]
+        self.assertEqual([label for label in labels if label["name"] == "discovery"], [{
+            "name": "discovery", "color": "bfdadc",
+            "description": "Issue and descendants run in no-PR discovery mode and report findings via comments",
+        }])
+
     def test_catalog_fields(self):
         with (HERE / "labels.toml").open("rb") as source:
             labels = tomllib.load(source)["labels"]
