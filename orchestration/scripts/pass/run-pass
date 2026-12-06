@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Execute a configured read-only audit or verification pass."""
+import base64
 import io
 import json
 import os
@@ -9,6 +10,7 @@ import sys
 import tarfile
 import tempfile
 import tomllib
+import uuid
 from pathlib import Path
 from urllib.parse import quote
 
@@ -365,7 +367,7 @@ def check_existing_cycles(base, parent, children, mapped):
         raise ValueError('child dependency cycle with existing blockers')
 
 
-def apply_plan(base, parent, label, settings, round_no, result, existing):
+def apply_plan(base, parent, label, settings, round_no, result, existing, journal=None, round_posted=False, attached_ids=None):
     children = result['children']
     if len(children) > settings['max_children']:
         raise ValueError('plan exceeds max_children')
@@ -388,12 +390,19 @@ def apply_plan(base, parent, label, settings, round_no, result, existing):
             used.add(old['number'])
         mapped[child['key']] = old
     check_existing_cycles(base, parent, children, mapped)
+    if journal is None:
+        journal = uuid.uuid4().hex
+        payload = base64.b64encode(json.dumps({'round': round_no, 'result': result}, ensure_ascii=False).encode()).decode()
+        chunks = [payload[i:i + 40000] for i in range(0, len(payload), 40000)]
+        for index, chunk in enumerate(chunks):
+            post_comment(base, parent, f'<!-- shipyard-pass-plan:{label}:{journal}:{index}/{len(chunks)}:{chunk} -->')
+        post_comment(base, parent, f'<!-- shipyard-pass-plan-ready:{label}:{journal} -->')
     for child in children:
         if mapped[child['key']] is None:
             body = (f"Parent: #{parent}\n\n<!-- shipyard-pass-child:{label}:{child['key']} -->\n\n"
                     f"{child['body']}\n\nFiles: " + ', '.join(f'`{p}`' for p in child['files']))
             mapped[child['key']] = api(f'{base}/issues', 'POST', {'title': child['title'], 'body': body})
-    attached = {x['id'] for x in existing}
+    attached = {x['id'] for x in existing} if attached_ids is None else attached_ids
     blocked = edge_ids(base, parent, 'dependencies/blocked_by')
     for child in children:
         issue = mapped[child['key']]
@@ -411,13 +420,60 @@ def apply_plan(base, parent, label, settings, round_no, result, existing):
                 other = mapped[dep]
                 if other['id'] not in blocked:
                     api(f"{base}/issues/{issue['number']}/dependencies/blocked_by", 'POST', {'issue_id': other['id']})
+    checklist = '\n'.join(f"- [{'x' if mapped[c['key']].get('state') == 'closed' else ' '}] #{mapped[c['key']]['number']} {c['title']}" for c in children)
+    if not round_posted:
+        post_comment(base, parent, f"{result['summary']}\n\n{checklist}\n\n<!-- shipyard-pass:{label} round:{round_no + 1} -->")
     for child in children:
         issue = mapped[child['key']]
         if issue.get('state') != 'closed':
             api(f"{base}/issues/{issue['number']}/labels", 'POST',
                 {'labels': list(dict.fromkeys(settings['child_labels'] + [child['priority']]))})
-    checklist = '\n'.join(f"- [{'x' if mapped[c['key']].get('state') == 'closed' else ' '}] #{mapped[c['key']]['number']} {c['title']}" for c in children)
-    post_comment(base, parent, f"{result['summary']}\n\n{checklist}\n\n<!-- shipyard-pass:{label} round:{round_no + 1} -->")
+    post_comment(base, parent, f'<!-- shipyard-pass-plan-finished:{label}:{journal} -->')
+    return list(mapped.values())
+
+
+def pending_plan(comments, label, base, bots):
+    prefix = re.escape(label)
+    chunk_pattern = re.compile(r'<!-- shipyard-pass-plan:' + prefix + r':([0-9a-f]{32}):([0-9]+)/([0-9]+):([A-Za-z0-9+/=]+) -->')
+    ready_pattern = re.compile(r'<!-- shipyard-pass-plan-ready:' + prefix + r':([0-9a-f]{32}) -->')
+    end_pattern = re.compile(r'<!-- shipyard-pass-plan-finished:' + prefix + r':([0-9a-f]{32}) -->')
+    chunks, ready, finished, cache = {}, set(), set(), {}
+    for comment in comments:
+        body = comment.get('body') or ''
+        parts, starts, ends = list(chunk_pattern.finditer(body)), ready_pattern.findall(body), end_pattern.findall(body)
+        if (parts or starts or ends) and trusted((comment.get('user') or {}).get('login'), base, bots, cache):
+            for part in parts:
+                identity, index, count, payload = part.groups()
+                chunks.setdefault(identity, []).append((int(index), int(count), payload))
+            ready.update(starts)
+            finished.update(ends)
+    pending = ready - finished
+    if len(pending) > 1:
+        raise ValueError('multiple unfinished pass plans')
+    if not pending:
+        return None
+    identity = pending.pop()
+    parts = sorted(chunks.get(identity, []))
+    if not parts or len(parts) != parts[0][1] or any(i != index or count != len(parts)
+                                                    for i, (index, count, _) in enumerate(parts)):
+        raise ValueError('incomplete persisted pass plan')
+    data = json.loads(base64.b64decode(''.join(part[2] for part in parts), validate=True))
+    if type(data.get('round')) is not int or data['round'] < 0:
+        raise ValueError('invalid persisted plan round')
+    result = validate(data['result'])
+    if result['outcome'] != 'plan_children':
+        raise ValueError('invalid persisted plan outcome')
+    return identity, data['round'], result
+
+
+def finish_completion(base, number, label, settings, issue):
+    # Each operation is safe to retry after an interrupted completion.
+    labels = {x.get('name') for x in issue.get('labels', []) if isinstance(x, dict)}
+    if label in labels:
+        api(f'{base}/issues/{number}/labels/{quote(label, safe="")}', 'DELETE')
+    if settings['on_complete_labels']:
+        api(f'{base}/issues/{number}/labels', 'POST', {'labels': settings['on_complete_labels']})
+    api(f'{base}/issues/{number}', 'PATCH', {'state': 'closed', 'state_reason': 'completed'})
 
 
 def main():
@@ -430,12 +486,33 @@ def main():
     if settings is None:
         return 0
     issue = api(f'{base}/issues/{number}')
-    if not active(issue, label):
+    if issue.get('state') != 'open' or 'pull_request' in issue:
         return 0
     comments = api(f'{base}/issues/{number}/comments?per_page=100', paginate=True)
     bots = config.trusted_bots(cfg=cfg)
     state = markers(comments, label, base, bots)
     if 'done' in state:
+        finish_completion(base, number, label, settings, issue)
+        return 0
+    pending = pending_plan(comments, label, base, bots)
+    if pending:
+        journal, plan_round, plan = pending
+        subs = api(f'{base}/issues/{number}/sub_issues?per_page=100', paginate=True)
+        # A create can succeed immediately before interruption, before attachment.
+        # Search all issue bodies, not the eventually consistent Search API.
+        candidates = api(f'{base}/issues?state=all&per_page=100', paginate=True)
+        prefix = f'Parent: #{number}\n\n<!-- shipyard-pass-child:{label}:'
+        known = {x['id'] for x in subs}
+        subs += [x for x in candidates if x.get('id') not in known
+                 and (x.get('body') or '').startswith(prefix) and 'pull_request' not in x]
+        planned = apply_plan(base, number, label, settings, plan_round, plan, subs, journal,
+                             f'round:{plan_round + 1}' in state, known)
+        # A last-child wake may itself finish the interrupted plan. Do not
+        # consume that wake without proceeding to verification.
+        if all(item.get('state') == 'closed' for item in planned) and active(api(f'{base}/issues/{number}'), label):
+            return main()
+        return 0
+    if not active(issue, label):
         return 0
     rounds = [int(x.split(':')[1]) for x in state if x.startswith('round:')]
     round_no = max(rounds, default=0)
@@ -479,10 +556,7 @@ def main():
         apply_plan(base, number, label, settings, round_no, result, subs)
     elif outcome == 'complete':
         post_comment(base, number, f"{result['summary']}\n\n<!-- shipyard-pass:{label} done -->")
-        api(f'{base}/issues/{number}/labels/{quote(label, safe="")}', 'DELETE')
-        if settings['on_complete_labels']:
-            api(f'{base}/issues/{number}/labels', 'POST', {'labels': settings['on_complete_labels']})
-        api(f'{base}/issues/{number}', 'PATCH', {'state': 'closed', 'state_reason': 'completed'})
+        finish_completion(base, number, label, settings, issue)
     else:
         post_comment(base, number, result['summary'])
         api(f'{base}/issues/{number}/labels', 'POST', {'labels': ['needs:human']})

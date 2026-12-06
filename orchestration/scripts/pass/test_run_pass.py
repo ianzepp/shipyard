@@ -45,6 +45,7 @@ class ResolveTests(unittest.TestCase):
         self.parents = []
         self.parent = None
         self.permission = {'owner': 'admin', 'trusted': 'write', 'outsider': 'read'}
+        self.comments = []
         self.timeline = [{'event': 'labeled', 'label': {'name': 'pass:a'}, 'actor': {'login': 'trusted'}}]
         self.config = '[passes."pass:a"]\n'
         self.calls = []
@@ -60,6 +61,8 @@ class ResolveTests(unittest.TestCase):
             return {'private': self.private}
         if '/collaborators/' in path:
             return {'permission': self.permission.get(path.split('/')[4], 'none')}
+        if '/comments?' in path:
+            return self.comments
         if '/timeline?' in path:
             return self.timeline
         if '/dependencies/blocking?' in path:
@@ -92,6 +95,18 @@ class ResolveTests(unittest.TestCase):
         self.private = True
         self.assertEqual(self.resolve(event='workflow_dispatch', actor='outsider'), (1, 'pass:a'))
         self.issues[1]['state'] = 'closed'
+        self.assertIsNone(self.resolve(event='workflow_dispatch'))
+
+    def test_dispatch_resolves_only_trusted_unfinished_plan_with_blockers(self):
+        self.issues[1]['issue_dependencies_summary']['blocked_by'] = 1
+        identity = 'a' * 32
+        self.comments = [{'body': f'<!-- shipyard-pass-plan-ready:pass:a:{identity} -->',
+                          'user': {'login': 'outsider'}}]
+        self.assertIsNone(self.resolve(event='workflow_dispatch'))
+        self.comments[0]['user']['login'] = 'trusted'
+        self.assertEqual(self.resolve(event='workflow_dispatch'), (1, 'pass:a'))
+        self.comments.append({'body': f'<!-- shipyard-pass-plan-finished:pass:a:{identity} -->',
+                              'user': {'login': 'trusted'}})
         self.assertIsNone(self.resolve(event='workflow_dispatch'))
 
     def test_closed_parent_and_last_blocker(self):
@@ -172,6 +187,8 @@ class RunnerTests(unittest.TestCase):
             n = max(self.issues) + 1
             self.issues[n] = {**issue(n, labels=()), **data}
             return self.issues[n]
+        if '/issues?state=all' in path:
+            return list(self.issues.values())
         n = int(path.split('/')[4])
         if '/comments?' in path:
             return list(self.comments)
@@ -212,7 +229,120 @@ class RunnerTests(unittest.TestCase):
         label_index = min(i for i, (_, p, _) in enumerate(writes) if p.endswith('/labels'))
         edge_indexes = [i for i, (_, p, _) in enumerate(writes) if 'blocked_by' in p or p.endswith('/sub_issues')]
         self.assertTrue(all(i < label_index for i in edge_indexes))
-        self.assertIn('<!-- shipyard-pass:pass:a round:1 -->', self.comments[-1]['body'])
+        marker_index = next(i for i, (_, p, d) in enumerate(writes) if p.endswith('/comments') and 'round:1 -->' in d['body'])
+        self.assertLess(marker_index, label_index)
+        self.assertTrue(any('<!-- shipyard-pass:pass:a round:1 -->' in c['body'] for c in self.comments))
+
+    def test_plan_resumes_after_create_and_blocker_failures(self):
+        for failure in ('sub_issues', 'dependencies/blocked_by', 'labels'):
+            with self.subTest(failure=failure):
+                self.issues = {1: issue()}
+                self.subs, self.comments, self.calls, self.phases = [], [], [], []
+                self.edges = {}
+                failed = False
+                def flaky(path, method='GET', data=None, paginate=False):
+                    nonlocal failed
+                    if not failed and method == 'POST' and path.endswith('/' + failure):
+                        failed = True
+                        raise RuntimeError('interrupted')
+                    return self.api(path, method, data, paginate)
+                with mock.patch.object(runner, 'api', side_effect=flaky):
+                    with self.assertRaisesRegex(RuntimeError, 'interrupted'):
+                        runner.main()
+                    self.issues[1]['issue_dependencies_summary']['blocked_by'] = 1
+                    runner.main()
+                self.assertEqual(len(self.phases), 1)
+                self.assertEqual(len(self.issues), 3)
+                self.assertEqual({i['number'] for i in self.subs}, {2, 3})
+                self.assertEqual(set(self.edges[1]), {2, 3})
+                self.assertEqual(self.edges[3], [2])
+                self.assertTrue(any('plan-finished:' in c['body'] for c in self.comments))
+                writes = [(m, p, d) for m, p, d in self.calls if m != 'GET']
+                marker = next(i for i, (_, p, d) in enumerate(writes)
+                              if p.endswith('/comments') and 'round:1 -->' in d['body'])
+                first_label = next(i for i, (_, p, _) in enumerate(writes) if p.endswith('/labels'))
+                self.assertLess(marker, first_label)
+
+    def test_resume_when_create_succeeds_but_response_is_lost(self):
+        failed = False
+        def flaky(path, method='GET', data=None, paginate=False):
+            nonlocal failed
+            if method == 'POST' and path.endswith('/issues') and not failed:
+                failed = True
+                self.api(path, method, data, paginate)
+                raise RuntimeError('response lost')
+            return self.api(path, method, data, paginate)
+        with mock.patch.object(runner, 'api', side_effect=flaky):
+            with self.assertRaisesRegex(RuntimeError, 'response lost'):
+                runner.main()
+            runner.main()
+        self.assertEqual(len(self.issues), 3)
+        self.assertEqual({item['number'] for item in self.subs}, {2, 3})
+        self.assertEqual(set(self.edges[1]), {2, 3})
+        self.assertEqual(self.phases, [('audit', 0)])
+
+    def test_last_child_wake_resumes_then_verifies(self):
+        self.result['children'] = [child('a')]
+        failed = False
+        def flaky(path, method='GET', data=None, paginate=False):
+            nonlocal failed
+            if method == 'POST' and path.endswith('/comments') and 'plan-finished:' in data['body'] and not failed:
+                failed = True
+                raise RuntimeError('interrupted')
+            return self.api(path, method, data, paginate)
+        with mock.patch.object(runner, 'api', side_effect=flaky):
+            with self.assertRaisesRegex(RuntimeError, 'interrupted'):
+                runner.main()
+            self.issues[2]['state'] = 'closed'
+            self.result = {'outcome': 'complete', 'summary': 'Verified.', 'children': []}
+            runner.main()
+        self.assertEqual(self.phases, [('audit', 0), ('verify', 1)])
+        self.assertEqual(self.issues[1]['state_reason'], 'completed')
+
+    def test_large_plan_is_journaled_in_bounded_chunks_and_resumed(self):
+        self.result['children'][0]['body'] = 'x' * 30000
+        self.result['children'][1]['body'] = 'y' * 30000
+        failed = False
+        def flaky(path, method='GET', data=None, paginate=False):
+            nonlocal failed
+            if method == 'POST' and path.endswith('/sub_issues') and not failed:
+                failed = True
+                raise RuntimeError('interrupted')
+            return self.api(path, method, data, paginate)
+        with mock.patch.object(runner, 'api', side_effect=flaky):
+            with self.assertRaisesRegex(RuntimeError, 'interrupted'):
+                runner.main()
+            runner.main()
+        chunks = [c['body'] for c in self.comments if '<!-- shipyard-pass-plan:pass:a:' in c['body']]
+        self.assertGreater(len(chunks), 1)
+        self.assertTrue(all(len(c) < 65536 for c in chunks))
+        self.assertEqual(len(self.issues), 3)
+        self.assertTrue(any('plan-finished:' in c['body'] for c in self.comments))
+
+    def test_interrupted_journal_is_not_resumed(self):
+        self.comments.append({'body': '<!-- shipyard-pass-plan:pass:a:' + 'a' * 32 + ':0/2:AAAA -->',
+                              'user': {'login': 'github-actions[bot]'}})
+        self.assertIsNone(runner.pending_plan(self.comments, 'pass:a', 'repos/o/r', ['github-actions[bot]']))
+
+    def test_completion_resumes_after_label_removal(self):
+        self.round_marker()
+        self.result = {'outcome': 'complete', 'summary': 'Verified.', 'children': []}
+        failed = False
+        def flaky(path, method='GET', data=None, paginate=False):
+            nonlocal failed
+            if method == 'DELETE':
+                self.issues[1]['labels'] = []
+            if method == 'PATCH' and not failed:
+                failed = True
+                raise RuntimeError('interrupted')
+            return self.api(path, method, data, paginate)
+        with mock.patch.object(runner, 'api', side_effect=flaky):
+            with self.assertRaisesRegex(RuntimeError, 'interrupted'):
+                runner.main()
+            runner.main()
+        self.assertEqual(self.phases, [('verify', 1)])
+        self.assertEqual(self.issues[1]['state_reason'], 'completed')
+        self.assertEqual(len([c for c in self.comments if ' done -->' in c['body']]), 1)
 
     def test_dedup_and_caps_and_cycle(self):
         existing = issue(8, state='closed', labels=())
@@ -281,7 +411,7 @@ class RunnerTests(unittest.TestCase):
     def test_followup_and_max_rounds(self):
         self.round_marker()
         runner.main()
-        self.assertIn('round:2 -->', self.comments[-1]['body'])
+        self.assertTrue(any('round:2 -->' in c['body'] for c in self.comments))
         self.calls.clear()
         self.result['summary'] = 'More work.'
         runner.main()

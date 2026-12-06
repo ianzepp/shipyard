@@ -3,6 +3,7 @@
 import base64
 import json
 import os
+import re
 import sys
 import tomllib
 from pathlib import Path
@@ -66,6 +67,19 @@ def resolve(repo, event, action, number, trigger, actor):
             trust_cache[login] = permission.get('permission') in ('write', 'maintain', 'admin')
         return trust_cache[login]
 
+    def unfinished_plan(n, label):
+        comments = api(f'{base}/issues/{n}/comments?per_page=100', paginate=True)
+        start = re.compile(r'<!-- shipyard-pass-plan-ready:' + re.escape(label) + r':([0-9a-f]{32}) -->')
+        end = re.compile(r'<!-- shipyard-pass-plan-finished:' + re.escape(label) + r':([0-9a-f]{32}) -->')
+        started, finished = set(), set()
+        for comment in comments:
+            body = comment.get('body') or ''
+            starts, ends = start.findall(body), end.findall(body)
+            if (starts or ends) and trusted((comment.get('user') or {}).get('login')):
+                started.update(starts)
+                finished.update(ends)
+        return bool(started - finished)
+
     if event == 'workflow_dispatch' or (event == 'issues' and action == 'labeled'):
         if trigger not in passes:
             return None
@@ -78,6 +92,9 @@ def resolve(repo, event, action, number, trigger, actor):
                 return None
         issue = api(f'{base}/issues/{number}')
         if eligible(issue) and (event == 'workflow_dispatch' or trigger in labels(issue)):
+            return (issue['number'], trigger)
+        if (event == 'workflow_dispatch' and issue.get('state') == 'open' and 'pull_request' not in issue
+                and unfinished_plan(number, trigger)):
             return (issue['number'], trigger)
         return None
 
