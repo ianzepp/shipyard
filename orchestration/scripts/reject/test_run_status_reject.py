@@ -518,7 +518,7 @@ class RunStatusRejectTests(unittest.TestCase):
              mock.patch.object(self.mod.subprocess, "run", side_effect=bad_run):
             rc = self.mod.main()
         self.assertEqual(rc, 2)
-        self.assertTrue(any("<!-- reject-review-failed run:99999 -->" in " ".join(a) for a in calls))
+        self.assertTrue(any("<!-- reject-review-failed run:99999 attempts:1 -->" in " ".join(a) for a in calls))
 
     def test_repeat_rejection_ordering_prefix_and_failed_marker_ignored(self):
         # 1) Same-second comments use id tie-breaker; prefix match supports metadata inside comment marker

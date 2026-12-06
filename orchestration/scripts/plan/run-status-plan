@@ -24,6 +24,7 @@ import config as shipyard_config
 import prompts
 import discovery
 import gh_tokens
+import infra_failure
 
 GATE_LABEL, GATE_RULED_LABEL = shipyard_config.gate_labels()
 GATE_LABEL = GATE_LABEL or "language"
@@ -144,11 +145,14 @@ def has_open_pr() -> bool:
 
 def post_infra_failure(reason: str) -> int:
     print(f"::error title=Status Plan did not complete::{reason}", file=sys.stderr)
-    body = (
-        f"<!-- agent-plan-failed run:{RUN_ID} round:1 -->\n"
-        f"**Plan did not complete:** {reason} This is infrastructure, not a verdict on the issue. ([run]({RUN_URL}))"
-    )
-    gh("api", f"repos/{REPO}/issues/{ISSUE}/comments", "-f", f"body={body}", check=False)
+
+    def render(attempts: int) -> str:
+        return (
+            f"<!-- agent-plan-failed run:{RUN_ID} round:1 attempts:{attempts} -->\n"
+            f"**Plan did not complete:** {reason} This is infrastructure, not a verdict on the issue. ([run]({RUN_URL}))"
+        )
+
+    infra_failure.post(gh, REPO, ISSUE, TRUSTED_BOTS, "agent-plan-failed", render)
     return 2
 
 
