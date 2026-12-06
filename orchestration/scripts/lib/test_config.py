@@ -612,6 +612,25 @@ class OrgConfigTests(unittest.TestCase):
             with mock.patch.object(gh_tokens, 'run_gh', side_effect=RuntimeError('HTTP 404')):
                 config.clear_cache()
                 self.assertEqual(config.branch_prefix(root), 'shipyard')
+            with mock.patch.object(
+                gh_tokens,
+                'run_gh',
+                side_effect=RuntimeError(
+                    'To get started with GitHub CLI, please run:  gh auth login\n'
+                    'Alternatively, populate the GH_TOKEN environment variable with a GitHub API authentication token.'
+                ),
+            ):
+                config.clear_cache()
+                self.assertEqual(config.branch_prefix(root), 'shipyard')
+                self.assertIsNone(config._org_models(Path(root), None))
+            with mock.patch.dict(os.environ, {'REPO': 'o/r', 'GH_TOKEN': 'tok'}, clear=True), mock.patch.object(
+                gh_tokens,
+                'run_gh',
+                side_effect=RuntimeError('gh auth login'),
+            ):
+                config.clear_cache()
+                with self.assertRaisesRegex(RuntimeError, 'Unable to fetch'):
+                    config.branch_prefix(root)
             with mock.patch.object(gh_tokens, 'run_gh', side_effect=RuntimeError('HTTP 403 secret')):
                 config.clear_cache()
                 with self.assertRaisesRegex(RuntimeError, 'Unable to fetch') as caught:
