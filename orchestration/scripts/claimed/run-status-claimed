@@ -411,7 +411,7 @@ def main() -> int:
                 isinstance(c, dict) and isinstance(c.get("body"), str) and is_trusted(c)
                 and c["body"].lstrip().startswith(marker) for c in comments
             )
-        except (RuntimeError, ValueError, TypeError) as err:
+        except (RuntimeError, ValueError, TypeError, subprocess.TimeoutExpired) as err:
             print(f"status-claimed: cannot verify discovery outcome: {err}", file=sys.stderr)
             complete = False
         # Establish a terminal/hold state before releasing the claim to avoid a new pick.

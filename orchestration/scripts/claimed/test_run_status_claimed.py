@@ -177,6 +177,7 @@ class DiscoveryLifecycleTests(unittest.TestCase):
             (True, 0, [[{'author_association': 'MEMBER', 'body': '<!-- discovery-report -->\n' + trusted['body']}]], False),
             (True, 0, [[]], False),
             (True, 0, RuntimeError('offline'), False),
+            (True, 0, claimed.subprocess.TimeoutExpired('gh', 90), False),
         ]
         with tempfile.TemporaryDirectory() as td:
             agent = Path(td) / 'agent'
