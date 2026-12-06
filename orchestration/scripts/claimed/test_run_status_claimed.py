@@ -34,6 +34,7 @@ class ClaimedDispatchTests(unittest.TestCase):
                     with mock.patch.dict(os.environ, env, clear=True), \
                          mock.patch.object(claimed, 'AGENT_SCRIPT', agent), \
                          mock.patch.object(claimed, 'gh_json', side_effect=[{'private': True}, issue]), \
+                         mock.patch.object(claimed.discovery, 'is_discovery', return_value=False), \
                          mock.patch.object(claimed, 'has_open_pr', return_value=False), \
                          mock.patch.object(claimed, 'active_runs_in_repo', return_value=(set(), {}, {})), \
                          mock.patch.object(claimed, 'maybe_route_rejection'), \
@@ -89,6 +90,7 @@ class ClaimedTierTests(unittest.TestCase):
                  mock.patch.object(claimed, 'MODELS_TOML', cfg), \
                  mock.patch.object(claimed, 'AGENT_SCRIPT', agent), \
                  mock.patch.object(claimed, 'gh_json', side_effect=[{'private': True}, issue]), \
+                 mock.patch.object(claimed.discovery, 'is_discovery', return_value=False), \
                  mock.patch.object(claimed, 'has_open_pr', return_value=False), \
                  mock.patch.object(claimed, 'active_runs_in_repo', return_value=(set(), {}, {})), \
                  mock.patch.object(claimed, 'maybe_route_rejection'), \
@@ -122,6 +124,7 @@ class ClaimedTierTests(unittest.TestCase):
                  mock.patch.object(claimed, 'MODELS_TOML', cfg), \
                  mock.patch.object(claimed, 'AGENT_SCRIPT', agent), \
                  mock.patch.object(claimed, 'gh_json', side_effect=[{'private': True}, issue]), \
+                 mock.patch.object(claimed.discovery, 'is_discovery', return_value=False), \
                  mock.patch.object(claimed, 'has_open_pr', return_value=False), \
                  mock.patch.object(claimed, 'active_runs_in_repo', return_value=(set(), {}, {})), \
                  mock.patch.object(claimed, 'maybe_route_rejection'):
@@ -145,6 +148,7 @@ class ClaimedTierTests(unittest.TestCase):
                      mock.patch.dict(os.environ, {'GH_TOKEN': 'token', 'RUNNER_TEMP': td}, clear=True), \
                      mock.patch.object(claimed, 'AGENT_SCRIPT', agent), \
                      mock.patch.object(claimed, 'gh_json', side_effect=[{'private': True}, issue]), \
+                     mock.patch.object(claimed.discovery, 'is_discovery', return_value=False), \
                      mock.patch.object(claimed, 'has_open_pr', return_value=False), \
                      mock.patch.object(claimed, 'active_runs_in_repo', return_value=(set(), {}, {})), \
                      mock.patch.object(claimed, 'run_posted_outcome', return_value=posted), \
@@ -155,6 +159,75 @@ class ClaimedTierTests(unittest.TestCase):
                         del_lbl.assert_called_once_with('status:claimed')
                     else:
                         del_lbl.assert_not_called()
+
+
+class DiscoveryLifecycleTests(unittest.TestCase):
+    load = ClaimedTierTests.load
+
+    def test_discovery_transitions_and_fail_closed(self):
+        claimed = self.load()
+        claimed.RUN_ID = '77'
+        issue = {'number': 123, 'state': 'open', 'labels': [{'name': 'status:claimed'}]}
+        trusted = {'author_association': 'MEMBER', 'body': '<!-- agent-outcome: discovery run:77 -->'}
+        untrusted = {'author_association': 'NONE', 'body': trusted['body']}
+        cases = [
+            (True, 0, [[trusted]], True),
+            (True, 1, [[trusted]], False),
+            (True, 0, [[untrusted]], False),
+            (True, 0, [[{'author_association': 'MEMBER', 'body': '<!-- discovery-report -->\n' + trusted['body']}]], False),
+            (True, 0, [[]], False),
+            (True, 0, RuntimeError('offline'), False),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            agent = Path(td) / 'agent'
+            agent.write_text('#!/bin/sh\n')
+            for lookup, rc, comments, complete in cases:
+                with self.subTest(rc=rc, comments=comments), \
+                     mock.patch.dict(os.environ, {'GH_TOKEN': 'token', 'RUNNER_TEMP': td}, clear=True), \
+                     mock.patch.object(claimed, 'AGENT_SCRIPT', agent), \
+                     mock.patch.object(claimed, 'gh_json', side_effect=[{'private': True}, issue, comments]), \
+                     mock.patch.object(claimed, 'gh') as gh, \
+                     mock.patch.object(claimed, 'delete_label') as delete, \
+                     mock.patch.object(claimed, 'has_write_access', return_value=False), \
+                     mock.patch.object(claimed, 'has_open_pr', return_value=False), \
+                     mock.patch.object(claimed, 'active_runs_in_repo', return_value=(set(), {}, {})), \
+                     mock.patch.object(claimed.discovery, 'is_discovery', return_value=lookup), \
+                     mock.patch.object(claimed, 'maybe_route_rejection') as reject, \
+                     mock.patch.object(claimed.subprocess, 'run', return_value=mock.Mock(returncode=rc)) as run:
+                    self.assertEqual(claimed.main(), rc)
+                    self.assertEqual(run.call_args.kwargs['env']['MODE'], 'discovery')
+                    reject.assert_not_called()
+                    self.assertEqual([x.args[0] for x in delete.call_args_list], ['status:pick', 'status:ready', 'status:auto', 'status:claimed'])
+                    args = gh.call_args.args
+                    self.assertEqual('state=closed' in args, complete)
+                    self.assertEqual('labels[]=status:parked' in args, not complete)
+                    if not complete:
+                        self.assertIn('labels[]=needs:human', args)
+
+            with mock.patch.dict(os.environ, {'GH_TOKEN': 'token', 'RUNNER_TEMP': td}, clear=True), \
+                 mock.patch.object(claimed, 'AGENT_SCRIPT', agent), \
+                 mock.patch.object(claimed, 'gh_json', side_effect=[{'private': True}, issue, [[]]]), \
+                 mock.patch.object(claimed, 'gh') as gh, \
+                 mock.patch.object(claimed, 'delete_label') as delete, \
+                 mock.patch.object(claimed, 'has_open_pr', return_value=False), \
+                 mock.patch.object(claimed, 'active_runs_in_repo', return_value=(set(), {}, {})), \
+                 mock.patch.object(claimed.discovery, 'is_discovery', return_value=True), \
+                 mock.patch.object(claimed.subprocess, 'run', side_effect=OSError('launch failed')):
+                self.assertEqual(claimed.main(), 1)
+                self.assertIn('labels[]=status:parked', gh.call_args.args)
+                self.assertIn('labels[]=needs:human', gh.call_args.args)
+                self.assertEqual(delete.call_count, 4)
+
+            with mock.patch.dict(os.environ, {'GH_TOKEN': 'token', 'RUNNER_TEMP': td}, clear=True), \
+                 mock.patch.object(claimed, 'gh_json', side_effect=[{'private': True}, issue]), \
+                 mock.patch.object(claimed, 'has_open_pr', return_value=False), \
+                 mock.patch.object(claimed, 'active_runs_in_repo', return_value=(set(), {}, {})), \
+                 mock.patch.object(claimed.discovery, 'is_discovery', side_effect=claimed.discovery.DiscoveryLookupError('offline')), \
+                 mock.patch.object(claimed, 'delete_label') as delete, \
+                 mock.patch.object(claimed.subprocess, 'run') as run:
+                self.assertEqual(claimed.main(), 1)
+                delete.assert_called_once_with('status:claimed')
+                run.assert_not_called()
 
 
 if __name__ == '__main__':

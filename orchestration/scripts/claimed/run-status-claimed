@@ -25,6 +25,7 @@ from urllib.parse import quote
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import config as shipyard_config
 import gh_tokens
+import discovery
 import models
 
 GATE_LABEL, GATE_RULED_LABEL = shipyard_config.gate_labels()
@@ -344,6 +345,13 @@ def main() -> int:
         delete_label(LABEL)
         return 0
 
+    try:
+        discovery_mode = discovery.is_discovery(REPO, ISSUE, issue=iss)
+    except discovery.DiscoveryLookupError as err:
+        print(f"status-claimed: discovery lookup failed: {err}", file=sys.stderr)
+        delete_label(LABEL)
+        return 1
+
     tiers = models.configured_tiers(cfg) or list(DEFAULT_TIERS)
     concrete = explicit_concrete_agent(cfg, existing, tiers)
     explicit_tier = next((t for t in tiers if f"agent:{t}" in existing), None)
@@ -375,7 +383,7 @@ def main() -> int:
         "ROUND": "1",
         "FEEDBACK": "",
         "BRANCH_IN": f"{shipyard_config.branch_prefix()}/issue-{ISSUE}",
-        "MODE": "implement",
+        "MODE": "discovery" if discovery_mode else "implement",
         "REPO": REPO,
         "DISPATCH_CI": "0" if os.environ.get("CHAINING_TOKEN_AVAILABLE") == "1" else "1",
         "RUN_URL": RUN_URL,
@@ -387,7 +395,33 @@ def main() -> int:
     if not str(AGENT_SCRIPT).startswith(str(ORG_TOOLS)):
         env.pop("ORG_TOOLS", None)
 
-    proc = subprocess.run(["bash", str(script_copy)], env=env)
+    try:
+        proc = subprocess.run(["bash", str(script_copy)], env=env)
+    except OSError as err:
+        if not discovery_mode:
+            raise
+        print(f"status-claimed: discovery launch failed: {err}", file=sys.stderr)
+        proc = subprocess.CompletedProcess([], 1)
+    if discovery_mode:
+        marker = f"<!-- agent-outcome: discovery run:{RUN_ID} -->"
+        try:
+            pages = gh_json("api", "--paginate", "--slurp", f"repos/{REPO}/issues/{ISSUE}/comments") or []
+            comments = [c for pg in pages for c in (pg if isinstance(pg, list) else [pg])]
+            complete = proc.returncode == 0 and RUN_ID not in ("", "0") and any(
+                isinstance(c, dict) and isinstance(c.get("body"), str) and is_trusted(c)
+                and c["body"].lstrip().startswith(marker) for c in comments
+            )
+        except (RuntimeError, ValueError, TypeError) as err:
+            print(f"status-claimed: cannot verify discovery outcome: {err}", file=sys.stderr)
+            complete = False
+        # Establish a terminal/hold state before releasing the claim to avoid a new pick.
+        if complete:
+            gh("api", "-X", "PATCH", f"repos/{REPO}/issues/{ISSUE}", "-f", "state=closed", "-f", "state_reason=completed")
+        else:
+            gh("api", f"repos/{REPO}/issues/{ISSUE}/labels", "-f", "labels[]=status:parked", "-f", "labels[]=needs:human")
+        for lb in ("status:pick", "status:ready", "status:auto", "status:claimed"):
+            delete_label(lb)
+        return proc.returncode
     if proc.returncode != 0 and not has_open_pr():
         if run_posted_outcome():
             # Keep status:claimed when run-agent recorded a structured outcome (provider-error,
