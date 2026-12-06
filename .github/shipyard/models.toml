@@ -11,7 +11,7 @@ route = "codex"
 model = "gpt-6.2-sol"
 alias = "sol"
 reasoning = "medium"
-max_slots = 4
+max_slots = 2
 budget_min = 40
 enabled = true
 
