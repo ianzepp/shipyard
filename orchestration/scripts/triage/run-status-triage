@@ -21,6 +21,7 @@ from urllib.parse import quote
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import config as shipyard_config
 import prompts
+import discovery
 import done_when
 import gh_tokens
 
@@ -388,6 +389,11 @@ def main() -> int:
         remove_labels((LABEL,), existing)
         return 0
 
+    try:
+        discovery_mode = discovery.is_discovery(REPO, ISSUE, lambda path: gh_json("api", path), issue=iss)
+    except discovery.DiscoveryLookupError as exc:
+        return post_infra_failure(f"discovery lookup failed: {exc}")
+
     work = Path(subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip())
     os.chdir(work)
     sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
@@ -412,6 +418,7 @@ def main() -> int:
 
             triage_addendum = prompts.compose_role_overlay("triage", work)
             addendum_block = f"\n\n## Repository-specific triage rules\n\n{triage_addendum}\n" if triage_addendum else ""
+            discovery_note = ("\n\n**Discovery mode:** This issue or an ancestor is a no-PR research investigation; deliver an evidence-backed comment, not merged code. Do not mark done_on_main: \"yes\" solely because no code edit is requested, or park merely because the answer is unknown before experiments. Route clear, scoped research to ready, or plan if scope, questions, or Done when criteria need tightening.\n" if discovery_mode else "")
             prompt = f"""You triage one open GitHub issue in repository "{REPO}" for the operator:
 every issue goes into a bucket, and you supply the facts that decide which. You have read-only tools
 (read, grep, find, ls) at commit {sha} (main); you cannot run anything. `AGENTS.md` (if present) is
@@ -467,7 +474,7 @@ answer terse (air traffic control, not a book): fields and one-line bullets, no 
 12. Assign implementer tier (`agent_tier`: `t1` / `t2` / `t3`) based strictly on **implementation complexity and discovery depth**, independent of `priority` (`p3` does NOT mean `t3`, and `p2` does NOT force `t2`):
    - `t2` (**default**): use for most well-defined implementations, bugs, tests, and scoped features.
    - `t1`: use **only** when significant discovery, research, or cross-cutting/multi-subsystem complexity is involved.
-   - `t3`: use **only** for trivial, mechanical, or boilerplate edits (docs rework, simple renames, narrow low-risk churn).{addendum_block}
+   - `t3`: use **only** for trivial, mechanical, or boilerplate edits (docs rework, simple renames, narrow low-risk churn).{addendum_block}{discovery_note}
 
 The bucket then follows by rule: done -> closed as completed; premise gone -> closed as not
 planned; failed PR after prior Judge/CTO -> parked (`needs:human`); failed PR review dispute ->

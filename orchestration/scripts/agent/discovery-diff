@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Render a bounded, sanitized account of local discovery experiments."""
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+LIMIT = 12000
+NOTICE = b"\n[... diff truncated ...]\n"
+ARTIFACTS = {'.discovery-report.md', '.done-when', '.commit-message', '.pr-notes.md'}
+EXCLUDED = {'target', 'node_modules', '.git'}
+
+
+def git(*args):
+    return subprocess.run(['git', *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
+                          env={**os.environ, 'GIT_LITERAL_PATHSPECS': '1'}).stdout
+
+
+def allowed(path):
+    parts = Path(path).parts
+    return bool(parts) and not (set(parts) & EXCLUDED) and parts[-1] not in ARTIFACTS
+
+
+def sanitize(text):
+    for pattern in (r'\bgh[pousr]_[A-Za-z0-9_]{20,}\b', r'\bgithub_pat_[A-Za-z0-9_]{20,}\b',
+                    r'\bAKIA[0-9A-Z]{16}\b', r'(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+'):
+        text = re.sub(pattern, lambda m: (m.group(1) if m.lastindex else '') + '[REDACTED]', text)
+    return text
+
+
+def render(main):
+    # NUL-delimited names preserve spaces, newlines and rename paths.
+    status = git('status', '--short', '-z', '--untracked-files=all').split(b'\0')
+    entries = []
+    i = 0
+    while i < len(status) and status[i]:
+        record = status[i]
+        code, path = record[:2].decode('ascii'), os.fsdecode(record[3:])
+        i += 1
+        if 'R' in code or 'C' in code:
+            i += 1
+        if allowed(path):
+            entries.append((code, path))
+    tracked = git('diff', '--name-only', '-z', '--no-renames', main, '--').split(b'\0')
+    paths = [os.fsdecode(p) for p in tracked if p and allowed(os.fsdecode(p))]
+    staged = git('diff', '--cached', '--name-only', '-z', '--no-renames', main, '--').split(b'\0')
+    staged_paths = [os.fsdecode(p) for p in staged if p and allowed(os.fsdecode(p))]
+    chunks = []
+    if entries:
+        chunks.append('git status --short\n' + ''.join(f'{code} {path!r}\n' for code, path in entries))
+    def append_diff(diff):
+        if b'Binary files ' in diff or b'GIT binary patch' in diff:
+            return
+        try:
+            chunks.append(diff.decode('utf-8'))
+        except UnicodeDecodeError:
+            pass
+
+    for path in paths:
+        append_diff(git('diff', '--no-ext-diff', '--no-textconv', '--no-renames', main, '--', path))
+    # A staged edit can be hidden by an opposite unstaged edit in the combined diff.
+    for path in staged_paths:
+        if git('diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--', path):
+            diff = git('diff', '--cached', '--no-ext-diff', '--no-textconv', '--no-renames', main, '--', path)
+            if diff:
+                chunks.append('Staged experiment:\n')
+                append_diff(diff)
+    for code, path in entries:
+        if code != '??':
+            continue
+        try:
+            f = Path(path)
+            if f.is_symlink() or not f.is_file() or f.stat().st_size > 16000:
+                continue
+            data = f.read_bytes()
+            if b'\0' in data:
+                continue
+            text = data.decode('utf-8')
+        except (OSError, UnicodeDecodeError):
+            continue
+        chunks.append(f'--- /dev/null\n+++ {path}\n' + ''.join('+' + line for line in text.splitlines(keepends=True)) + '\n')
+    result = sanitize('\n'.join(chunks)).encode('utf-8', 'backslashreplace')
+    if len(result) > LIMIT:
+        result = result[:LIMIT - len(NOTICE)].decode('utf-8', 'ignore').encode('utf-8') + NOTICE
+    return result
+
+
+if __name__ == '__main__':
+    sys.stdout.buffer.write(render(sys.argv[1]))

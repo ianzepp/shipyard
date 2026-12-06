@@ -23,7 +23,7 @@ class ReconcileTest(unittest.TestCase):
                    'labels': [], 'created_at': '2020-01-01T00:00:00Z',
                    'user': {'login': 'writer'}, 'mergeable': True, 'mergeable_state': 'clean',
                    'head': {'ref': 'shipyard/issue-4', 'sha': SHA, 'repo': {'full_name': 'org/repo'}}}
-        self.issue = {'state': 'open', 'assignees': [], 'labels': [{'name': 'status:pick'}]}
+        self.issue = {'number': 4, 'state': 'open', 'assignees': [], 'labels': [{'name': 'status:pick'}]}
         self.issue_comments = [self.comment('<!-- agent-outcome: pr run:1 -->')]
         self.pr_comments = []
         self.checks = [{'name': 'pr-review / pr-review', 'status': 'completed', 'conclusion': 'success', 'id': 1}]
@@ -95,6 +95,7 @@ class ReconcileTest(unittest.TestCase):
             result = {'permission': self.permissions.get(suffix.split('/')[2], 'none')}
         elif suffix == '/pulls/9': result = self.pr
         elif suffix == '/issues/4': result = self.issue
+        elif suffix == '/issues/4/parent': raise RuntimeError('HTTP 404')
         elif suffix.startswith('/issues/4/comments?'): result = [self.issue_comments]
         elif suffix.startswith('/issues/9/comments?'): result = [self.pr_comments]
         elif suffix.startswith('/actions/runs?'): result = [{'workflow_runs': self.runs}]
@@ -116,6 +117,59 @@ class ReconcileTest(unittest.TestCase):
 
     def writes(self, suffix):
         return [(m, d) for p, m, d in self.calls if p.endswith(suffix) and m != 'GET']
+
+    def test_discovery_blocks_merge_and_dispatch_and_warns_once(self):
+        for inherited in (False, True):
+            for condition in ('green', 'failed', 'conflict'):
+                with self.subTest(inherited=inherited, condition=condition):
+                    self.calls.clear()
+                    self.pr_comments.clear()
+                    self.pr['labels'] = [{'name': 'status:stuck'}]
+                    self.pr['mergeable'] = condition != 'conflict'
+                    self.checks[0]['conclusion'] = 'failure' if condition == 'failed' else 'success'
+                    self.issue['labels'] = [{'name': 'status:pick'}] + ([] if inherited else [{'name': 'discovery'}])
+                    original = runner.api
+                    def api(path, *args, **kwargs):
+                        if inherited and path.endswith('/issues/4/parent'):
+                            return {'number': 3, 'labels': [{'name': 'discovery'}]}
+                        return original(path, *args, **kwargs)
+                    with mock.patch.object(runner, 'api', side_effect=api):
+                        self.run_pr()
+                        self.run_pr()
+                    self.assertFalse(self.writes('/pulls/9/merge'))
+                    self.assertFalse(self.writes('/actions/workflows/agent.yml/dispatches'))
+                    self.assertEqual(len(self.writes('/issues/9/comments')), 1)
+                    self.assertIn('prohibited', self.pr_comments[0]['body'])
+                    self.assertEqual(self.writes('/issues/9/labels')[0][1], {'labels': ['needs:human']})
+
+    def test_discovery_lookup_failure_fails_closed(self):
+        for condition in ('green', 'failed', 'conflict'):
+            with self.subTest(condition=condition):
+                self.calls.clear()
+                self.pr['mergeable'] = condition != 'conflict'
+                self.checks[0]['conclusion'] = 'failure' if condition == 'failed' else 'success'
+                original = runner.api
+                def api(path, *args, **kwargs):
+                    if path.endswith('/issues/4/parent'):
+                        raise RuntimeError('HTTP 503')
+                    return original(path, *args, **kwargs)
+                with mock.patch.object(runner, 'api', side_effect=api):
+                    self.run_pr()
+                self.assertFalse(self.writes('/pulls/9/merge'))
+                self.assertFalse(self.writes('/actions/workflows/agent.yml/dispatches'))
+                self.assertFalse(self.writes('/issues/9/labels'))
+
+    def test_discovery_adds_both_labels_and_warns_when_already_labeled(self):
+        self.issue['labels'].append({'name': 'discovery'})
+        self.run_pr()
+        self.assertEqual(self.writes('/issues/9/labels'),
+                         [('POST', {'labels': ['needs:human', 'status:stuck']})])
+        self.pr['labels'] = [{'name': 'needs:human'}, {'name': 'status:stuck'}]
+        self.pr_comments.clear()
+        self.calls.clear()
+        self.run_pr()
+        self.assertFalse(self.writes('/issues/9/labels'))
+        self.assertEqual(len(self.writes('/issues/9/comments')), 1)
 
     def test_green_pinned_merge_and_branch_delete(self):
         self.run_pr()
@@ -145,7 +199,7 @@ class ReconcileTest(unittest.TestCase):
         self.pr['head']['sha'] = 'c' * 40
         self.run_pr()
         dispatch = self.writes('/actions/workflows/agent.yml/dispatches')
-        self.assertEqual(dispatch[-1][1]['inputs']['agent'], 't0')
+        self.assertEqual(dispatch[-1][1]['inputs']['agent'], 't1')
         self.assertEqual(dispatch[-1][1]['inputs']['round'], '3')
         self.issue_comments.append(self.comment('<!-- agent-outcome: pr run:3 -->'))
         self.pr['head']['sha'] = 'd' * 40
@@ -584,6 +638,15 @@ class ReconcileTest(unittest.TestCase):
         feedback = self.writes('/actions/workflows/agent.yml/dispatches')[0][1]['inputs']['feedback']
         self.assertIn('Judge verdict (binding):', feedback)
         self.assertIn('UPHOLD REVIEWER', feedback)
+
+
+    def test_explicit_t0_issue_stays_on_t0_for_fix_rounds(self):
+        self.checks[0]['conclusion'] = 'failure'
+        self.issue['labels'].append({'name': 'agent:t0'})
+        self.run_pr()
+        dispatch = self.writes('/actions/workflows/agent.yml/dispatches')
+        self.assertEqual(dispatch[-1][1]['inputs']['agent'], 't0')
+        self.assertEqual(dispatch[-1][1]['inputs']['round'], '2')
 
 
 if __name__ == '__main__':

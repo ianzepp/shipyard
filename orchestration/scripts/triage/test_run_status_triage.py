@@ -363,5 +363,53 @@ class TriageScrubIllegalDoneWhenTests(unittest.TestCase):
         self.assertNotIn("agent:t2", added)
 
 
+class TriageDiscoveryTests(unittest.TestCase):
+    def test_discovery_prompts_and_lookup_failure(self):
+        from unittest import mock
+        from types import SimpleNamespace
+
+        os.environ.setdefault("REPO", "example/app")
+        os.environ.setdefault("ISSUE", "1")
+        mod = load_module("triage_discovery_test", "run-status-triage")
+        for mode in ("direct", "inherited", "ordinary", "error"):
+            with self.subTest(mode=mode):
+                issue = {"number": 1, "state": "open", "body": "",
+                         "labels": [{"name": "status:triage"}] + ([{"name": "discovery"}] if mode == "direct" else [])}
+                prompts_seen = []
+                def gh_json(*args, **kwargs):
+                    path = args[-1]
+                    if path == "repos/example/app":
+                        return {"private": True}
+                    if path.endswith("/parent"):
+                        if mode == "inherited":
+                            return {"number": 2, "labels": [{"name": "discovery"}]}
+                        raise RuntimeError("HTTP 503" if mode == "error" else "HTTP 404")
+                    return issue
+                def run(args, **kwargs):
+                    if "--role" in args:
+                        prompts_seen.append(Path(args[args.index("--role") + 2]).read_text())
+                        return SimpleNamespace(returncode=1, stdout="", stderr="")
+                    return SimpleNamespace(returncode=0, stdout="issue thread", stderr="")
+                with mock.patch.object(mod, "REPO", "example/app"), mock.patch.object(mod, "ISSUE", 1), \
+                     mock.patch.object(mod, "EVENT_NAME", "issues"), mock.patch.object(mod, "MODELS_TOML", Path("/nonexistent-models-toml")), \
+                     mock.patch.object(mod, "gh_json", side_effect=gh_json), mock.patch.object(mod, "has_open_pr", return_value=False), \
+                     mock.patch.object(mod, "post_infra_failure", return_value=2) as failure, \
+                     mock.patch.object(mod.subprocess, "check_output", side_effect=[str(HERE), "abc"]), \
+                     mock.patch.object(mod.subprocess, "run", side_effect=run), mock.patch.object(mod.os, "chdir"), \
+                     mock.patch.object(mod.prompts, "compose_role_overlay", return_value=""):
+                    self.assertEqual(mod.main(), 2)
+                if mode == "error":
+                    self.assertFalse(prompts_seen)
+                    self.assertIn("discovery lookup failed", failure.call_args.args[0])
+                else:
+                    self.assertEqual(len(prompts_seen), 1)
+                    prompt = prompts_seen[0]
+                    self.assertEqual("**Discovery mode:**" in prompt, mode != "ordinary")
+                    if mode != "ordinary":
+                        self.assertIn('done_on_main: "yes"', prompt)
+                        self.assertIn("evidence-backed comment", prompt)
+                        self.assertIn("ready", prompt)
+
+
 if __name__ == "__main__":
     unittest.main()
