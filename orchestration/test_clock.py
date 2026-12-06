@@ -286,6 +286,158 @@ class SweepTests(unittest.TestCase):
         self.assertTrue(any('status-pick.yml/dispatches' in e for e, m, b in writes))
 
 
+class PassSweepTests(unittest.TestCase):
+    def setUp(self):
+        self.cfg = {'passes': {'pass:a': {}}}
+        self.issue = {'number': 10, 'state': 'open', 'labels': [{'name': 'pass:a'}],
+                      'issue_dependencies_summary': {'blocked_by': 0}}
+        self.comments = []
+        self.subs = []
+        self.runs = []
+        self.available = True
+        self.private = True
+        self.repo_config = '[passes."pass:a"]\n[passes."pass:b"]\n'
+        self.timeline = []
+        self.writes = []
+
+    def api(self, endpoint, method='GET', body=None, **kw):
+        if method != 'GET':
+            self.writes.append((endpoint, body))
+            return None
+        if '/contents/.github/shipyard/config.toml?ref=main' in endpoint:
+            return content(self.repo_config) if self.repo_config is not None else None
+        if endpoint == 'repos/o/r':
+            return {'private': self.private}
+        if '/timeline?' in endpoint:
+            return self.timeline
+        if '/runs?' in endpoint:
+            return {'workflow_runs': self.runs}
+        if endpoint.endswith('/pass.yml'):
+            return {} if self.available else None
+        if '/sub_issues?' in endpoint:
+            return self.subs
+        if '/comments?' in endpoint:
+            return self.comments
+        if '/issues?' in endpoint:
+            return [self.issue]
+        if endpoint.endswith('/issues/10'):
+            return self.issue
+        if '/collaborators/' in endpoint:
+            return {'permission': 'read'}
+        raise AssertionError(endpoint)
+
+    def run_pass(self, dry=False):
+        with patch.object(clock, 'api', side_effect=self.api):
+            clock.sweep_passes('o/r', dry, self.cfg)
+
+    def round(self):
+        self.comments = [{'body': '- [ ] #11 Fix\n\n<!-- shipyard-pass:pass:a round:1 -->',
+                          'user': {'login': 'github-actions[bot]'}}]
+        self.subs = [{'number': 11, 'state': 'closed'}]
+
+    def test_due_never_run_and_closed_round(self):
+        self.run_pass()
+        self.assertEqual(self.writes[0][1], {'ref': 'main', 'inputs': {'issue': '10', 'label': 'pass:a'}})
+        self.writes.clear()
+        self.round()
+        self.run_pass()
+        self.assertEqual(len(self.writes), 1)
+
+    def test_guards_and_dry_run(self):
+        self.round()
+        for case in ('blocked', 'missing_summary', 'human', 'human_dash', 'done', 'active', 'open_child', 'missing_child', 'workflow_missing', 'dry'):
+            with self.subTest(case=case):
+                self.setUp()
+                self.round()
+                if case == 'blocked': self.issue['issue_dependencies_summary']['blocked_by'] = 1
+                if case == 'missing_summary': self.issue.pop('issue_dependencies_summary')
+                if case == 'human': self.issue['labels'].append({'name': 'needs:human'})
+                if case == 'human_dash': self.issue['labels'].append({'name': 'needs-human'})
+                if case == 'done': self.comments.append({'body': '<!-- shipyard-pass:pass:a done -->', 'user': {'login': 'github-actions[bot]'}})
+                if case == 'active': self.runs = [{'status': 'queued'}]
+                if case == 'open_child': self.subs[0]['state'] = 'open'
+                if case == 'missing_child': self.subs = []
+                if case == 'workflow_missing': self.available = False
+                self.run_pass(case == 'dry')
+                self.assertFalse(self.writes)
+
+    def test_failed_comment_or_child_read_never_dispatches(self):
+        self.round()
+        for part in ('comments?', 'sub_issues?'):
+            with self.subTest(part=part):
+                def failed(endpoint, method='GET', body=None, **kw):
+                    if part in endpoint:
+                        raise clock.APIError('HTTP 500')
+                    return self.api(endpoint, method, body, **kw)
+                with patch.object(clock, 'api', side_effect=failed):
+                    clock.sweep_passes('o/r', False, self.cfg)
+                self.assertFalse(self.writes)
+
+    def test_latest_round_and_active_statuses(self):
+        self.round()
+        self.comments.append({'body': '- [ ] #12 Fix again\n\n<!-- shipyard-pass:pass:a round:2 -->',
+                              'user': {'login': 'github-actions[bot]'}})
+        self.subs.append({'number': 12, 'state': 'open'})
+        self.run_pass()
+        self.assertFalse(self.writes)
+        self.subs[-1]['state'] = 'closed'
+        for status in clock.ACTIVE:
+            self.runs = [{'status': status}]
+            self.run_pass()
+            self.assertFalse(self.writes, status)
+        self.runs = []
+        self.run_pass()
+        self.assertEqual(len(self.writes), 1)
+
+    def test_sweep_integration_and_one_dispatch_cap(self):
+        self.cfg['passes']['pass:b'] = {}
+        self.issue['labels'].append({'name': 'pass:b'})
+        original = self.api
+        def api(endpoint, method='GET', body=None, **kw):
+            if '/pulls?' in endpoint or ('/issues?' in endpoint and 'status%3Aclaimed' in endpoint):
+                return []
+            if '/runs?' in endpoint and 'pass.yml' not in endpoint:
+                return {'workflow_runs': []}
+            return original(endpoint, method, body, **kw)
+        with patch.object(clock, 'api', side_effect=api):
+            clock.sweep('o/r', False, cfg=self.cfg)
+        self.assertEqual(len(self.writes), 1)
+        self.assertEqual(self.writes[0][1]['inputs'], {'issue': '10', 'label': 'pass:a'})
+
+    def test_untrusted_done_cannot_suppress(self):
+        self.comments = [{'body': '<!-- shipyard-pass:pass:a done -->', 'user': {'login': 'outsider'}}]
+        self.run_pass()
+        self.assertEqual(len(self.writes), 1)
+
+    def test_requires_repo_config_on_main(self):
+        for value in (None, '', '[passes."pass:b"]\n'):
+            self.repo_config = value
+            self.run_pass()
+            self.assertFalse(self.writes)
+
+    def test_public_dispatch_requires_trusted_author_and_latest_label_event(self):
+        self.private = False
+        self.issue['user'] = {'login': 'github-actions[bot]'}
+        self.timeline = [{'event': 'labeled', 'label': {'name': 'pass:a'},
+                          'actor': {'login': 'outsider'}}]
+        self.run_pass()
+        self.assertFalse(self.writes)
+        self.timeline[0]['actor']['login'] = 'github-actions[bot]'
+        self.issue['user']['login'] = 'outsider'
+        self.run_pass()
+        self.assertFalse(self.writes)
+        self.issue['user']['login'] = 'github-actions[bot]'
+        self.run_pass()
+        self.assertEqual(len(self.writes), 1)
+
+    def test_sweep_called_from_main_with_config(self):
+        with patch.object(clock, 'read_repo_config', return_value=self.cfg), \
+             patch.object(clock, 'sweep') as sweep, \
+             patch.object(sys, 'argv', ['clock', '--repo', 'o/r', '--no-cadence']):
+            self.assertEqual(clock.main(), 0)
+        self.assertEqual(sweep.call_args.kwargs['cfg'], self.cfg)
+
+
 class DiscoveryTests(unittest.TestCase):
     def test_sources_flags_validation_and_deduplication(self):
         from argparse import Namespace

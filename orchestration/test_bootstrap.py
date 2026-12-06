@@ -54,6 +54,27 @@ class RenderCallersTests(unittest.TestCase):
                         self.assertRegex(permissions.group(1), r"(?m)^  issues: write$")
                         self.assertRegex(permissions.group(1), r"(?m)^  pull-requests: (?:read|write)$")
 
+    def test_include_pass_cli_and_yaml(self):
+        default = bootstrap.render_callers('["runner"]', 'v1', include_ceo=False, include_audit=False)
+        self.assertNotIn('pass.yml', default)
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run([str(HERE / 'bootstrap'), '--workflows', tmp, '--include-pass',
+                            '--ref', 'v1', '--runs-on', '["runner"]'], check=True, capture_output=True, text=True)
+            path = Path(tmp) / 'pass.yml'
+            text = path.read_text()
+            self.assertIn('types: [labeled, closed]', text)
+            self.assertIn('shipyard-pass.yml@v1', text)
+            self.assertIn('  contents: read\n  issues: write\n  pull-requests: read', text)
+            self.assertIn('    secrets: inherit', text)
+            for field in ('issue', 'label'):
+                self.assertIn(f'      {field}:\n        required: true\n        type: string', text)
+                self.assertIn(f'      {field}: ${{{{', text)
+            self.assertIn('      event_action: ${{', text)
+            self.assertIn("      runs_on: '[\"runner\"]'", text)
+            check_loader = importlib.machinery.SourceFileLoader('check_bootstrap_pass', str(HERE / 'check'))
+            check = check_loader.load_module()
+            check.validate_workflow_yaml(path)
+
     def test_auditor_matches_caller_and_ref(self):
         source = (HERE.parent / ".github/workflows/needs-auditor.yml").read_text()
         rendered = bootstrap.render_callers('["self-hosted", "shipyard"]', "main", include_ceo=False, include_audit=False)

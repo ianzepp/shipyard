@@ -198,6 +198,43 @@ plan = ".github/shipyard/prompts/plan.md"
 
 If an executable `.github/shipyard/check-changed` script exists in the repo, `run-agent` delegates local hand-in verification to it automatically (otherwise it validates `.commit-message` and runs `cargo fmt` + `cargo check --locked --all-targets` on touched Rust crates if `Cargo.toml` is present). If `.github/shipyard/setup-env` exists on `origin/main`, lane workflows run it after checkout (from `origin/main` only, with tokens scrubbed) to apply repo-owned `GITHUB_ENV` / `GITHUB_PATH` settings.
 
+### Declarative passes
+
+Add a pass to `.github/shipyard/config.toml` on `main`, for example:
+
+```toml
+[passes."pass:quality"]
+enabled = true                           # default true
+role = "auditor"                         # model role
+# prompt = ".github/shipyard/prompts/quality.md" # default none; path, org: path, or inline text
+skills = []                              # repo-relative or org: paths
+child_labels = ["status:ready", "status:auto"]
+# default_priority = "priority:p2"       # default unset (prompt falls back to priority:p2)
+max_children = 10
+max_rounds = 2
+verify_commands = []                     # shell commands run during verification
+on_complete_labels = []
+```
+
+These values are the defaults. Enabled pass labels automatically join
+`skip_labels`. A labeled parent receives an audit; planned child issues are
+attached as `sub_issues` and as `blocked_by` dependencies. When the children
+close, the parent wakes for verification, which can complete and close it,
+create another bounded round, or request `needs:human`. Completion removes the
+pass label and applies `on_complete_labels`. Only trusted maintainers should
+edit prompts, skills, and verification shell commands; public issue and label
+triggers must be trusted.
+
+Scaffold the optional caller with `./orchestration/bootstrap <owner>/<repo>
+--workflows .github/workflows --include-pass`. It listens for labeled/closed
+issues and manual `issue`/`label` dispatches. The current revision does not
+contain the required reusable `shipyard-pass.yml`: use a `--ref` that provides
+it with matching inputs before enabling the caller. With safety sweeps enabled,
+`clock` recovers dropped close webhooks by dispatching at most one eligible,
+unblocked, unfinished pass parent per tick when its latest round's children are
+closed (or it has never run); it skips active runs and human holds. `--dry-run`
+previews and `--no-sweep` disables this recovery.
+
 ### Event-driven PR reconciliation
 
 Scaffold the optional caller with `./orchestration/bootstrap <owner>/<repo> --workflows .github/workflows --include-pr-reconcile`. It writes `pr-reconcile.yml` delegating to `ianzepp/shipyard/.github/workflows/shipyard-pr-reconcile.yml@<ref>`, which reconciles managed PRs inside Actions and replaces the hub reconciler's 90s PR polling loop for that repository. Triggers: `workflow_run` (`CI`, `PR review`, `completed`) reconciles the associated PR or sweeps all open managed PRs when the run has none; `push` to `main` sweeps open managed PRs, including bounded merge-conflict recovery; `workflow_dispatch` takes an optional `pr` number for a targeted run or full sweep. Passing PRs are squash-merged, failing required checks dispatch `fix` rounds up to `[repo].max_rounds`, conflicts dispatch merge recovery up to `[repo].max_merge_rounds`, and exhausted rounds bounce the issue to `needs:human`. Required checks come from `[repo].required_checks` (default `["pr-review"]`). After enabling it, set `reconciler = false` for the repo in the hub `repos.toml` so the polling loop does not race the event-driven merges and dispatches.
