@@ -354,6 +354,17 @@ print(json.dumps({'type':'agent_end','messages':[{'role':'assistant','content':[
         self.assertEqual(usage['candidate'], 'p/m1')
         self.assertIn('usage_limit_reached', error_text)
 
+        for quota in ('HTTP 429: throttled', 'status code: 429', '(429)', '429 too many requests'):
+            with self.subTest(quota=quota):
+                result, usage, final_text, error_text = run(
+                    ['m1', 'm2'],
+                    {'FAIL_MODELS': 'm1', 'FAIL_MSG': quota, 'STDERR_ONLY': '1'},
+                )
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(usage['candidate'], 'p/m1')
+                self.assertFalse(usage['fallback_used'])
+                self.assertIn(quota, error_text)
+
         # Bare 429 in unrelated stderr (line number / issue number) is NOT treated as HTTP 429 quota.
         result, usage, final_text, error_text = run(
             ['m1', 'm2'],
@@ -362,6 +373,16 @@ print(json.dumps({'type':'agent_end','messages':[{'role':'assistant','content':[
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(final_text, 'done m2')
         self.assertTrue(usage['fallback_used'])
+
+        for diagnostic in ('at foo (x.js:429:10)', 'file.c:429:10: error'):
+            with self.subTest(diagnostic=diagnostic):
+                result, usage, final_text, error_text = run(
+                    ['m1', 'm2'],
+                    {'FAIL_MODELS': 'm1', 'FAIL_MSG': diagnostic, 'STDERR_ONLY': '1'},
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(final_text, 'done m2')
+                self.assertTrue(usage['fallback_used'])
 
     def test_termination_keeps_streamed_reply_and_cleans_temp_dir(self):
         import subprocess

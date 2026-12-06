@@ -19,7 +19,7 @@ KILL_EXIT_CODES = {124, 137, 143}
 USAGE_LIMIT_RE = re.compile(
     r'usage_limit_reached|usage limit has been reached|usage limit reached|'
     r'"code"\s*:\s*"?130[28]"?|rate[_ ]limit|too many requests|'
-    r'(?:http(?:/[0-9.]+)?\s+|status(?:\s+code)?[\s:=]+|\()429\b|\b429(?::|\s+too many requests)',
+    r'(?:http(?:/[0-9.]+)?\s+|status(?:\s+code)?[\s:=]+|\()429\b',
     re.I,
 )
 
