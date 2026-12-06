@@ -101,12 +101,24 @@ def _org_owner(repo: str) -> str:
     return repo.split("/", 1)[0]
 
 
+def _is_unauthenticated_gh_error(text: str) -> bool:
+    if any(os.environ.get(k) for k in ("GH_TOKEN", "GITHUB_TOKEN", "GH_READ_TOKEN", "SHIPYARD_API_TOKEN")):
+        return False
+    low = (text or "").lower()
+    return (
+        "gh auth login" in low
+        or "not logged into any github hosts" in low
+        or "populate the gh_token environment variable" in low
+    )
+
+
 def _org_contents(repo: str, path: str, api) -> bytes | None:
     owner = _org_owner(repo)
     try:
         content = api(f"repos/{owner}/.github/contents/{path}?ref=main")
     except RuntimeError as exc:
-        if re.search(r"\b(?:HTTP\s+)?404\b", str(exc)):
+        text = str(exc)
+        if re.search(r"\b(?:HTTP\s+)?404\b", text) or _is_unauthenticated_gh_error(text):
             return None
         raise RuntimeError("Unable to fetch organization configuration") from None
     except (OSError, subprocess.TimeoutExpired):
