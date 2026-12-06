@@ -1,8 +1,5 @@
 #!/usr/bin/env python3
-"""Resolve a label-triggered pass from trusted main without a checkout.
-
-Requires REPO (owner/name) and a label argument. Emits JSON, or null if absent.
-"""
+"""Resolve a pass parent from an issue event without invoking a model."""
 import base64
 import json
 import os
@@ -10,44 +7,176 @@ import re
 import sys
 import tomllib
 from pathlib import Path
+from urllib.parse import quote
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'lib'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
 import config
 import gh_tokens
 
 
-def api(path):
-    return json.loads(gh_tokens.run_gh(['api', path], retry_not_found=True))
+def api(path, *, paginate=False):
+    args = ['api', path]
+    if paginate:
+        args += ['--paginate', '--slurp']
+    raw = gh_tokens.run_gh(args, retry_not_found=True) if '/contents/' in path else gh_tokens.run_gh(args)
+    data = json.loads(raw) if raw.strip() else None
+    return [item for page in data for item in page] if paginate else data
 
 
-def main():
-    if len(sys.argv) != 2:
-        raise SystemExit('usage: resolve-pass LABEL')
-    repo = os.environ['REPO']
+def optional(path):
+    try:
+        return api(path)
+    except RuntimeError as exc:
+        if '404' not in str(exc):
+            raise
+        return None
+
+
+def labels(issue):
+    return {label.get('name') for label in issue.get('labels', []) if isinstance(label, dict)}
+
+
+def eligible(issue):
+    summary = issue.get('issue_dependencies_summary')
+    return (issue.get('state') == 'open' and 'pull_request' not in issue
+            and isinstance(summary, dict) and type(summary.get('blocked_by')) is int
+            and summary['blocked_by'] == 0)
+
+
+def load_config(repo):
     config._org_owner(repo)
     cfg = config.explicit_repo_config()
     if cfg is None:
         try:
-            content = api(f'repos/{repo}/contents/.github/shipyard/config.toml?ref=main')
+            contents = api(f'repos/{repo}/contents/.github/shipyard/config.toml?ref=main')
         except RuntimeError as exc:
             if not re.search(r'\b(?:HTTP\s+)?404\b', str(exc)):
                 raise RuntimeError('Unable to fetch repository configuration') from None
-            content = None
-        if content is None:
+            contents = None
+        if contents is None:
             cfg = {}
         else:
             try:
-                if content.get('type', 'file') != 'file' or content.get('encoding', 'base64') != 'base64':
+                if contents.get('type', 'file') != 'file' or contents.get('encoding', 'base64') != 'base64':
                     raise ValueError
-                data = base64.b64decode(''.join(content['content'].split()), validate=True)
+                data = base64.b64decode(''.join(contents['content'].split()), validate=True)
                 if len(data) > config.ORG_ASSET_MAX_BYTES:
                     raise ValueError
             except (AttributeError, KeyError, TypeError, ValueError):
                 raise ValueError('invalid repository configuration content') from None
             cfg = tomllib.loads(data.decode('utf-8'))
     cfg = config.remote_org_config(repo, cfg, api)
-    print(json.dumps(config.resolve_pass(sys.argv[1], cfg=cfg)))
+    return cfg
+
+
+def resolve(repo, event, action, number, trigger, actor):
+    if not str(number).isdigit() or int(number) <= 0:
+        return None
+    base = f'repos/{repo}'
+    cfg = load_config(repo)
+    passes = config.pass_labels(cfg=cfg)
+    if any(any(ord(c) < 32 or ord(c) == 127 or c in '<>' for c in label) for label in passes):
+        raise ValueError('unsafe pass label')
+    if not passes:
+        return None
+    bots = config.trusted_bots(cfg=cfg)
+    trust_cache = {}
+
+    def trusted(login):
+        if not login:
+            return False
+        if login in bots:
+            return True
+        if login not in trust_cache:
+            permission = optional(f'{base}/collaborators/{quote(login, safe="")}/permission') or {}
+            trust_cache[login] = permission.get('permission') in ('write', 'maintain', 'admin')
+        return trust_cache[login]
+
+    def unfinished_plan(n, label):
+        comments = api(f'{base}/issues/{n}/comments?per_page=100', paginate=True)
+        start = re.compile(r'<!-- shipyard-pass-plan-ready:' + re.escape(label) + r':([0-9a-f]{32}) -->')
+        end = re.compile(r'<!-- shipyard-pass-plan-finished:' + re.escape(label) + r':([0-9a-f]{32}) -->')
+        started, finished = set(), set()
+        for comment in comments:
+            body = comment.get('body') or ''
+            starts, ends = start.findall(body), end.findall(body)
+            if (starts or ends) and trusted((comment.get('user') or {}).get('login')):
+                started.update(starts)
+                finished.update(ends)
+        return bool(started - finished)
+
+    if event == 'workflow_dispatch' or (event == 'issues' and action == 'labeled'):
+        if trigger not in passes:
+            return None
+        if event == 'issues':
+            if not trusted(actor):
+                return None
+        else:
+            meta = api(base)
+            if not meta.get('private', False) and not trusted(actor):
+                return None
+        issue = api(f'{base}/issues/{number}')
+        if eligible(issue) and (event == 'workflow_dispatch' or trigger in labels(issue)):
+            return (issue['number'], trigger)
+        if (event == 'workflow_dispatch' and issue.get('state') == 'open' and 'pull_request' not in issue
+                and unfinished_plan(number, trigger)):
+            return (issue['number'], trigger)
+        return None
+
+    if event != 'issues' or action != 'closed':
+        return None
+    parent = optional(f'{base}/issues/{number}/parent')
+    candidates = [parent] if isinstance(parent, dict) else []
+    candidates += api(f'{base}/issues/{number}/dependencies/blocking?per_page=100', paginate=True)
+    if not candidates:
+        return None
+    meta = api(base)
+    seen = set()
+    for candidate in candidates:
+        repository_url = candidate.get('repository_url', '')
+        if repository_url and not repository_url.lower().endswith('/repos/' + repo.lower()):
+            continue
+        n = candidate.get('number')
+        if type(n) is not int or n in seen:
+            continue
+        seen.add(n)
+        issue = api(f'{base}/issues/{n}')
+        if not eligible(issue):
+            continue
+        matches = sorted(labels(issue) & passes)
+        if not matches:
+            continue
+        if meta.get('private', False):
+            return (n, matches[0])
+        if not trusted((issue.get('user') or {}).get('login')):
+            continue
+        timeline = api(f'{base}/issues/{n}/timeline?per_page=100', paginate=True)
+        # Only the most recent application of a current label can authorize it.
+        for label in matches:
+            events = [e for e in timeline if e.get('event') in ('labeled', 'unlabeled')
+                      and (e.get('label') or {}).get('name') == label]
+            if events and events[-1].get('event') == 'labeled' and trusted((events[-1].get('actor') or {}).get('login')):
+                return (n, label)
+    return None
+
+
+def main():
+    if len(sys.argv) == 2 and Path(sys.argv[0]).name == 'resolve-pass':
+        cfg = load_config(os.environ['REPO'])
+        print(json.dumps(config.resolve_pass(sys.argv[1], cfg=cfg)))
+        return 0
+    result = resolve(os.environ['REPO'], os.environ.get('EVENT_NAME', ''),
+                     os.environ.get('EVENT_ACTION', ''), os.environ.get('ISSUE', ''),
+                     os.environ.get('TRIGGER_LABEL', ''), os.environ.get('ACTOR', ''))
+    parent, label = result or ('', '')
+    output = {'parent_issue': parent, 'pass_label': label}
+    if os.environ.get('GITHUB_OUTPUT'):
+        with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as f:
+            for key, value in output.items():
+                f.write(f'{key}={value}\n')
+    print(json.dumps(output))
+    return 0
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())
