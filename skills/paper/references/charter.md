@@ -52,7 +52,7 @@ never an implementation-ready trigger label) containing:
      `review-community` on Model B — blocked by `draft` PR).
    - `polish` closeout child (`needs:human` — blocked by both reviews).
 
-## Wiring Child Issues in GitHub
+## Wiring Child Issues and Wave Dispatch in GitHub
 
 1. Create each child issue **without** automation trigger labels first.
 2. Include in every child issue body:
@@ -64,10 +64,25 @@ never an implementation-ready trigger label) containing:
    - `draft` blocked by all `research-*` children.
    - `review-technical` and `review-community` blocked by `draft`.
    - `polish` blocked by both `review-*` children.
-5. Apply trigger labels **only** to the unblocked wave (`research-*` children —
-   e.g., `needs:auditor` for read-only research issues, or `status:ready` where
-   file writes like `examples/` are required). Leave `polish` labeled
-   `needs:human`.
+5. Apply stage-appropriate dispatch labels **after** all `blocked_by` edges are
+   wired so every downstream wave has a concrete wake mechanism:
+   - **Wave 1 (`research-*`, unblocked):** Apply `needs:auditor` to read-only
+     research issues (fires immediately on label) or `status:pick` to any
+     research issue that opens a branch/PR (e.g., `research-examples`).
+   - **Wave 2 (`draft`, blocked by Wave 1):** Apply `status:pick` (do **not**
+     leave unlabeled—`shipyard-status-pick.yml` skips blocked `status:pick`
+     issues and wakes `draft` automatically once every `research-*` child
+     closes).
+   - **Wave 3 (`review-technical`, `review-community`, blocked by Wave 2):**
+     Keep unlabeled until `draft` closes `#<draft-issue>` with the frozen PR
+     head SHA, at which point `draft` explicitly annotates both review issues
+     with the PR URL + SHA and dispatches them (via `needs:auditor` / explicit
+     dual-model workflow dispatch, or `status:pick` where the repo routes review
+     issues through the picker). *(Never apply `needs:auditor` before `draft`
+     completes, because `needs:auditor` fires immediately on label without
+     waiting for `blocked_by`.)*
+   - **Wave 4 (`polish`, blocked by Wave 3):** Apply `needs:human` so automated
+     orchestration parks cleanly for the interactive manual closeout session.
 
 ## Charter Quality Gate (Stop Conditions)
 
@@ -84,5 +99,6 @@ Pause and ask the operator before releasing child issues if:
       measurement protocol (if empirical), and section outline.
 - [ ] All child issues created, linked via `sub_issues`, and dependency-ordered
       via `dependencies/blocked_by`.
-- [ ] Only the unblocked `research-*` wave carries active dispatch labels;
-      `polish` is marked `needs:human`.
+- [ ] Dispatch labels match each wave's wake mechanism (`needs:auditor` /
+      `status:pick` on Wave 1, `status:pick` queued on `draft`, Wave 3 left
+      unlabeled for `draft`'s explicit SHA handoff, `needs:human` on `polish`).

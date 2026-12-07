@@ -111,6 +111,18 @@ class PaperLintTest(unittest.TestCase):
             (root / "main.tex").write_text("TODO add benchmark table.\n", encoding="utf-8")
             self.assertEqual(self.mod.main(["--paper-dir", str(root)]), 1)
 
+    def test_missing_explicit_log_or_jargon_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "main.tex").write_text("Clean prose.\n", encoding="utf-8")
+            missing_log = root / "nonexistent.log"
+            missing_jargon = root / "nonexistent-jargon.txt"
+
+            self.assertEqual(self.mod.main(["--paper-dir", str(root), "--log", str(missing_log)]), 2)
+            self.assertEqual(self.mod.main(["--paper-dir", str(root), "--jargon-file", str(missing_jargon)]), 2)
+            with self.assertRaises(FileNotFoundError):
+                self.mod.lint_paper(root, log_path=missing_log)
+
 
 if __name__ == "__main__":
     unittest.main()

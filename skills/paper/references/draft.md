@@ -61,17 +61,30 @@ following must pass and be recorded in the PR body:
    abstract, tables, and captions matches the raw receipt / evidence report
    exactly (and check that units `GB` vs. `GiB` are consistent).
 
-## PR Handoff Format
+## PR Handoff & Explicit Draft-Issue Closeout
 
-Open a **draft PR** (or non-draft PR labeled for review, per repo convention)
-linking `Part of #<epic>` and `Refs #<draft-issue>` with:
+Opening a PR with `Refs #<draft-issue>` does **not** close `#<draft-issue>`,
+which would leave the downstream `review-*` children permanently blocked until
+merge. Complete the handoff in three explicit steps once the mechanical gate is
+green:
 
-- Pinned source SHA & toolchain version.
-- Executed verification summary (`build`, `paper-lint.py`, public hygiene,
-  page count).
-- Explicit list of any remaining `Evidence Gaps` or `Open Decisions`.
-- Ready-to-run cold-read handoff pointing `review-technical` (Lens A) and
-  `review-community` (Lens B) at the frozen PR head SHA.
+1. **Open the frozen manuscript PR** (draft or review-ready per repo policy)
+   linking `Part of #<epic>` and `Refs #<draft-issue>` (never `Fixes`, since
+   the manuscript PR stays open through `review-*` and `polish`), containing:
+   - Pinned source SHA & toolchain version.
+   - Executed verification summary (`build`, `paper-lint.py`, public hygiene,
+     page count).
+   - Explicit list of any remaining `Evidence Gaps` or `Open Decisions`.
+2. **Close `#<draft-issue>` without merging the PR:** Post a terse handoff
+   comment on `#<draft-issue>` recording the manuscript PR URL, exact frozen
+   `head` SHA, and executed verification results, then close `#<draft-issue>`
+   (`gh issue close #<draft-issue> --reason completed`) so the `blocked_by`
+   edges on both `review-*` issues clear immediately.
+3. **Dispatch Wave 3 (`review-technical` and `review-community`):** Comment the
+   manuscript PR URL and frozen `head` SHA onto both review child issues and
+   trigger them on two distinct `t0` model routes (applying `needs:auditor`,
+   triggering the repo's review workflow dispatch, or applying `status:pick`
+   per the charter's Wave 3 dispatch rule).
 
 ## Done When
 
@@ -80,4 +93,6 @@ linking `Part of #<epic>` and `Refs #<draft-issue>` with:
 - [ ] Every claim, number, and citation traces to `research-*` evidence reports.
 - [ ] Full verified build, `paper-lint.py`, and repo public-hygiene check pass
       with zero blocking mechanical errors.
-- [ ] PR opened at a frozen head SHA ready for dual `t0` cold-read reviews.
+- [ ] Manuscript PR opened with `Refs #<draft-issue>` at a frozen head SHA,
+      `#<draft-issue>` closed with handoff evidence, and both `review-*` child
+      issues updated with the PR URL + SHA and dispatched.

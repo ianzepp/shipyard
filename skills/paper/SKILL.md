@@ -49,19 +49,25 @@ research-codebase  research-examples   research-prior-art  research-baselines
                        [Manual]  polish       ──► Disposition, final voice, visual PDF check, archive, merge
 ```
 
-- **Parallel research:** Each `research-*` child issue runs read-only (compatible
-  with Shipyard's `needs:auditor` runner or parallel sub-agents) and posts its
-  structured Claim-to-Evidence report on the child issue before closing.
-- **Automatic unblocking:** Wiring GitHub `dependencies/blocked_by` from the
-  research children to the `draft` child lets Shipyard wake drafting as soon as
-  all evidence lands.
-- **Dual-model independence:** Dispatch `review-technical` and
-  `review-community` on **two different model families** against the same frozen
-  draft PR head SHA. Neither reviewer reads the other's report or drafting chat.
+- **Parallel research:** Each unblocked `research-*` child issue is dispatched
+  immediately (read-only slices via `needs:auditor`, or `status:pick` when
+  committing verified examples) and posts its structured Claim-to-Evidence
+  report before closing.
+- **Automatic unblocking (`draft`):** The `draft` child carries `status:pick`
+  with `dependencies/blocked_by` edges from every `research-*` child, so
+  `shipyard-status-pick.yml` wakes drafting automatically as soon as all
+  research issues close.
+- **Explicit draft closeout & dual-model review dispatch:** Once the frozen
+  draft PR passes the mechanical pre-review gate, `draft` records the PR URL
+  and head SHA on `#<draft-issue>`, **closes `#<draft-issue>`** (keeping the
+  manuscript PR open with `Refs #<draft-issue>`), and dispatches
+  `review-technical` and `review-community` on **two different `t0` model
+  families** against that frozen SHA. Neither reviewer reads the other's report
+  or drafting chat.
 - **Reserved manual boundary:** Automated orchestration stops once both `t0`
-  reviews are posted and labels/assigns the epic or PR for human review
-  (`needs:human`). Final disposition, voice tuning, layout inspection, and merge
-  run interactively under `polish`.
+  reviews are posted; the `polish` child remains held with `needs:human` for
+  interactive disposition, voice tuning, visual PDF audit, review archival, and
+  merge.
 
 ## Universal Invariants (Every Subdomain)
 

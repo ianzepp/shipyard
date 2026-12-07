@@ -402,9 +402,13 @@ def lint_paper(
         findings.extend(check_bib_file(bib, rel))
 
     resolved_log = log_path
-    if resolved_log is None and (paper_dir / "main.log").is_file():
+    if resolved_log is not None:
+        if not resolved_log.is_file():
+            raise FileNotFoundError(f"build log not found: {resolved_log}")
+    elif (paper_dir / "main.log").is_file():
         resolved_log = paper_dir / "main.log"
-    if resolved_log is not None and resolved_log.is_file():
+
+    if resolved_log is not None:
         try:
             rel_log = str(resolved_log.resolve().relative_to(paper_dir.resolve()))
         except ValueError:
@@ -417,8 +421,8 @@ def lint_paper(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--paper-dir", type=Path, required=True, help="Path to paper directory containing *.tex / *.bib")
-    parser.add_argument("--log", type=Path, default=None, help="Optional LaTeX build log path to audit")
-    parser.add_argument("--jargon-file", type=Path, default=None, help="Optional newline-separated list of blocked insider terms")
+    parser.add_argument("--log", type=Path, default=None, help="Optional LaTeX build log path to audit (fails if missing/unreadable)")
+    parser.add_argument("--jargon-file", type=Path, default=None, help="Optional newline-separated list of blocked insider terms (fails if missing/unreadable)")
     parser.add_argument("--max-paragraph-words", type=int, default=250, help="Word threshold for mega-paragraph warnings (default: 250)")
     parser.add_argument("--strict", action="store_true", help="Exit nonzero on warnings as well as errors")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON output")
@@ -429,12 +433,24 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: paper directory not found: {paper_dir}", file=sys.stderr)
         return 2
 
-    findings = lint_paper(
-        paper_dir,
-        log_path=args.log,
-        jargon_file=args.jargon_file,
-        max_paragraph_words=args.max_paragraph_words,
-    )
+    if args.jargon_file is not None and not args.jargon_file.is_file():
+        print(f"error: jargon file not found: {args.jargon_file}", file=sys.stderr)
+        return 2
+
+    if args.log is not None and not args.log.is_file():
+        print(f"error: build log not found: {args.log}", file=sys.stderr)
+        return 2
+
+    try:
+        findings = lint_paper(
+            paper_dir,
+            log_path=args.log,
+            jargon_file=args.jargon_file,
+            max_paragraph_words=args.max_paragraph_words,
+        )
+    except OSError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     errors = [f for f in findings if f.severity == "error"]
     warnings = [f for f in findings if f.severity == "warning"]
 
