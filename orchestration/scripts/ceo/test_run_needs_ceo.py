@@ -94,6 +94,28 @@ def _base_state(by_num: dict[int, dict], **overrides) -> dict:
     return state
 
 
+class ConfiguredTriggerTests(unittest.TestCase):
+    def test_trigger_routing_not_protected_by_repo_skip_labels(self):
+        with tempfile.TemporaryDirectory() as td:
+            config = Path(td) / 'config.toml'
+            config.write_text('[repo]\nskip_labels = ["needs:cto", "needs:judge", "custom-protected"]\n')
+            with mock.patch.dict(os.environ, {'SHIPYARD_CONFIG': str(config), 'SHIPYARD_ORG_CONFIG_DIR': td}):
+                configured_ceo = _load_ceo()
+            state = _base_state({1: _issue(1, []), 2: _issue(2, []), 3: _issue(3, [])})
+            plan = {'label_ops': [
+                {'issue': 1, 'add': ['needs:cto']},
+                {'issue': 2, 'add': ['needs:judge']},
+                {'issue': 3, 'add': ['custom-protected']},
+            ]}
+            with mock.patch.object(configured_ceo, 'ISSUE', 100), \
+                 mock.patch.object(configured_ceo, 'add_labels') as add:
+                executed, rejected = configured_ceo.execute_plan(plan, state, dry_run=False)
+            self.assertEqual(len(executed), 2)
+            self.assertEqual(len(rejected), 1)
+            self.assertIn('cannot add protected CEO labels', rejected[0])
+            self.assertEqual([call.args[1] for call in add.call_args_list], [['needs:cto'], ['needs:judge']])
+
+
 class DoneParentPingPongTests(unittest.TestCase):
     def test_already_audited_ready_parent_excluded_from_done_parents(self):
         audited = _issue(3471, ["status:ready"], sub_total=2, sub_done=2)
