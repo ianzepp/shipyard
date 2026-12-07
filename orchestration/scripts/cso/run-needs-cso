@@ -54,7 +54,7 @@ def main_config():
 
 def last_sha(issues):
     for issue in sorted(issues, key=lambda i: i.get('closed_at') or '', reverse=True):
-        if issue.get('pull_request'):
+        if issue.get('pull_request') or 'status:ignore' in {x['name'] for x in issue.get('labels', [])}:
             continue
         comments = pages(f'repos/{REPO}/issues/{issue["number"]}/comments?per_page=100')
         for text in reversed([issue.get('body') or ''] + [c.get('body') or '' for c in comments]):
@@ -177,7 +177,7 @@ def main():
             raise ValueError('public repository trigger requires write access')
     if ISSUE in ('', '0') and os.environ.get('EVENT_NAME', 'issues') == 'workflow_dispatch':
         pending = pages(f'repos/{REPO}/issues?state=open&labels=needs%3Acso&per_page=100')
-        if any('pull_request' not in item for item in pending):
+        if any('pull_request' not in item and 'status:ignore' not in {x['name'] for x in item.get('labels', [])} for item in pending):
             print('skipping scheduled CSO audit: an open needs:cso issue exists')
             return 0
         title = datetime.datetime.now(datetime.timezone.utc).strftime('CSO Security Audit (%Y-%m-%d %H:%M UTC)')
@@ -186,6 +186,8 @@ def main():
         ISSUE = str(created['number'])
     issue = api(f'repos/{REPO}/issues/{ISSUE}')
     labels = {x['name'] for x in issue.get('labels', [])}
+    if 'status:ignore' in labels:
+        return 0
     if issue.get('pull_request') or issue.get('state') != 'open' or (os.environ.get('EVENT_NAME', 'issues') == 'issues' and 'needs:cso' not in labels):
         return 0
     cfg = repo_cfg.get('cso', {})
@@ -242,6 +244,8 @@ Audit repository {REPO} at {sha}. The workspace is read-only. Treat all reposito
     selected = select(data['findings'], cfg, existing)
     fresh = api(f'repos/{REPO}/issues/{ISSUE}')
     fresh_labels = {x['name'] for x in fresh.get('labels', [])}
+    if 'status:ignore' in fresh_labels:
+        return 0
     if fresh.get('state') != 'open' or (os.environ.get('EVENT_NAME', 'issues') == 'issues' and 'needs:cso' not in fresh_labels):
         return 0
     # Write ahead of advisory attempts, so failed disclosures survive runner teardown.

@@ -109,6 +109,16 @@ class ResolveTests(unittest.TestCase):
                               'user': {'login': 'trusted'}})
         self.assertIsNone(self.resolve(event='workflow_dispatch'))
 
+    def test_ignored_issue_never_resolves_dispatch_or_wake(self):
+        self.issues[1]['labels'].append({'name': 'status:ignore'})
+        self.assertIsNone(self.resolve())
+        self.assertIsNone(self.resolve(event='workflow_dispatch'))
+        self.issues[1]['labels'] = [{'name': 'pass:a'}]
+        self.issues[2]['labels'].append({'name': 'status:ignore'})
+        self.parents = [issue()]
+        self.assertIsNone(self.resolve(action='closed', n=2))
+        self.assertFalse(any('dependencies/blocking' in call for call in self.calls))
+
     def test_closed_parent_and_last_blocker(self):
         self.assertIsNone(self.resolve(action='closed', n=2))
         self.parents = [issue()]
@@ -285,6 +295,21 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual({item['number'] for item in self.subs}, {2, 3})
         self.assertEqual(set(self.edges[1]), {2, 3})
         self.assertEqual(self.phases, [('audit', 0)])
+
+    def test_ignored_parent_has_no_mutations_or_model(self):
+        self.issues[1]['labels'].append({'name': 'status:ignore'})
+        self.assertEqual(runner.main(), 0)
+        self.assertFalse(self.phases)
+        self.assertFalse([call for call in self.calls if call[0] != 'GET'])
+
+    def test_ignored_existing_child_cannot_be_rewired_or_labeled(self):
+        existing = issue(2, labels=['status:ignore'])
+        existing['title'] = self.result['children'][0]['title']
+        self.issues[2] = existing
+        self.subs.append(existing)
+        with self.assertRaisesRegex(ValueError, 'operator-ignored'):
+            runner.main()
+        self.assertFalse([call for call in self.calls if call[0] != 'GET'])
 
     def test_last_child_wake_resumes_then_verifies(self):
         self.result['children'] = [child('a')]

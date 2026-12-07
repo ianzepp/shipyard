@@ -188,7 +188,7 @@ def select_replacement_labels(orig_labels: list[str]) -> list[str]:
     workflow/dispatch labels so holding gates cannot be bypassed or cause a status-pick thrash loop.
     Concrete `agent:*` model pins are stripped while tier labels (`agent:t0`/`t1`/`t2`/`t3`) are kept.
     """
-    normalized = [HUMAN_LABEL if raw == "needs-human" else raw for raw in orig_labels]
+    normalized = [HUMAN_LABEL if raw == "needs-human" else raw for raw in orig_labels if raw != "status:ignore"]
     held = bool(HOLD_LABELS.intersection(normalized))
     kept: list[str] = []
     seen: set[str] = set()
@@ -490,6 +490,8 @@ def main() -> int:
 
     orig_label_names = [lb["name"] for lb in (iss.get("labels") or [])]
     labels = set(orig_label_names)
+    if "status:ignore" in labels:
+        return 0
     is_human_trigger = False
     if EVENT_NAME == "issues":
         if TRIGGER_LABEL == HUMAN_LABEL:
@@ -663,6 +665,8 @@ Dependencies:
         # Re-check issue state, PRs, sub-issues, comments, and graph right before mutating GitHub.
         fresh_iss = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
         fresh_labels = {lb["name"] for lb in (fresh_iss.get("labels") or [])}
+        if "status:ignore" in fresh_labels:
+            return 0
         if fresh_iss.get("state") != "open":
             print(f"skipping post-compact mutation on {REPO}#{ISSUE}: issue is now {fresh_iss.get('state')}")
             return 0
@@ -701,6 +705,10 @@ Dependencies:
         fresh_parent = fetch_parent(is_public)
         fresh_blocked_by = fetch_dependencies("blocked_by", is_public, required=True)
         fresh_blocking = fetch_dependencies("blocking", is_public, required=True)
+        related = ([fresh_parent] if fresh_parent else []) + fresh_blocked_by + fresh_blocking
+        if any("status:ignore" in {lb["name"] for lb in (item.get("labels") or [])} for item in related):
+            print(f"skipping compaction on {REPO}#{ISSUE}: an adjacent issue is operator-ignored")
+            return 0
 
         new_labels = select_replacement_labels([lb["name"] for lb in (fresh_iss.get("labels") or [])])
         new_body = compose_replacement_body(ISSUE, sha_main, RUN_URL, new_body_raw, fresh_rulings)

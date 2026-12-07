@@ -144,6 +144,9 @@ def has_open_pr() -> bool:
 
 
 def post_infra_failure(reason: str) -> int:
+    fresh = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
+    if "status:ignore" in {lb["name"] for lb in (fresh.get("labels") or [])}:
+        return 0
     print(f"::error title=Status Plan did not complete::{reason}", file=sys.stderr)
 
     def render(attempts: int) -> str:
@@ -196,6 +199,8 @@ def main() -> int:
         print(f"skipping {REPO}#{ISSUE}: issue is {iss.get('state')}")
         return 0
     existing = {lb["name"] for lb in (iss.get("labels") or [])}
+    if "status:ignore" in existing:
+        return 0
     if EVENT_NAME == "issues" and LABEL not in existing:
         print(f"skipping {REPO}#{ISSUE}: {LABEL} already cleared")
         return 0
@@ -318,6 +323,8 @@ Use only the sections that actually add new information (omit empty sections):
         # Re-verify issue state/label and fetch fresh body right before mutating so concurrent edits or cancels win.
         fresh_iss = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
         fresh_labels = {lb["name"] for lb in (fresh_iss.get("labels") or [])}
+        if "status:ignore" in fresh_labels:
+            return 0
         if fresh_iss.get("state") != "open":
             print(f"skipping post-plan mutation on {REPO}#{ISSUE}: issue is now {fresh_iss.get('state')}")
             return 0

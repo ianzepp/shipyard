@@ -114,6 +114,11 @@ class ReconcileTest(unittest.TestCase):
     def run_pr(self, public=True):
         runner.Reconciler('org/repo', {}, public).reconcile(copy.deepcopy(self.pr))
 
+    def test_ignored_linked_issue_has_no_writes(self):
+        self.issue['labels'].append({'name': 'status:ignore'})
+        self.run_pr()
+        self.assertFalse([(path, method) for path, method, _ in self.calls if method != 'GET'])
+
     def writes(self, suffix):
         return [(m, d) for p, m, d in self.calls if p.endswith(suffix) and m != 'GET']
 

@@ -144,7 +144,7 @@ def active_prs(prefixes):
 def active_claimed(issues_with_pr):
     count = 0
     for issue in pages(f"repos/{REPO}/issues?state=open&labels={quote(CLAIMED, safe='')}&per_page=100"):
-        if "pull_request" not in issue and issue.get("number") not in issues_with_pr:
+        if "status:ignore" not in labels(issue) and "pull_request" not in issue and issue.get("number") not in issues_with_pr:
             count += 1
     return count
 
@@ -162,7 +162,7 @@ def priority_rank(names, low_priority):
 
 
 def eligible(issue, names, *, public, issues_with_pr, skips, gate, ruled):
-    if "pull_request" in issue or issue.get("state") != "open":
+    if "status:ignore" in names or "pull_request" in issue or issue.get("state") != "open":
         return False
     if issue.get("assignees"):
         return False

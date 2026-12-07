@@ -258,6 +258,8 @@ def main() -> int:
         print(f"skip: {REPO}#{ISSUE} author is untrusted on public repo")
         return 0
     labels = {lb["name"] for lb in (iss.get("labels") or [])}
+    if "status:ignore" in labels:
+        return 0
     if EVENT_NAME == "issues" and LABEL not in labels:
         print(f"skip: {LABEL} no longer present on {REPO}#{ISSUE}")
         return 0
@@ -331,6 +333,8 @@ End on the final line with EXACTLY ONE machine-readable tag:
 
         fresh_iss = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
         fresh_labels = {lb["name"] for lb in (fresh_iss.get("labels") or [])}
+        if "status:ignore" in fresh_labels:
+            return 0
         if fresh_iss.get("state") != "open":
             print(f"skipping post-mentat mutation on {REPO}#{ISSUE}: issue is now {fresh_iss.get('state')}")
             return 0

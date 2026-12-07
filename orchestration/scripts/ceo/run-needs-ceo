@@ -348,14 +348,14 @@ def parse_checklist_issue_nums(body: str, self_num: int = 0) -> list[int]:
     return out
 
 
-def effective_sub_summary(it: dict, by_num: dict[int, dict] | None = None) -> dict[str, int]:
+def effective_sub_summary(it: dict, by_num: dict[int, dict] | None = None, ignored_nums: set[int] | None = None) -> dict[str, int]:
     """Return native sub_issues_summary when populated, else derive counts from Markdown checklist children."""
     subs = it.get("sub_issues_summary") or {}
     tot = int(subs.get("total") or 0)
     done = int(subs.get("completed") or 0)
     if tot > 0:
         return {"total": tot, "completed": done}
-    cnums = parse_checklist_issue_nums(it.get("body") or "", int(it.get("number") or 0))
+    cnums = [n for n in parse_checklist_issue_nums(it.get("body") or "", int(it.get("number") or 0)) if n not in (ignored_nums or set())]
     if not cnums or by_num is None:
         return {"total": 0, "completed": 0}
     open_cnt = sum(1 for c in cnums if c in by_num and by_num[c].get("state", "open") == "open")
@@ -398,6 +398,9 @@ def fetch_open_issues(is_public: bool) -> list[dict]:
             if it["number"] == ISSUE:
                 continue
             lbls = label_set(it)
+            if "status:ignore" in lbls:
+                issues.append(it)
+                continue
             if lbls & PROTECTED_LABELS:
                 continue
             if is_public and not is_trusted(it):
@@ -619,8 +622,9 @@ class GraphCache:
     from `fetch_open_issues()` to skip REST calls entirely for leaves and unblocked issues.
     """
 
-    def __init__(self, by_num: dict[int, dict], is_public: bool):
+    def __init__(self, by_num: dict[int, dict], is_public: bool, ignored_nums: set[int] | None = None):
         self.by_num = by_num
+        self.ignored_nums = ignored_nums or set()
         self.nodes: dict[int, dict] = dict(by_num)
         self.is_public = is_public
         self._lock = threading.Lock()
@@ -673,7 +677,7 @@ class GraphCache:
                 if not isinstance(data, list) or not data:
                     break
                 for s in data:
-                    if s.get("state") == "open" and self._is_same_repo(s) and (not self.is_public or is_trusted(s)):
+                    if s.get("state") == "open" and "status:ignore" not in label_set(s) and self._is_same_repo(s) and (not self.is_public or is_trusted(s)):
                         node = self._put_node(s)
                         if node["number"] not in seen_nums:
                             seen_nums.add(node["number"])
@@ -692,6 +696,44 @@ class GraphCache:
         with self._lock:
             self._subs[num] = out
         return out
+
+    def special_checklist_summary(self, root: dict) -> dict[str, int] | None:
+        numbers = parse_checklist_issue_nums(root.get("body") or "", root["number"])
+        completed = 0
+        total = 0
+        for num in numbers:
+            if num in self.ignored_nums:
+                continue
+            child = self.by_num.get(num)
+            if child is None:
+                try:
+                    child = gh_json("api", f"repos/{REPO}/issues/{num}", check=False)
+                except RuntimeError:
+                    return None
+                if not isinstance(child, dict):
+                    return None
+                if "status:ignore" in label_set(child):
+                    self.ignored_nums.add(num)
+                    continue
+            total += 1
+            completed += child.get("state") == "closed"
+        return {"total": total, "completed": completed}
+
+    def special_sub_summary(self, num: int) -> dict[str, int] | None:
+        """Count direct children without including operator-ignored issues."""
+        children = []
+        try:
+            for page in range(1, 11):
+                data = gh_json("api", f"repos/{REPO}/issues/{num}/sub_issues?per_page=100&page={page}", check=False)
+                if not isinstance(data, list):
+                    return None
+                children.extend(data)
+                if len(data) < 100:
+                    visible = [c for c in children if "status:ignore" not in label_set(c)]
+                    return {"total": len(visible), "completed": sum(c.get("state") == "closed" for c in visible)}
+        except RuntimeError:
+            return None
+        return None
 
     def get_closed_sub_issue_max_ts(self, num: int) -> float | None:
         """Return latest closed_at epoch timestamp across all closed sub-issues, or None (fail-closed).
@@ -749,7 +791,7 @@ class GraphCache:
         out: list[dict] = []
         if isinstance(data, list):
             for b in data:
-                if b.get("state") == "open" and self._is_same_repo(b) and (not self.is_public or is_trusted(b)):
+                if b.get("state") == "open" and "status:ignore" not in label_set(b) and self._is_same_repo(b) and (not self.is_public or is_trusted(b)):
                     out.append(self._put_node(b))
         with self._lock:
             self._blockers[num] = out
@@ -888,6 +930,8 @@ def classify_special_node(
     it: dict,
     busy_issues: set[int],
     by_num: dict[int, dict] | None = None,
+    ignored_nums: set[int] | None = None,
+    sub_summary: dict | None = None,
 ) -> str:
     """Classify an open issue in a `special` epic tree into a concise operational bucket."""
     n = it["number"]
@@ -907,7 +951,7 @@ def classify_special_node(
         return "stale_claimed"
     if it.get("assignees"):
         return "assigned_no_human"
-    subs = effective_sub_summary(it, by_num)
+    subs = sub_summary if sub_summary is not None else effective_sub_summary(it, by_num, ignored_nums)
     sub_tot = subs["total"]
     sub_done = subs["completed"]
     if sub_tot > 0 and sub_done < sub_tot:
@@ -952,6 +996,8 @@ def trace_special_epics(
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
         for root in roots_sorted:
             rnum = root["number"]
+            native_subs = (root.get("sub_issues_summary") or {}).get("total")
+            summary = (cache.special_sub_summary(rnum) if native_subs else cache.special_checklist_summary(root))
             visited: set[int] = {rnum}
             descendants: set[int] = set()
             sub_edges: dict[int, list[int]] = {}
@@ -965,8 +1011,8 @@ def trace_special_epics(
                 blk_futs = {n: ex.submit(cache.get_blockers, n) for n in frontier}
                 nxt: list[int] = []
                 for n in frontier:
-                    subs = sub_futs[n].result()
-                    blks = blk_futs[n].result()
+                    subs = [s for s in sub_futs[n].result() if "status:ignore" not in label_set(s)]
+                    blks = [b for b in blk_futs[n].result() if "status:ignore" not in label_set(b)]
                     sub_edges[n] = [s["number"] for s in subs]
                     blocker_edges[n] = [b["number"] for b in blks]
                     is_epic_branch = (n == rnum or n in descendants)
@@ -991,9 +1037,18 @@ def trace_special_epics(
             actionable_nums: list[int] = []
             for num in sorted(visited):
                 it = cache.nodes.get(num) or by_num.get(num)
-                if not it or it.get("state") != "open":
+                if not it or it.get("state") != "open" or "status:ignore" in label_set(it):
                     continue
-                cls = classify_special_node(it, busy_issues, by_num)
+                if num == rnum:
+                    child_summary = summary
+                elif (it.get("sub_issues_summary") or {}).get("total"):
+                    child_summary = cache.special_sub_summary(num)
+                else:
+                    child_summary = cache.special_checklist_summary(it)
+                if child_summary is None:
+                    cls = "other"
+                else:
+                    cls = classify_special_node(it, busy_issues, by_num, cache.ignored_nums, child_summary)
                 if cls in SPECIAL_ACTIONABLE_CLASSES:
                     actionable_nums.append(num)
                 node_entries.append({
@@ -1008,7 +1063,7 @@ def trace_special_epics(
             trees.append({
                 "epic": rnum,
                 "title": (root.get("title") or "")[:95],
-                "sub_issues_summary": effective_sub_summary(root, by_num),
+                "sub_issues_summary": summary or {"unavailable": True},
                 "nodes": node_entries,
                 "actionable_nums": actionable_nums,
                 "truncated": len(visited) >= MAX_SPECIAL_TREE_NODES or bool(frontier),
@@ -1274,7 +1329,9 @@ def post_authority_park(it: dict, is_public: bool) -> bool:
 def collect_repo_state(ceo_issue: dict, is_public: bool, flows: dict) -> dict:
     body = ceo_issue.get("body") or ""
     telemetry = parse_telemetry_json(body)
-    issues = fetch_open_issues(is_public)
+    all_issues = fetch_open_issues(is_public)
+    ignored_nums = {it["number"] for it in all_issues if "status:ignore" in label_set(it)}
+    issues = [it for it in all_issues if it["number"] not in ignored_nums]
     prs = fetch_open_prs()
     runs_info = fetch_active_runs()
     by_num = {it["number"]: it for it in issues}
@@ -1291,6 +1348,8 @@ def collect_repo_state(ceo_issue: dict, is_public: bool, flows: dict) -> dict:
             continue
         plbls = label_set(p)
         m_any = re.search(r"\bissue-(\d+)\b", head)
+        if m_any and int(m_any.group(1)) in ignored_nums:
+            continue
         if m_any:
             any_pr_issues.add(int(m_any.group(1)))
         m = re.match(r"^(?:" + "|".join(re.escape(p) for p in (*shipyard_config.managed_branch_prefixes(), "peer")) + r")/issue-(\d+)\b", head)
@@ -1446,7 +1505,7 @@ def collect_repo_state(ceo_issue: dict, is_public: bool, flows: dict) -> dict:
     unlabeled_leaf.sort(key=prio_key)
     done_parents.sort(key=prio_key)
 
-    graph_cache = GraphCache(by_num, is_public)
+    graph_cache = GraphCache(by_num, is_public, ignored_nums)
     post_authority_parked = []
     for it in issues:
         lbls = label_set(it)
@@ -1594,8 +1653,9 @@ def build_board_prompt(
         sub_tot = int(subs.get("total") or 0)
         sub_done = int(subs.get("completed") or 0)
         trunc = " (truncated)" if tree.get("truncated") else ""
+        sub_count = "direct sub-issue counts unavailable" if subs.get("unavailable") else f"{sub_done}/{sub_tot} direct sub-issues closed"
         special_lines.append(
-            f"### Epic #{tree['epic']} ({sub_done}/{sub_tot} direct sub-issues closed, "
+            f"### Epic #{tree['epic']} ({sub_count}, "
             f"{len(tree['actionable_nums'])} actionable){trunc}: {tree['title']}"
         )
         cls_order = {
@@ -1696,6 +1756,8 @@ def build_board_prompt(
     body_excerpt = (ceo_issue.get("body") or "")[:6000]
 
     return f"""You are the **CEO** for `{REPO}` (checked out read-only at `main` `{sha_main}`).
+Never add or remove `status:ignore`; it is operator-only, and issues carrying it are entirely hands-off.
+
 Your job is **proactive repo-wide process orchestration** — you NEVER write code or implement fixes yourself; instead, you **fix the process**: unblocking dependency chains, relabeling, unassigning non-human owners, posting concise coordination comments, promoting ready work, demoting human-blocked non-P0/P1 picks, re-triggering stalled workflows, closing verified duplicates/obsolete issues, reopening falsely closed dependencies when CTO/compaction evidence proves they never landed, wiring missing `blocked_by` edges, and resolving stuck managed PRs.
 
 # Bias Toward Process Action (Never Just Complain)
@@ -1901,10 +1963,13 @@ def execute_plan(plan: dict, state: dict, *, dry_run: bool = False) -> tuple[lis
         if num == ISSUE or num <= 0:
             return None
         it = by_num.get(num)
-        if it is None and not dry_run:
+        if not dry_run:
+            # The snapshot predates model execution; re-read before authorizing mutations.
             it = gh_json("api", f"repos/{REPO}/issues/{num}", check=False)
-            if isinstance(it, dict) and is_public and not is_trusted(it):
+            if not isinstance(it, dict) or (is_public and not is_trusted(it)):
                 return None
+            if num in by_num:
+                by_num[num] = it
         return it
 
     def check_caps_for_add(
@@ -2326,7 +2391,7 @@ def execute_plan(plan: dict, state: dict, *, dry_run: bool = False) -> tuple[lis
             blocker_err = ""
             for blk_num in dict.fromkeys(int(b) for b in (op.get("blocked_by") or [])):
                 bit = fetch_target(blk_num)
-                if not bit or not bit.get("id") or "pull_request" in bit:
+                if not bit or not bit.get("id") or "pull_request" in bit or (label_set(bit) & PROTECTED_LABELS):
                     blocker_err = f"blocker #{blk_num}: not found or untrusted"
                     break
                 if bit.get("state") != "open":
@@ -2406,6 +2471,12 @@ def execute_plan(plan: dict, state: dict, *, dry_run: bool = False) -> tuple[lis
             if pr_info.get("state") != "OPEN" or pr_info.get("isCrossRepository") or not head.startswith(tuple(prefix + "/" for prefix in shipyard_config.managed_branch_prefixes())) or "status:stuck" not in plbls:
                 rejected.append(f"{tag}: must be an open same-repo `status:stuck` managed PR")
                 continue
+            m_link = re.match(r"^(?:" + "|".join(re.escape(p) for p in shipyard_config.managed_branch_prefixes()) + r")/issue-(\d+)$", head)
+            if m_link:
+                linked = gh_json("api", f"repos/{REPO}/issues/{int(m_link.group(1))}", check=False)
+                if not isinstance(linked, dict) or "status:ignore" in label_set(linked):
+                    rejected.append(f"{tag}: linked issue unavailable or ignored")
+                    continue
             if act == "merge":
                 m_head = re.match(r"^(?:" + "|".join(re.escape(p) for p in shipyard_config.managed_branch_prefixes()) + r")/issue-(\d+)$", head)
                 linked_issue = None
@@ -2458,9 +2529,7 @@ def render_special_progress(
     """
     epic_num = tree["epic"]
     epic_it = by_num.get(epic_num) or (gcache.nodes.get(epic_num) if gcache else None) or {}
-    subs = effective_sub_summary(epic_it, by_num) if epic_it else (tree.get("sub_issues_summary") or {})
-    if subs.get("total", 0) == 0 and (tree.get("sub_issues_summary") or {}).get("total", 0) > 0:
-        subs = tree["sub_issues_summary"]
+    subs = tree.get("sub_issues_summary") or (effective_sub_summary(epic_it, by_num) if epic_it else {})
     sub_tot = int(subs.get("total") or 0)
     sub_done = int(subs.get("completed") or 0)
 
@@ -2477,9 +2546,9 @@ def render_special_progress(
     for nd in tree["nodes"]:
         num = nd["number"]
         it = by_num.get(num) or (gcache.nodes.get(num) if gcache else None)
-        if not it or it.get("state") != "open":
+        if not it or it.get("state") != "open" or "status:ignore" in label_set(it):
             continue
-        cls = classify_special_node(it, busy_issues, by_num)
+        cls = nd.get("cls") or classify_special_node(it, busy_issues, by_num, gcache.ignored_nums if gcache else None)
         if num == epic_num and cls == "parent_open":
             continue
         open_tracked += 1
@@ -2513,8 +2582,9 @@ def render_special_progress(
         else:
             buckets["other"].append(line)
 
+    sub_count = "direct sub-issue counts unavailable" if subs.get("unavailable") else f"{sub_done}/{sub_tot} direct sub-issues closed"
     canonical_lines = [
-        f"### Special Epic Progress ({sub_done}/{sub_tot} direct sub-issues closed · {open_tracked} open in tree)",
+        f"### Special Epic Progress ({sub_count} · {open_tracked} open in tree)",
         f"- **In flight:** `{len(buckets['in_flight'])}` | **Queued (`status:pick` P1):** `{len(buckets['queued'])}` "
         f"| **Actionable:** `{len(buckets['actionable'])}` | **Blocked:** `{len(buckets['blocked'])}` "
         f"| **Waiting on operator:** `{len(buckets['waiting_human'])}`",
@@ -2570,6 +2640,9 @@ def sync_special_progress_comments(state: dict, *, dry_run: bool = False) -> lis
             updated.append(f"#{epic_num}: dry-run hash:{state_hash}")
             continue
         try:
+            fresh = gh_json("api", f"repos/{REPO}/issues/{epic_num}", check=False)
+            if not isinstance(fresh, dict) or fresh.get("state") != "open" or "status:ignore" in label_set(fresh):
+                continue
             comments = gcache.get_comments(epic_num) if gcache is not None else (
                 gh_json("api", f"repos/{REPO}/issues/{epic_num}/comments?per_page=100", check=False) or []
             )
@@ -2610,12 +2683,11 @@ def finalize_issue(
     state_reason: str = "completed",
     existing_labels: set[str] | None = None,
 ) -> None:
+    fresh = gh_json("api", f"repos/{REPO}/issues/{ISSUE}", check=False)
+    if not isinstance(fresh, dict) or "status:ignore" in label_set(fresh):
+        return
+    existing = label_set(fresh)
     gh("api", f"repos/{REPO}/issues/{ISSUE}/comments", "-f", f"body={comment_body}")
-    if existing_labels is None:
-        fresh = gh_json("api", f"repos/{REPO}/issues/{ISSUE}", check=False) or {}
-        existing = label_set(fresh)
-    else:
-        existing = set(existing_labels)
     if REPORT_LABEL not in existing:
         try:
             add_labels(ISSUE, [REPORT_LABEL], existing)
@@ -2653,7 +2725,7 @@ def main() -> int:
     if scheduled:
         pages = gh_json("api", "--paginate", "--slurp",
                         f"repos/{REPO}/issues?state=open&labels=needs%3Aceo&per_page=100")
-        if any("pull_request" not in item for page in pages for item in page):
+        if any("pull_request" not in item and "status:ignore" not in label_set(item) for page in pages for item in page):
             print("skipping scheduled CEO cycle: an open needs:ceo issue exists")
             return 0
         body = "<!-- ceo-timer -->"
@@ -2677,6 +2749,8 @@ def main() -> int:
         print(f"skipping {REPO}#{ISSUE}: issue is {ceo_issue.get('state')}")
         return 0
     existing = label_set(ceo_issue)
+    if "status:ignore" in existing:
+        return 0
     if EVENT_NAME == "issues" and LABEL not in existing:
         print(f"skipping {REPO}#{ISSUE}: {LABEL} already cleared")
         return 0
@@ -2781,6 +2855,9 @@ def main() -> int:
                 err_msg = f"invalid structured output from pi-json: {exc}"
 
         if err_msg or plan is None:
+            fresh = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
+            if "status:ignore" in label_set(fresh):
+                return 0
             print(f"::error title=Needs CEO failed::{err_msg}", file=sys.stderr)
             if state["timer_triggered"]:
                 err_body = (
@@ -2797,6 +2874,8 @@ def main() -> int:
 
         fresh = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
         fresh_labels = label_set(fresh)
+        if "status:ignore" in fresh_labels:
+            return 0
         if fresh.get("state") != "open" or (EVENT_NAME == "issues" and LABEL not in fresh_labels):
             print(f"skipping post-ceo mutation on {REPO}#{ISSUE}: closed or label removed while running")
             return 0
