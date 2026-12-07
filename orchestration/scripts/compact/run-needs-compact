@@ -608,6 +608,8 @@ Issue #{ISSUE} has accumulated comments, partial landings, retries, rulings, or 
      - `### Done When` — crisp `- [ ]` checklist of **only** verifiable, in-lane code and test acceptance criteria (plus repo-supported post-merge hooks if configured). **Never** carry forward or invent `Done When` items requiring prohibited product builds, external-toolchain/equipped-CI execution receipts, artifact uploads, commenting/reporting to other issues, or `.github/workflows/*` edits (implementer agents have no GitHub credentials and the GitHub App token cannot push workflow files). If all legal code/test work is already landed on `main` and only an external receipt or human check remains, lead **Context note** with **`Recommended Disposition: Close as completed`** (or place any genuine human-only check under `### Open Human Decision`, never inside `### Done When`).
      - `### Open Human Decision` — include only if operator input is still required (state the exact remaining decision(s) with options & recommendation); omit this section if all decisions are already settled.
 
+     - **Code snippets for human readability:** Include a brief fenced code block (typically 3–12 lines) in `### Goal & Spec` or `### Open Human Decision` whenever a concrete syntax example, minimal repro, or before/after sketch makes the remaining problem easier for a human to parse (preserve accurate snippets from the original issue). Keep snippets tight—no whole-file dumps or filler; omit if prose alone is clearer.
+
 Be thorough, accurate, and concise. Never invent file paths, line numbers, or test results.
 {overlay_block}
 # Original Issue #{ISSUE}
