@@ -1,0 +1,116 @@
+"""Unit tests for skills/paper/scripts/paper-lint.py."""
+
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+
+def load_linter():
+    script_path = Path(__file__).resolve().parent.parent / "paper-lint.py"
+    spec = importlib.util.spec_from_file_location("paper_lint", script_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+class PaperLintTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.mod = load_linter()
+
+    def test_clean_paper_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "main.tex").write_text(
+                "\\documentclass{article}\n"
+                "\\begin{document}\n"
+                "Two clear choices shape the design:\n"
+                "\\begin{itemize}\n"
+                "  \\item First choice.\n"
+                "  \\item Second choice.\n"
+                "\\end{itemize}\n"
+                "\\end{document}\n",
+                encoding="utf-8",
+            )
+            (root / "refs.bib").write_text(
+                "@article{smith2024,\n"
+                "  author = {Ada Smith},\n"
+                "  title = {Fast {GPU} Kernels in Practice},\n"
+                "  journal = {PACMPL},\n"
+                "  year = {2024}\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            findings = self.mod.lint_paper(root)
+            self.assertEqual(findings, [])
+
+    def test_detects_list_count_placeholder_jargon_overclaim_and_megaparagraph(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            jargon = root / "jargon.txt"
+            jargon.write_text("# comment\nTensorHost\nLocalePack\n", encoding="utf-8")
+
+            long_para = " ".join(["word"] * 260)
+            (root / "section.tex").write_text(
+                "Three structural choices define the surface:\n"
+                "\\begin{itemize}\n"
+                "  \\item Choice one mentions TensorHost and zero ambiguity.\n"
+                "  \\item Choice two has TODO fill in numbers.\n"
+                "\\end{itemize}\n\n"
+                f"{long_para}\n",
+                encoding="utf-8",
+            )
+            findings = self.mod.lint_paper(root, jargon_file=jargon)
+            codes = {f.code for f in findings}
+            self.assertIn("TEX_LIST_COUNT_MISMATCH", codes)
+            self.assertIn("TEX_JARGON", codes)
+            self.assertIn("TEX_OVERCLAIM", codes)
+            self.assertIn("TEX_PLACEHOLDER", codes)
+            self.assertIn("TEX_MEGA_PARAGRAPH", codes)
+
+    def test_detects_log_and_bib_defects(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "main.tex").write_text("Clean text.\n", encoding="utf-8")
+            (root / "refs.bib").write_text(
+                "@inproceedings{doe2025,\n"
+                "  author = {Jane Doe},\n"
+                "  title = {Scaling GPU Compilers with LLVM},\n"
+                "  booktitle = {PACMPL},\n"
+                "  year = {2025}\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            log = root / "build.log"
+            log.write_text(
+                "Overfull \\hbox (12.3pt too wide) in paragraph at lines 10--12\n"
+                "Missing character: There is no ⇇ in font cmr10!\n"
+                "LaTeX Warning: Citation `missing2026' on page 2 undefined on input line 42.\n",
+                encoding="utf-8",
+            )
+            findings = self.mod.lint_paper(root, log_path=log)
+            codes = [f.code for f in findings]
+            self.assertIn("BIB_JOURNAL_AS_INPROCEEDINGS", codes)
+            self.assertIn("BIB_UNPROTECTED_ACRONYM", codes)
+            self.assertIn("LOG_OVERFULL_HBOX", codes)
+            self.assertIn("LOG_MISSING_GLYPH", codes)
+            self.assertIn("LOG_UNDEFINED_REF", codes)
+
+    def test_cli_exit_codes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "main.tex").write_text("This always faster claim needs nuance.\n", encoding="utf-8")
+            self.assertEqual(self.mod.main(["--paper-dir", str(root)]), 0)
+            self.assertEqual(self.mod.main(["--paper-dir", str(root), "--strict"]), 1)
+
+            (root / "main.tex").write_text("TODO add benchmark table.\n", encoding="utf-8")
+            self.assertEqual(self.mod.main(["--paper-dir", str(root)]), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

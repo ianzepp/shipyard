@@ -264,6 +264,7 @@ skill to have an agent walk through the setup.
 | [`red-green`](skills/red-green/SKILL.md) | Testability decomposition and two-wave unit coverage loops | Broad and incremental modes; ends at a clearance gate |
 | [`readme`](skills/readme/SKILL.md) | Modern GitHub `README.md` design and ground-truth repo sync | Standalone utility (great before releases or after milestones); includes `scripts/readme-audit.py` |
 | [`reporting`](skills/reporting/SKILL.md) | Grounded statistical reports, release broadsheets, and visual dossiers | Theme-agnostic JSON spec (`code_block`, `code_compare`, KPIs, shift tracks, receipts) + 6 visual themes (`audit-broadsheet`, `studio-dark`, `lab-notebook`, `field-notebook`, `whiteboard-marker`, `blueprint`); includes `scripts/render-report.py` for HTML/PNG/PDF |
+| [`paper`](skills/paper/SKILL.md) | Staged multi-agent technical research paper pipeline | Nine targeted subdomain references (`charter`, `research-{codebase,examples,prior-art,baselines}`, `draft`, `review-{technical,community}`, `polish`) wired via GitHub epics and tiered models (`t3` → `t2`/`t1` → dual `t0` → manual closeout); includes `scripts/paper-lint.py` |
 | [`onboard`](skills/onboard/SKILL.md) | GitHub App, runner, and repo onboarding for automated orchestration | Step-by-step runbook for `orchestration/bootstrap`, `.shipyard/config.toml`, repo/org secrets, and smoke tests |
 
 ### Release & Launch Media
