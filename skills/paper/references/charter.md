@@ -88,6 +88,16 @@ never an implementation-ready trigger label) containing:
    - **Wave 4 (`polish`, blocked by Wave 3):** Apply `needs:human` so automated
      orchestration parks cleanly for the interactive manual closeout session.
 
+## Local Sub-Agent Mode (Without GitHub Issue Dispatch)
+
+When running the pipeline locally with sub-agents (e.g., to conserve GitHub
+Actions or Shipyard runner quota during dry runs):
+- Write the charter sections above to an **external scratch file outside the
+  git worktree** (e.g., `/tmp/paper-<slug>/charter.md` or the coordinator's
+  scratch directory—never inside the repository checkout).
+- Replace GitHub child-issue dispatch with parallel local sub-agents writing
+  to `<scratch>/evidence/<subdomain>.md` and `<scratch>/reviews/<lens>.md`.
+
 ## Charter Quality Gate (Stop Conditions)
 
 Pause and ask the operator before releasing child issues if:

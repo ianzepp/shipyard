@@ -17,16 +17,23 @@ Reviewers test published listings on corner inputs first.
 
 1. **Idiomatic and minimal:** Showcase canonical language idioms without
    contrived casts or workarounds. Keep listings compact enough to fit cleanly
-   on one column/page without awkward line wraps (typically `≤ 78` chars/line).
+   on one column/page without awkward line wraps (`≤ 78` chars/line by default,
+   or stricter line-width / line-count caps when specified in the charter).
 2. **No misleading identifier reuse:** Never reuse a conventional type-parameter
    name (like `T`) for a numeric size or runtime variable in the same paper.
-3. **Every listing must execute verbatim:** Run the exact listing through the
-   pinned compiler/runtime (with warnings denied if supported) and record
-   **verbatim stdout/stderr**. Never hand-type expected output.
-4. **Mandatory adversarial edge-case matrix:** For every helper or algorithm
-   shown in a listing, run at least 3–4 corner probes (`0`, negative, empty
-   collection, all-negative values, `NaN`/infinity, boundary index, or parity
-   across locales/targets) and verify the contract holds on every one.
+3. **Every listing must execute verbatim across all claimed modes:** Run the
+   exact listing through the pinned compiler/runtime (with warnings denied if
+   supported) and record **verbatim stdout/stderr**. For self-contained or
+   multi-section files, also execute the test-harness / corpus-runner commands
+   (`test`, `corpus`, etc.) claimed in the charter. Never hand-type expected
+   output. Keep scratch probe files outside the git worktree (e.g., `/tmp`).
+4. **Mandatory dual edge-case matrices (runtime + compile-time reject):**
+   - *Runtime corner probes:* Test `0`, negative, empty collection/stdin,
+     all-negative values, `NaN`/infinity, boundary indices, and parity across
+     locales/targets.
+   - *Compile-time / fail-closed reject probes (for PL/front-end papers):* Test
+     invalid syntax, mainstream-language reflexes, and illegal slot uses with
+     minimal reproducers, recording the exact diagnostic code and phase.
 5. **Define every non-standard notation:** Record every shorthand, glyph,
    operator, or macro appearing in the listings so `draft` defines each one on
    first appearance.

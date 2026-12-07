@@ -123,6 +123,55 @@ class PaperLintTest(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 self.mod.lint_paper(root, log_path=missing_log)
 
+    def test_detects_accent_escape_listing_figure_mismatch_bib_sort_and_hyperref(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "main.tex").write_text(
+                "\\documentclass{article}\n"
+                "\\begin{document}\n"
+                "See Listing~\\ref{fig:ex1} and note \\code{\\\" } warns.\n"
+                "\\begin{figure}[h]\n"
+                "\\caption{Example}\n"
+                "\\label{fig:ex1}\n"
+                "\\end{figure}\n"
+                "\\end{document}\n",
+                encoding="utf-8",
+            )
+            (root / "refs.bib").write_text(
+                "@article{steele1999,\n"
+                "  author = {Guy L. Steele Jr.},\n"
+                "  title = {Growing a Language},\n"
+                "  journal = {Higher-Order and Symbolic Computation},\n"
+                "  year = {1999}\n"
+                "}\n"
+                "@misc{docs2026,\n"
+                "  title = {Living Reference},\n"
+                "  howpublished = {\\url{https://example.org/spec}}\n"
+                "}\n"
+                "@misc{dated2026,\n"
+                "  title = {Dated Reference},\n"
+                "  howpublished = {\\url{https://example.org/dated}},\n"
+                "  note = {Accessed 2026-12-07}\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            log = root / "build.log"
+            log.write_text(
+                "Package hyperref Warning: Token not allowed in a PDF string (Unicode):\n",
+                encoding="utf-8",
+            )
+            findings = self.mod.lint_paper(root, log_path=log)
+            codes = [f.code for f in findings]
+            self.assertIn("TEX_ACCENT_ESCAPE", codes)
+            self.assertIn("TEX_LISTING_FIGURE_MISMATCH", codes)
+            self.assertIn("BIB_JUNIOR_NAME_SORT", codes)
+            self.assertIn("BIB_UNDATED_URL", codes)
+            self.assertIn("LOG_HYPERREF_PDFSTRING", codes)
+            # Dated @misc must not trigger BIB_UNDATED_URL
+            undated = [f for f in findings if f.code == "BIB_UNDATED_URL"]
+            self.assertEqual(len(undated), 1)
+            self.assertIn("docs2026", undated[0].message)
+
 
 if __name__ == "__main__":
     unittest.main()

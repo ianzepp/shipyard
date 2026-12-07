@@ -24,6 +24,19 @@ Ledger** that `draft` can rely on without guessing.
 5. **Flag unverified gaps explicitly:** If a requested RQ cannot be proven from
    the repo or live binary, mark it `UNVERIFIED` with what is missing—never
    extrapolate.
+6. **Exhaustive over sampled (never sample a registry):** Whenever a paper
+   makes a universal or quantified claim ("zero reserved keywords", "only X and
+   Y fail", "all N glyphs/directives"), run a scripted **100% exhaustive
+   sweep** across the entire registry/table and across *every* syntactic slot
+   (binding declaration, value read, call position, type position, field
+   position)—never extrapolate from a hand-picked subset.
+7. **Verify exact minimal diagnostic triggers & sibling CLI entry points:** For
+   every error/warning code reported in a diagnostic table, run a minimal
+   live reproducer and confirm the exact code and CLI phase (`parse` vs.
+   `analysis` vs. `lower`). Probe sibling read-only commands (`debug`, `doc`,
+   `format --stdout`, `test`) when warnings are surfaced by drivers other than
+   `check`. Keep temporary probe files in `/tmp` and clean them up so worktrees
+   stay untouched.
 
 ## Procedure
 

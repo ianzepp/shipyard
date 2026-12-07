@@ -34,20 +34,31 @@ Chair and First-Time External Reader**.
      NVIDIA TF32) or visually collide with a prose math symbol?
    - Does any example reuse a conventional type-parameter name (`T`) for a
      numeric size?
-3. **Prior Art & Peer Accuracy:**
+3. **Prior Art & Citation Audit:**
    - Are neighboring systems (C, CUDA, Rust, Python, LLVM/Enzyme, ML frameworks,
-     historical precedents) described accurately and fairly?
-   - Are BibTeX titles properly brace-protected (`{GPU}`, `{Rust}`) and venues
-     accurately typed (`@article` vs. `@inproceedings`)?
+     historical precedents) described accurately and against *current* living
+     revisions (e.g., catching reversed style-guide rules)?
+   - Does every cited work actually support the *specific* technical claim
+     attached to it (not a neighboring book or wrong chapter)?
+   - Are BibTeX titles properly brace-protected (`{GPU}`, `{Rust}`), venues
+     accurately typed (`@article` vs. `@inproceedings`), author suffixes
+     properly inverted (`Steele, Jr., Guy L.`), and living URLs dated?
    - What obvious prior art will a conference reviewer immediately ask about?
-4. **Honesty, Scope, & Open-Core Transparency:**
+4. **Honesty, Charter Alignment, & Open-Core Transparency:**
+   - Check the manuscript explicitly against `charter.md` (every RQ answered,
+     every stated non-claim respected, page budget met).
    - Are open-core vs. prebuilt-binary splits, unshipped features, runtime
      limits (e.g., memory retention, single-threaded fallbacks), and domain
      simplifications disclosed plainly upfront rather than buried?
 5. **Public Boundary & Insider Jargon:**
    - Flag any leaked internal struct/enum names, crate names, private paths,
      workspace slang, or changelog-style narration ("now replaces deprecated X").
-6. **Prose Economy, Structure & Top 5 Objections:**
+6. **Compiled-PDF Visual Audit, Prose Economy & Top 5 Objections:**
+   - **Inspect the compiled PDF directly (`pdftotext -layout` / `pdfinfo`):**
+     check for corrupted LaTeX escapes/stray diacritics (e.g., `\"` inside
+     `\code`), `Listing N` vs. `Figure N` caption/reference mismatches,
+     misplaced floats splitting sections/lists, broken wraps, orphan final
+     pages, and mis-sorted bibliography entries.
    - Flag `>250`-word walls of prose, duplicated paragraphs, semicolon-stuffed
      tables, and buried thesis points.
    - Enumerate the **Top 5 Community Objections** the paper must preempt.
@@ -79,9 +90,11 @@ Chair and First-Time External Reader**.
 
 ## Done When
 
-- [ ] Entire manuscript, captions, tables, and bibliography audited from an
+- [ ] Entire manuscript, compiled PDF (`pdftotext -layout` / `pdfinfo`),
+      captions, tables, charter alignment, and bibliography audited from an
       external cold-read perspective.
-- [ ] Review posted as a `COMMENT` review (or structured comment on the review
-      issue/PR) with clear `Blocking` vs. `Editorial` separation.
+- [ ] Review posted as a `COMMENT` review on the review issue/PR (or written to
+      the external scratch review path in local mode) with clear `Blocking` vs.
+      `Editorial` separation.
 - [ ] No source or manuscript files were modified; once both Lens A and Lens B
-      reviews are posted, route the epic/PR to `needs:human` for manual `polish`.
+      reviews are posted, hand off to `needs:human` / manual `polish`.

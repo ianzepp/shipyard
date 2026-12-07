@@ -56,10 +56,14 @@ following must pass and be recorded in the PR body:
    `TODO`/`TBD` markers, BibTeX errors, jargon leaks) and audit every warning
    (bullet-count mismatches, mega-paragraphs, overclaim phrases).
 3. **Repo hygiene gate:** Run any repository public-hygiene checker (e.g.,
-   `./scripta/check-public-hygiene`).
+   `./scripta/check-public-hygiene`). Ensure no scratch evidence files,
+   charter notes, or local build logs sit inside the git worktree (store
+   scratch artifacts outside the repository checkout).
 4. **Claim-vs.-Receipt spot check:** Confirm every headline number in the
    abstract, tables, and captions matches the raw receipt / evidence report
-   exactly (and check that units `GB` vs. `GiB` are consistent).
+   exactly (and check that units `GB` vs. `GiB` are consistent). Also verify
+   every `Figure`/`Listing` caption label matches its prose reference (`Listing`
+   vs. `Figure`).
 
 ## PR Handoff & Explicit Draft-Issue Closeout
 
