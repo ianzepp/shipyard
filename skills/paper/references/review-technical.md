@@ -19,35 +19,56 @@ GPU Engineer & Artifact Evaluator**.
 
 ## Audit Checklist (Lens A)
 
-1. **Metric & Timing Comparability:**
+### Core Technical Audit (All Papers)
+1. **Code-vs.-Prose Fidelity & Inline Snippets:**
+   - Does every algorithm, token, table cell, and inline prose snippet match
+     what the live source code and compiler actually do (never assume only
+     `examples/*.fab` can drift—audit inline prose and diagnostic tables too)?
+   - Does every table cell match the committed receipt or live registry
+     verbatim?
+2. **Listing Soundness, Edge Cases & Build-Script Honesty:**
+   - Test or trace every published listing on corner inputs (`0`, negative,
+     empty, all-negative, `NaN`, bounds edges). Flag any legal input that
+     crashes or violates the documented contract.
+   - Audit the paper's build/verification script for loopholes (e.g., stripping
+     leading whitespace while claiming "verbatim" round-trip fidelity, or
+     skipping output assertions).
+3. **Buried Strengths & Missing Evidence:**
+   - Call out genuine technical achievements that the draft undersold or buried.
+   - Rank missing follow-up experiments or proofs by **Impact ÷ Effort**.
+
+### Track A — Empirical / Benchmark Papers *(skip if N/A per Charter)*
+4. **Metric & Timing Comparability:**
    - Do compared timings measure the exact same execution scope (syncs, peer
      transfers, compile/startup, mean vs. straggler max across devices)?
    - Are there physically impossible rows (e.g., `end_to_end < kernel_only`) or
      unexplained variance?
-2. **Baseline Fairness & Harness Audit:**
+5. **Baseline Fairness & Harness Audit:**
    - Do external baselines use idiomatic setup, fair compiler flags, and zero
      self-inflicted memory bloat (dead retained setup tensors, redundant
      clones)?
    - Are key hardware tiers or baselines omitted where the compared system wins?
-3. **Mathematical & Analytical Verification:**
+6. **Mathematical & Analytical Verification:**
    - Re-derive FLOP/instruction/byte counts, roofline ceilings, speedups, and
      geomeans from actual code and receipts.
    - Check unit consistency (`GB` vs. `GiB`, `ms` vs. `µs`, `tok/s` vs.
      `pass/s`).
-4. **Code-vs.-Prose Fidelity:**
-   - Does every algorithm description match what the source code actually does
-     (e.g., interpolation order, materialized intermediates vs. register-only
-     claims, intrinsic calls vs. pattern-matched lowering)?
-   - Does every table cell match the committed receipt verbatim?
-5. **Listing Soundness & Edge Cases:**
-   - Test or trace every published code listing on corner inputs (`0`, negative,
-     empty, all-negative, `NaN`, bounds edge). Flag any legal input that
-     crashes or violates the documented contract.
-   - Check that build verification scripts actually assert what the paper claims
-     is "verified."
-6. **Buried Strengths & Missing Evidence:**
-   - Call out genuine technical achievements that the draft undersold or buried.
-   - Rank missing follow-up experiments by **Impact ÷ Effort**.
+
+### Track B — PL / Language-Design & Compiler Front-End Papers
+7. **Exhaustive Registry Censuses Against Universal Claims:**
+   - Whenever the paper makes a universal or quantified claim ("zero reserved
+     keywords", "every glyph in Table 1 appears in examples", "only X and Y
+     fail"), run a scripted **100% exhaustive sweep** over the entire keyword,
+     operator, or locale registry across *every* syntactic slot (declaration,
+     value read, call, type, field)—never trust a partial sample.
+8. **Symmetric Boundary Probing (Positive & Negative):**
+   - Test not only claimed restrictions (e.g., same-line guards) but *unlisted*
+     continuations (e.g., `(`, `[`, `.`, binary operators across newlines) for
+     silent cross-line capture or unintended parses.
+9. **Diagnostic-Table Minimal Reproducers:**
+   - Execute the exact snippet shown in every diagnostic table row and confirm
+     it triggers the claimed error code and CLI phase (`parse` vs. `analysis`
+     vs. `lower`) without cascading or requiring extra syntax.
 
 ## Required Output Format
 
@@ -82,8 +103,10 @@ GPU Engineer & Artifact Evaluator**.
 
 ## Done When
 
-- [ ] Every section, table, listing, baseline, and receipt in the frozen PR has
-      been audited against live code/data.
-- [ ] Review posted as a `COMMENT` review (or structured comment on the review
-      issue/PR) with explicit `Blocking` / `High-Impact` / `Polish` severity.
+- [ ] Every section, table, inline snippet, listing, baseline/registry claim,
+      and build script in the frozen manuscript has been audited against live
+      code/data.
+- [ ] Review posted as a `COMMENT` review on the review issue/PR (or written to
+      the external scratch review path in local mode) with explicit `Blocking` /
+      `High-Impact` / `Polish` severity.
 - [ ] No source or manuscript files were modified.

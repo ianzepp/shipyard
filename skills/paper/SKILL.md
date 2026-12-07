@@ -74,6 +74,18 @@ research-codebase  research-examples   research-prior-art  research-baselines
   the `polish` child (`needs:human`) anchors the interactive closeout session
   for disposition, voice tuning, visual PDF audit, review archival, and merge.
 
+## Execution Modes (GitHub Orchestration vs. Local Sub-Agents)
+
+| Mode | When | State & Scratch Location |
+| --- | --- | --- |
+| **GitHub orchestration** | Running via Shipyard epics and automated workflows | Epic + child issues (`sub_issues` + `blocked_by`), PR comments |
+| **Local sub-agent run** | Conserving CI/subscription budget, offline drafts, or validating a new paper locally | **External scratch directory outside the git worktree** (e.g., `/tmp/paper-<slug>/` or agent scratch dir) holding `charter.md`, `evidence/*.md`, and `reviews/*.md` |
+
+> **Scratch hygiene rule:** Never place scratch charters, evidence ledgers, or
+> un-scrubbed reviews inside the target repository worktree—public-hygiene
+> scanners inspect untracked files and will fail on local paths or private
+> references inside scratch notes.
+
 ## Universal Invariants (Every Subdomain)
 
 1. **Repo and receipts are ground truth:** Never cite behavior, metrics, or
@@ -108,10 +120,13 @@ python3 <skill-dir>/scripts/paper-lint.py --paper-dir <path/to/paper> [--log <bu
 ```
 
 Checks LaTeX/log hazards (`Overfull \hbox`, `Missing character`, undefined
-citations/refs), prose defects (claimed bullet counts vs. actual items,
-`>250`-word walls of prose, `TODO`/`TBD`/`FIXME` markers, unhedged overclaim
-phrases, configurable insider-jargon terms), and BibTeX hygiene (unprotected
-acronyms in titles, journal venues misclassified as `@inproceedings`).
+citations/refs, `hyperref` PDF-string warnings), prose defects (LaTeX accent
+escapes inside `\code`/`\texttt`, `Listing~\ref` pointing to `\begin{figure}`,
+claimed bullet counts vs. actual items, `>250`-word walls of prose,
+`TODO`/`TBD`/`FIXME` markers, unhedged overclaim phrases, configurable
+insider-jargon terms), and BibTeX hygiene (unprotected acronyms in titles,
+journal venues misclassified as `@inproceedings`, un-inverted `Jr.`/`Sr.`
+author names, undated `@misc` URLs).
 
 ## Directing Sub-Agents
 

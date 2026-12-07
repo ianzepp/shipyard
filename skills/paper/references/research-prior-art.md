@@ -17,9 +17,13 @@ as `@inproceedings`.
 
 ## Hard Rules
 
-1. **Primary sources only:** Verify every claim about an external language,
-   compiler, runtime, standard, or paper against its actual specification,
-   paper abstract/text, or official documentation—never from memory.
+1. **Primary sources and current revisions only:** Verify every claim about an
+   external language, compiler, runtime, standard, style guide, or paper
+   against its actual specification, paper text, or current official
+   documentation—never from memory. Check whether living guidelines (such as
+   style guides or evolving language specs) reversed an older rule before
+   citing them in the present tense, and verify that each cited source actually
+   supports the *specific* technical claim attached to it.
 2. **Never strawman a peer:** State each neighboring system's real design goal,
    strengths, and trade-offs accurately. If a peer solves part of the problem
    well, say so plainly.
@@ -29,11 +33,16 @@ as `@inproceedings`.
 4. **BibTeX hygiene:**
    - Protect case-sensitive acronyms and proper nouns in titles with braces
      (`{GPU}`, `{LLVM}`, `{IEEE}`, `{CUDA}`, `{Rust}`).
-   - Use `@article` + `journal` for journal venues (`PACMPL`, `ACM Trans.
-     Graph.`, `TOPLAS`, `IEEE Micro`, etc.) and `@inproceedings` + `booktitle`
-     only for conference proceedings.
-   - Verify exact author names, years, titles, and DOIs/URLs; never fabricate a
-     citation key or venue.
+   - Use accurate entry types: `@article` + `journal` for journal venues
+     (`PACMPL`, `ACM Trans. Graph.`, `TOPLAS`, `IEEE Micro`, etc.),
+     `@inproceedings` + `booktitle` for conference proceedings, `@book` for
+     books, `@techreport` / `@manual` for dated specifications/standards, and
+     `@misc` for living web docs (always include an access date such as
+     `note = {Accessed YYYY-MM-DD}` and keep one URL per entry).
+   - Format author name suffixes so BibTeX sorts by surname, not suffix
+     (`Steele, Jr., Guy L.` rather than `Guy L. Steele Jr.`).
+   - Verify exact author names, years, issue numbers, titles, and DOIs/URLs;
+     never fabricate a citation key or venue.
 
 ## Procedure
 

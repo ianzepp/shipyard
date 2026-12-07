@@ -93,11 +93,41 @@ def load_jargon_patterns(path: Path) -> list[tuple[str, re.Pattern[str]]]:
     return patterns
 
 
+def find_code_accent_escapes(line: str) -> list[str]:
+    """Return LaTeX accent escapes (e.g. `\\\"`, `\\'`, `\\~`) appearing inside \\code{...} or \\texttt{...}."""
+    matches: list[str] = []
+    macro_re = re.compile(r"\\(?:code|texttt)\{")
+    accent_re = re.compile(r'(?<!\\)\\(["\'`~^])')
+    pos = 0
+    while True:
+        m = macro_re.search(line, pos)
+        if not m:
+            break
+        depth = 1
+        idx = m.end()
+        while idx < len(line) and depth > 0:
+            ch = line[idx]
+            if ch == "\\" and idx + 1 < len(line) and line[idx + 1] in "{}":
+                idx += 2
+                continue
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+            idx += 1
+        body = line[m.end() : idx - 1] if depth == 0 else line[m.end() :]
+        for am in accent_re.finditer(body):
+            matches.append("\\" + am.group(1))
+        pos = idx
+    return matches
+
+
 def check_tex_file(
     tex_path: Path,
     rel_path: str,
     jargon_patterns: list[tuple[str, re.Pattern[str]]],
     max_paragraph_words: int = 250,
+    figure_labels: set[str] | None = None,
 ) -> list[Finding]:
     findings: list[Finding] = []
     lines = tex_path.read_text(encoding="utf-8").splitlines()
@@ -131,6 +161,7 @@ def check_tex_file(
 
     begin_re = re.compile(r"\\begin\{([^}]+)\}")
     end_re = re.compile(r"\\end\{([^}]+)\}")
+    listing_ref_re = re.compile(r"\bListing(?:~|\s+)\\ref\{([^}]+)\}")
     claim_re = re.compile(
         r"\b(two|three|four|five|six|seven|eight|[2-8])\s+"
         r"(?:[a-z-]+\s+){0,3}"
@@ -154,7 +185,7 @@ def check_tex_file(
 
         body_active = in_document or not has_begin_document
 
-        # Check placeholders (TODO/TBD/FIXME/XXX) in body text
+        # Check placeholders (TODO/TBD/FIXME/XXX), accent escapes, ref mismatches, jargon, and overclaims
         if body_active and stripped:
             m_todo = re.search(r"\b(TODO|TBD|FIXME|XXX)\b", stripped)
             if m_todo:
@@ -167,6 +198,31 @@ def check_tex_file(
                         message=f"Unresolved placeholder `{m_todo.group(1)}` in manuscript text.",
                     )
                 )
+
+            for esc in find_code_accent_escapes(stripped):
+                findings.append(
+                    Finding(
+                        severity="error",
+                        code="TEX_ACCENT_ESCAPE",
+                        path=rel_path,
+                        line=lineno,
+                        message=f"LaTeX accent escape `{esc}` inside \\code/\\texttt renders as a diacritic; use \\textbackslash followed by the literal character.",
+                    )
+                )
+
+            if figure_labels:
+                for m_ref in listing_ref_re.finditer(stripped):
+                    lbl = m_ref.group(1)
+                    if lbl in figure_labels:
+                        findings.append(
+                            Finding(
+                                severity="error",
+                                code="TEX_LISTING_FIGURE_MISMATCH",
+                                path=rel_path,
+                                line=lineno,
+                                message=f"Prose writes `Listing~\\ref{{{lbl}}}` but `\\label{{{lbl}}}` belongs to a `figure` environment (renders as Figure, not Listing).",
+                            )
+                        )
 
             # Check custom insider-jargon blocklist
             for term, pat in jargon_patterns:
@@ -301,7 +357,39 @@ def check_log_file(log_path: Path, rel_path: str) -> list[Finding]:
                     message=line.strip(),
                 )
             )
+        elif "Package hyperref Warning: Token not allowed in a PDF string" in line:
+            findings.append(
+                Finding(
+                    severity="warning",
+                    code="LOG_HYPERREF_PDFSTRING",
+                    path=rel_path,
+                    line=lineno,
+                    message=line.strip(),
+                )
+            )
     return findings
+
+
+def collect_figure_labels(tex_files: list[Path]) -> set[str]:
+    """Collect \\label{...} names declared inside \\begin{figure} / \\begin{figure*} environments."""
+    labels: set[str] = set()
+    begin_re = re.compile(r"\\begin\{([^}]+)\}")
+    end_re = re.compile(r"\\end\{([^}]+)\}")
+    label_re = re.compile(r"\\label\{([^}]+)\}")
+    for tex in tex_files:
+        in_figure = 0
+        for raw_line in tex.read_text(encoding="utf-8").splitlines():
+            stripped = strip_tex_comment(raw_line)
+            for env in begin_re.findall(stripped):
+                if env in ("figure", "figure*"):
+                    in_figure += 1
+            if in_figure > 0:
+                for lbl in label_re.findall(stripped):
+                    labels.add(lbl)
+            for env in end_re.findall(stripped):
+                if env in ("figure", "figure*") and in_figure > 0:
+                    in_figure -= 1
+    return labels
 
 
 def is_braced_in_title(title_body: str, start: int, end: int) -> bool:
@@ -324,17 +412,35 @@ def check_bib_file(bib_path: Path, rel_path: str) -> list[Finding]:
     current_type = ""
     current_key = ""
     entry_line = 0
+    entry_has_url = False
+    entry_has_access_date = False
 
     entry_re = re.compile(r"^\s*@([a-zA-Z]+)\s*\{\s*([^,\s]+)")
     field_re = re.compile(r"^\s*([a-zA-Z]+)\s*=\s*(.+?)\s*,?\s*$")
     acronym_re = re.compile(r"\b(" + "|".join(re.escape(a) for a in ACRONYMS_TO_PROTECT) + r")\b")
+    junior_re = re.compile(r"\b(?:Jr\.?|Sr\.?|III|II)\b")
+
+    def flush_entry() -> None:
+        if current_type == "misc" and entry_has_url and not entry_has_access_date:
+            findings.append(
+                Finding(
+                    severity="warning",
+                    code="BIB_UNDATED_URL",
+                    path=rel_path,
+                    line=entry_line,
+                    message=f"Entry `{current_key}` is an @misc URL without an access date (`urldate` or `note = {{Accessed YYYY-MM-DD}}`).",
+                )
+            )
 
     for lineno, line in enumerate(lines, 1):
         m_entry = entry_re.match(line)
         if m_entry:
+            flush_entry()
             current_type = m_entry.group(1).lower()
             current_key = m_entry.group(2)
             entry_line = lineno
+            entry_has_url = False
+            entry_has_access_date = False
             continue
 
         m_field = field_re.match(line)
@@ -360,6 +466,28 @@ def check_bib_file(bib_path: Path, rel_path: str) -> list[Finding]:
                     )
                 )
 
+        if field_name == "author":
+            for author_part in re.split(r"\s+and\s+", val):
+                # BibTeX requires `Last, Jr., First` (2 commas); `First Last Jr.` sorts under `Jr.`
+                if junior_re.search(author_part) and author_part.count(",") < 2:
+                    findings.append(
+                        Finding(
+                            severity="warning",
+                            code="BIB_JUNIOR_NAME_SORT",
+                            path=rel_path,
+                            line=lineno,
+                            message=f"Entry `{current_key}` author `{author_part.strip()}` has an un-inverted suffix; write `Surname, Jr., Given` so BibTeX sorts by surname.",
+                        )
+                    )
+
+        if field_name in ("url", "howpublished") and re.search(r"https?://", val):
+            entry_has_url = True
+
+        if field_name == "urldate" and val.strip():
+            entry_has_access_date = True
+        if field_name == "note" and re.search(r"\b(?:accessed|retrieved|visited)\b|\b20\d{2}-\d{2}-\d{2}\b", val, re.IGNORECASE):
+            entry_has_access_date = True
+
         if field_name == "title":
             for m_acr in acronym_re.finditer(val):
                 # Allow an acronym at the very start of the title or already braced
@@ -375,6 +503,7 @@ def check_bib_file(bib_path: Path, rel_path: str) -> list[Finding]:
                             message=f"Entry `{current_key}` title has unprotected acronym `{m_acr.group(1)}`; wrap as `{{{m_acr.group(1)}}}`.",
                         )
                     )
+    flush_entry()
     return findings
 
 
@@ -387,12 +516,23 @@ def lint_paper(
     findings: list[Finding] = []
     jargon_patterns = load_jargon_patterns(jargon_file) if jargon_file else []
 
-    tex_files = sorted(paper_dir.rglob("*.tex"))
+    tex_files = [
+        tex
+        for tex in sorted(paper_dir.rglob("*.tex"))
+        if not any(part.startswith(".") for part in tex.relative_to(paper_dir).parts)
+    ]
+    figure_labels = collect_figure_labels(tex_files)
     for tex in tex_files:
-        if any(part.startswith(".") for part in tex.relative_to(paper_dir).parts):
-            continue
         rel = str(tex.relative_to(paper_dir))
-        findings.extend(check_tex_file(tex, rel, jargon_patterns, max_paragraph_words=max_paragraph_words))
+        findings.extend(
+            check_tex_file(
+                tex,
+                rel,
+                jargon_patterns,
+                max_paragraph_words=max_paragraph_words,
+                figure_labels=figure_labels,
+            )
+        )
 
     bib_files = sorted(paper_dir.rglob("*.bib"))
     for bib in bib_files:
