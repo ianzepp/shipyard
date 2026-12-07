@@ -211,7 +211,7 @@ def main() -> int:
         print(f"skipping {REPO}#{ISSUE}: untrusted issue author on public repo")
         clear_label()
         return 0
-    if existing & (shipyard_config.skip_labels() - {"epic", "other-repo", GATE_LABEL}):
+    if existing & (shipyard_config.skip_labels() - {"epic", "other-repo", GATE_LABEL, LABEL}):
         print(f"skipping {REPO}#{ISSUE}: orchestration/tracking issue")
         clear_label()
         return 0

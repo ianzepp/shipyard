@@ -281,16 +281,31 @@ class AdvisorTests(unittest.TestCase):
             self.assertIn('--raw', args)
             Path(args[-1]).write_text(opinion)
             return subprocess.CompletedProcess(args, 0, '', '')
-        with mock.patch.dict(os.environ, {'SHIPYARD_ORG_CONFIG_DIR': tempfile.gettempdir()}), \
+        with tempfile.TemporaryDirectory() as td, \
+             mock.patch.dict(os.environ, {'SHIPYARD_ORG_CONFIG_DIR': td, 'SHIPYARD_CONFIG': str(Path(td) / 'config.toml')}), \
              mock.patch.object(cto, 'ISSUE', 42), mock.patch.object(cto, 'EVENT_NAME', 'issues'), \
              mock.patch.object(cto, 'MODELS_TOML', Path('/nonexistent')), mock.patch.object(cto, 'gh_json', api), \
              mock.patch.object(cto, 'fetch_linked_issues', return_value=''), mock.patch.object(cto, 'fetch_failed_pr_summary', return_value=''), \
              mock.patch.object(cto, 'gh') as gh, mock.patch.object(cto, 'apply_labels', return_value='ready') as route, \
              mock.patch.object(cto.subprocess, 'check_output', return_value='abc123\n'), \
              mock.patch.object(cto.subprocess, 'run', side_effect=run), mock.patch.object(cto.prompts, 'compose_role_overlay', return_value=''):
+            Path(td, 'config.toml').write_text('[repo]\nskip_labels = ["needs:cto", "needs:judge"]\n')
             self.assertEqual(cto.main(), 0)
             route.assert_called_once_with('ready')
             self.assertTrue(any('cto-opinion' in str(c) and 'cto-outcome: ready' in str(c) for c in gh.call_args_list))
+
+    def test_configured_trigger_still_skips_orchestration_issues(self):
+        with tempfile.TemporaryDirectory() as td, \
+             mock.patch.dict(os.environ, {'SHIPYARD_ORG_CONFIG_DIR': td, 'SHIPYARD_CONFIG': str(Path(td) / 'config.toml')}), \
+             mock.patch.object(cto, 'ISSUE', 42), mock.patch.object(cto, 'EVENT_NAME', 'issues'), \
+             mock.patch.object(cto, 'MODELS_TOML', Path('/nonexistent')):
+            Path(td, 'config.toml').write_text('[repo]\nskip_labels = ["needs:cto", "needs:judge"]\n')
+            for other in ('needs:ceo', 'cto-report'):
+                with self.subTest(other=other), \
+                     mock.patch.object(cto, 'gh_json', side_effect=[{'private': True}, {'state': 'open', 'labels': [{'name': 'needs:cto'}, {'name': other}]}]), \
+                     mock.patch.object(cto, 'clear_label') as clear:
+                    self.assertEqual(cto.main(), 0)
+                    clear.assert_called_once_with()
 
     def test_public_actor_check_applies_before_batch(self):
         with mock.patch.object(cto, 'ISSUE', 0), mock.patch.object(cto, 'MODELS_TOML', Path('/nonexistent')), \
