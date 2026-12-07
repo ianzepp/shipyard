@@ -120,6 +120,17 @@ class SweepTests(unittest.TestCase):
         with patch.object(clock, 'api', side_effect=self.api):
             clock.sweep('o/r', dry)
 
+    def test_ignored_linked_and_claimed_issues_are_not_recovered(self):
+        self.setup_data()
+        self.linked[1]['labels'].append({'name': 'status:ignore'})
+        self.linked[3]['labels'].append({'name': 'status:ignore'})
+        self.linked[4]['labels'].append({'name': 'status:ignore'})
+        self.run_sweep()
+        writes = [(e, b) for e, m, b in self.calls if m != 'GET']
+        self.assertFalse(any('/issues/11/labels' in e or '/issues/4/labels' in e for e, _ in writes))
+        self.assertFalse(any(b and b.get('inputs', {}).get('pr') == '13' for _, b in writes))
+        self.assertFalse(any(b and b.get('inputs', {}).get('issue') == '4' for _, b in writes))
+
     def test_all_sweeps(self):
         self.setup_data()
         self.run_sweep()
@@ -870,6 +881,11 @@ class StageRecoveryTests(unittest.TestCase):
         self.calls.clear()
         self.runs.pop()
         self.assertEqual(self.recover(), ['3'])
+
+    def test_ignored_stage_is_never_dispatched(self):
+        self.issues[1]["labels"].append({"name": "status:ignore"})
+        self.assertEqual(self.recover(), ["2", "3"])
+        self.assertFalse(any(m != "GET" and "/issues/1/" in e for e, m, _ in self.calls))
 
     def test_skip_guards_and_linked_pr(self):
         self.issues[1]['labels'].append({'name': 'custom:hold'})

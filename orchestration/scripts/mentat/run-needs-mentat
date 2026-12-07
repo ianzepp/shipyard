@@ -253,6 +253,8 @@ def main() -> int:
     if not iss or iss.get("state") != "open" or iss.get("pull_request"):
         print(f"skip: {REPO}#{ISSUE} is closed or a PR")
         return 0
+    if "status:ignore" in {lb["name"] for lb in (iss.get("labels") or [])}:
+        return 0
     public_repo = repo_is_public()
     if public_repo and not is_trusted(iss):
         print(f"skip: {REPO}#{ISSUE} author is untrusted on public repo")
@@ -331,6 +333,8 @@ End on the final line with EXACTLY ONE machine-readable tag:
 
         fresh_iss = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
         fresh_labels = {lb["name"] for lb in (fresh_iss.get("labels") or [])}
+        if "status:ignore" in fresh_labels:
+            return 0
         if fresh_iss.get("state") != "open":
             print(f"skipping post-mentat mutation on {REPO}#{ISSUE}: issue is now {fresh_iss.get('state')}")
             return 0

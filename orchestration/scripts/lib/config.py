@@ -17,6 +17,7 @@ from typing import Any
 DEFAULT_TRUSTED_BOTS = frozenset({"github-actions[bot]"})
 DEFAULT_SKIP_LABELS = frozenset({
     "epic",
+    "status:ignore",
     "other-repo",
     "status:releasing",
     "needs:ceo",
@@ -632,6 +633,8 @@ def gate_labels(repo_root: str | Path | None = None, *, cfg: dict | None = None)
     repo = _reconcile_repo(repo_root, cfg)
     gate = str(repo.get("gate_label") or os.environ.get("SHIPYARD_GATE_LABEL") or "").strip()
     ruled = str(repo.get("gate_ruled_label") or os.environ.get("SHIPYARD_GATE_RULED_LABEL") or "").strip()
+    if "status:ignore" in (gate, ruled):
+        raise ValueError("status:ignore is operator-only and cannot be a gate label")
     if gate and not ruled:
         ruled = f"{gate}:ruled"
     return gate, ruled
@@ -661,6 +664,8 @@ def passes_config(repo_root: str | Path | None = None, *, cfg: dict | None = Non
     for label, settings in passes.items():
         if not isinstance(label, str) or not label or label != label.strip():
             raise ValueError("pass label must be a non-empty string without surrounding whitespace")
+        if label == "status:ignore":
+            raise ValueError("status:ignore is operator-only and cannot trigger a pass")
         if not isinstance(settings, dict):
             raise ValueError(f"pass {label!r} must be a table")
         enabled = settings.get("enabled", True)
@@ -685,6 +690,8 @@ def passes_config(repo_root: str | Path | None = None, *, cfg: dict | None = Non
             if not isinstance(value, list) or any(not isinstance(x, str) or not x.strip() for x in value):
                 raise ValueError(f"pass {label!r} {key} must be a list of non-empty strings")
             normalized[key] = list(value)
+        if any("status:ignore" in normalized[key] for key in ("child_labels", "on_complete_labels")):
+            raise ValueError("status:ignore is operator-only and cannot be applied by a pass")
         for path in normalized["skills"]:
             _pass_path(path, "skills")
         prompt = normalized["prompt"]

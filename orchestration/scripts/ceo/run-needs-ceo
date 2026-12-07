@@ -945,7 +945,7 @@ def trace_special_epics(
     if not special_roots:
         return [], set()
 
-    roots_sorted = sorted(special_roots, key=prio_key)[:MAX_SPECIAL_EPICS]
+    roots_sorted = sorted((it for it in special_roots if "status:ignore" not in label_set(it)), key=prio_key)[:MAX_SPECIAL_EPICS]
     all_special_nums: set[int] = set()
     trees: list[dict] = []
 
@@ -965,8 +965,8 @@ def trace_special_epics(
                 blk_futs = {n: ex.submit(cache.get_blockers, n) for n in frontier}
                 nxt: list[int] = []
                 for n in frontier:
-                    subs = sub_futs[n].result()
-                    blks = blk_futs[n].result()
+                    subs = [s for s in sub_futs[n].result() if "status:ignore" not in label_set(s)]
+                    blks = [b for b in blk_futs[n].result() if "status:ignore" not in label_set(b)]
                     sub_edges[n] = [s["number"] for s in subs]
                     blocker_edges[n] = [b["number"] for b in blks]
                     is_epic_branch = (n == rnum or n in descendants)
@@ -991,7 +991,7 @@ def trace_special_epics(
             actionable_nums: list[int] = []
             for num in sorted(visited):
                 it = cache.nodes.get(num) or by_num.get(num)
-                if not it or it.get("state") != "open":
+                if not it or it.get("state") != "open" or "status:ignore" in label_set(it):
                     continue
                 cls = classify_special_node(it, busy_issues, by_num)
                 if cls in SPECIAL_ACTIONABLE_CLASSES:
@@ -1005,10 +1005,27 @@ def trace_special_epics(
                     "notes": [],
                 })
 
+            summary = effective_sub_summary(root, by_num)
+            # Native summaries include closed as well as open children; inspect the
+            # actual children so ignored items do not inflate either progress count.
+            ignored = {item["number"]: item for item in cache.get_sub_issues(rnum)
+                       if "status:ignore" in label_set(item)}
+            if (root.get("sub_issues_summary") or {}).get("total"):
+                for page in range(1, 4):
+                    children = gh_json("api", f"repos/{REPO}/issues/{rnum}/sub_issues?per_page=100&page={page}", check=False)
+                    if not isinstance(children, list):
+                        break
+                    for child in children:
+                        if isinstance(child, dict) and child.get("number") and "status:ignore" in label_set(child):
+                            ignored[child["number"]] = child
+                    if len(children) < 100:
+                        break
+            completed = max(0, summary["completed"] - sum(i.get("state") == "closed" for i in ignored.values()))
+            summary = {"total": max(completed, summary["total"] - len(ignored)), "completed": completed}
             trees.append({
                 "epic": rnum,
                 "title": (root.get("title") or "")[:95],
-                "sub_issues_summary": effective_sub_summary(root, by_num),
+                "sub_issues_summary": summary,
                 "nodes": node_entries,
                 "actionable_nums": actionable_nums,
                 "truncated": len(visited) >= MAX_SPECIAL_TREE_NODES or bool(frontier),
@@ -1166,10 +1183,10 @@ def trace_pick_root_blockers(
     sub_issues_map: dict[int, list[dict]] = {}
 
     def fetch_blockers(num: int):
-        return num, gcache.get_blockers(num)
+        return num, [item for item in gcache.get_blockers(num) if "status:ignore" not in label_set(item)]
 
     def fetch_subs(num: int):
-        return num, gcache.get_sub_issues(num)
+        return num, [item for item in gcache.get_sub_issues(num) if "status:ignore" not in label_set(item)]
 
     def fetch_recent_notes(num: int):
         notes = list(gcache.get_recent_notes(num))
@@ -1715,6 +1732,7 @@ Your job is **proactive repo-wide process orchestration** — you NEVER write co
    - Open PRs -> `reconciler` merges green PRs, retries failures (up to 3 rounds), or closes + bounces to `status:triage` + `status:auto`. Any managed issue branch PR open >10m whose issue `N` is closed or not in `status:pick` gets labeled `status:stuck`.
    - **`special` epic focus marker:** The operator places `special` on an epic to signal top-priority focus across its entire subtree (descendants + open blockers). `special` is strictly an operator marker on the epic — **NEVER** add `special` to child issues and **NEVER** remove `special` from an open epic. Instead, apply `priority:p1` to actionable children/blockers under a `special` epic when promoting or triaging them so the downstream pipeline prioritizes them.
 2. **Hard Boundaries (enforced by Python executor):**
+   - **NEVER add or remove `status:ignore` or touch an issue carrying it** (operator-only).
    - **NEVER touch `needs:human` issues** (that queue belongs exclusively to the operator).
    - **NEVER add `language:ruled`**, remove `language`, or push unruled `language` issues into automated lanes.
    - **NEVER add or remove `special`** (operator-only epic marker).
@@ -1900,11 +1918,9 @@ def execute_plan(plan: dict, state: dict, *, dry_run: bool = False) -> tuple[lis
     def fetch_target(num: int) -> dict | None:
         if num == ISSUE or num <= 0:
             return None
-        it = by_num.get(num)
-        if it is None and not dry_run:
-            it = gh_json("api", f"repos/{REPO}/issues/{num}", check=False)
-            if isinstance(it, dict) and is_public and not is_trusted(it):
-                return None
+        it = by_num.get(num) if dry_run else gh_json("api", f"repos/{REPO}/issues/{num}", check=False)
+        if not isinstance(it, dict) or (is_public and not is_trusted(it)):
+            return None
         return it
 
     def check_caps_for_add(
@@ -2329,6 +2345,9 @@ def execute_plan(plan: dict, state: dict, *, dry_run: bool = False) -> tuple[lis
                 if not bit or not bit.get("id") or "pull_request" in bit:
                     blocker_err = f"blocker #{blk_num}: not found or untrusted"
                     break
+                if "status:ignore" in label_set(bit):
+                    blocker_err = f"blocker #{blk_num}: protected issue"
+                    break
                 if bit.get("state") != "open":
                     blocker_err = f"blocker #{blk_num}: issue is {bit.get('state') or 'not open'} (cannot block on closed issue)"
                     break
@@ -2406,11 +2425,14 @@ def execute_plan(plan: dict, state: dict, *, dry_run: bool = False) -> tuple[lis
             if pr_info.get("state") != "OPEN" or pr_info.get("isCrossRepository") or not head.startswith(tuple(prefix + "/" for prefix in shipyard_config.managed_branch_prefixes())) or "status:stuck" not in plbls:
                 rejected.append(f"{tag}: must be an open same-repo `status:stuck` managed PR")
                 continue
+            m_head = re.match(r"^(?:" + "|".join(re.escape(p) for p in shipyard_config.managed_branch_prefixes()) + r")/issue-(\d+)$", head)
+            linked_issue = None
+            if m_head:
+                linked_issue = gh_json("api", f"repos/{REPO}/issues/{int(m_head.group(1))}", check=False)
+                if not isinstance(linked_issue, dict) or "status:ignore" in label_set(linked_issue):
+                    rejected.append(f"{tag}: linked issue unavailable or operator-ignored")
+                    continue
             if act == "merge":
-                m_head = re.match(r"^(?:" + "|".join(re.escape(p) for p in shipyard_config.managed_branch_prefixes()) + r")/issue-(\d+)$", head)
-                linked_issue = None
-                if m_head:
-                    linked_issue = gh_json("api", f"repos/{REPO}/issues/{int(m_head.group(1))}", check=False)
                 pr_comments = gh_json("api", f"repos/{REPO}/issues/{pr_num}/comments?per_page=100", check=False) or []
                 ok, why = _is_pr_all_green(pr_info, pr_comments, linked_issue)
                 if not ok:
@@ -2563,13 +2585,16 @@ def sync_special_progress_comments(state: dict, *, dry_run: bool = False) -> lis
     for tree in special_epics:
         epic_num = tree["epic"]
         epic_it = by_num.get(epic_num)
-        if not epic_it or epic_it.get("state") != "open":
+        if not epic_it or epic_it.get("state") != "open" or "status:ignore" in label_set(epic_it):
             continue
         state_hash, body = render_special_progress(tree, by_num, busy_issues, pr_by_issue, gcache)
         if dry_run:
             updated.append(f"#{epic_num}: dry-run hash:{state_hash}")
             continue
         try:
+            fresh_epic = gh_json("api", f"repos/{REPO}/issues/{epic_num}", check=False)
+            if not isinstance(fresh_epic, dict) or fresh_epic.get("state") != "open" or "status:ignore" in label_set(fresh_epic):
+                continue
             comments = gcache.get_comments(epic_num) if gcache is not None else (
                 gh_json("api", f"repos/{REPO}/issues/{epic_num}/comments?per_page=100", check=False) or []
             )
@@ -2610,12 +2635,11 @@ def finalize_issue(
     state_reason: str = "completed",
     existing_labels: set[str] | None = None,
 ) -> None:
+    fresh = gh_json("api", f"repos/{REPO}/issues/{ISSUE}", check=False)
+    if not isinstance(fresh, dict) or fresh.get("state") != "open" or "status:ignore" in label_set(fresh):
+        return
+    existing = label_set(fresh)
     gh("api", f"repos/{REPO}/issues/{ISSUE}/comments", "-f", f"body={comment_body}")
-    if existing_labels is None:
-        fresh = gh_json("api", f"repos/{REPO}/issues/{ISSUE}", check=False) or {}
-        existing = label_set(fresh)
-    else:
-        existing = set(existing_labels)
     if REPORT_LABEL not in existing:
         try:
             add_labels(ISSUE, [REPORT_LABEL], existing)
@@ -2653,7 +2677,7 @@ def main() -> int:
     if scheduled:
         pages = gh_json("api", "--paginate", "--slurp",
                         f"repos/{REPO}/issues?state=open&labels=needs%3Aceo&per_page=100")
-        if any("pull_request" not in item for page in pages for item in page):
+        if any("pull_request" not in item and "status:ignore" not in label_set(item) for page in pages for item in page):
             print("skipping scheduled CEO cycle: an open needs:ceo issue exists")
             return 0
         body = "<!-- ceo-timer -->"
@@ -2677,6 +2701,8 @@ def main() -> int:
         print(f"skipping {REPO}#{ISSUE}: issue is {ceo_issue.get('state')}")
         return 0
     existing = label_set(ceo_issue)
+    if "status:ignore" in existing:
+        return 0
     if EVENT_NAME == "issues" and LABEL not in existing:
         print(f"skipping {REPO}#{ISSUE}: {LABEL} already cleared")
         return 0
@@ -2797,6 +2823,8 @@ def main() -> int:
 
         fresh = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
         fresh_labels = label_set(fresh)
+        if "status:ignore" in fresh_labels:
+            return 0
         if fresh.get("state") != "open" or (EVENT_NAME == "issues" and LABEL not in fresh_labels):
             print(f"skipping post-ceo mutation on {REPO}#{ISSUE}: closed or label removed while running")
             return 0

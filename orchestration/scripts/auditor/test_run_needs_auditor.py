@@ -45,6 +45,11 @@ class RunnerTests(unittest.TestCase):
         self.overlay.start()
         self.addCleanup(self.overlay.stop)
 
+    def test_ignored_issue_is_a_noop(self):
+        self.issue['labels'].append({'name': 'status:ignore'})
+        self.assertEqual(a.main(), 0)
+        self.assertFalse(any('-X' in c or '-f' in c for c in self.calls))
+
     def restore(self):
         a.REPO, a.ISSUE, a.ACTOR, a.EVENT, a.RUN_ID, a.RUN_URL = self.saved
 

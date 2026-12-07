@@ -131,6 +131,9 @@ def clear_label() -> None:
 
 
 def post_infra_failure(reason: str) -> int:
+    fresh = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
+    if "status:ignore" in {lb["name"] for lb in (fresh.get("labels") or [])}:
+        return 0
     print(f"::error title=Status Triage did not complete::{reason}", file=sys.stderr)
 
     def render(attempts: int) -> str:
@@ -199,6 +202,8 @@ def wire_blocked_by(blocked: list[int]) -> None:
         info = gh_json("api", f"repos/{REPO}/issues/{b}", check=False)
         if not isinstance(info, dict) or info.get("pull_request") or info.get("state") != "open":
             continue
+        if "status:ignore" in {lb["name"] for lb in (info.get("labels") or [])}:
+            continue
         try:
             gh("api", f"repos/{REPO}/issues/{ISSUE}/dependencies/blocked_by", "-F", f"issue_id={info['id']}")
             print(f"status-triage: #{ISSUE} blocked by #{b}")
@@ -216,6 +221,8 @@ def apply_verdict(
 ) -> str:
     fresh = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
     existing = {lb["name"] for lb in (fresh.get("labels") or [])}
+    if "status:ignore" in existing:
+        return "ignored"
     c_pages = gh_json("api", "--paginate", "--slurp", f"repos/{REPO}/issues/{ISSUE}/comments", check=False) or []
     comments = [c for pg in c_pages for c in (pg if isinstance(pg, list) else [pg])]
     trusted_comments = [c for c in comments if is_trusted(c)]
@@ -355,6 +362,8 @@ def main() -> int:
         print(f"skipping {REPO}#{ISSUE}: issue is {iss.get('state')}")
         return 0
     existing = {lb["name"] for lb in (iss.get("labels") or [])}
+    if "status:ignore" in existing:
+        return 0
     if EVENT_NAME == "issues" and LABEL not in existing:
         print(f"skipping {REPO}#{ISSUE}: {LABEL} already cleared")
         return 0
@@ -522,6 +531,8 @@ cite paths and SHAs.
 
         fresh_iss = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
         fresh_labels = {lb["name"] for lb in (fresh_iss.get("labels") or [])}
+        if "status:ignore" in fresh_labels:
+            return 0
         if fresh_iss.get("state") != "open":
             print(f"skipping post-triage mutation on {REPO}#{ISSUE}: issue is now {fresh_iss.get('state')}")
             return 0

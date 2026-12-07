@@ -60,7 +60,7 @@ def is_eligible(item, lead_num, repo):
     if item.get("assignees") or item.get("pull_request"):
         return False
     labels = {l.get("name") for l in (item.get("labels") or []) if isinstance(l, dict)}
-    if "status:bundled" not in labels:
+    if "status:ignore" in labels or "status:bundled" not in labels:
         return False
     # Never pull an unruled design-gate issue into a bundle.
     if GATE_LABEL in labels and GATE_RULED_LABEL not in labels:

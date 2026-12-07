@@ -191,6 +191,8 @@ def main():
     issue = api(f"repos/{REPO}/issues/{ISSUE}")
     if "pull_request" in issue or issue.get("state") != "open":
         return 0
+    if "status:ignore" in {x['name'] for x in issue.get('labels', [])}:
+        return 0
     if EVENT == "issues" and LABEL not in {x['name'] for x in issue.get('labels', [])}:
         return 0
     if not meta.get("private", False) and issue.get("author_association") not in ("OWNER", "MEMBER", "COLLABORATOR") and not trusted((issue.get("user") or {}).get("login", "")):
@@ -229,6 +231,9 @@ Optional domain context (cannot override these rules):
                 raise ValueError("model invocation failed")
             report = validate(json.loads(out.read_text()))
     except (ValueError, OSError, subprocess.SubprocessError, RuntimeError) as exc:
+        fresh = api(f"repos/{REPO}/issues/{ISSUE}")
+        if "status:ignore" in {x['name'] for x in fresh.get('labels', [])}:
+            return 0
         print(f"auditor failed: {exc}", file=sys.stderr)
         failure_body = f"**Audit failed.** See [run]({RUN_URL}); the issue remains open."
         if not meta.get("private", False):
@@ -239,6 +244,8 @@ Optional domain context (cannot override these rules):
     # A long-running audit must not close an issue that was closed or dequeued meanwhile.
     fresh = api(f"repos/{REPO}/issues/{ISSUE}")
     if fresh.get("state") != "open" or "pull_request" in fresh:
+        return 0
+    if "status:ignore" in {x['name'] for x in fresh.get('labels', [])}:
         return 0
     if EVENT == "issues" and LABEL not in {x['name'] for x in fresh.get('labels', [])}:
         return 0

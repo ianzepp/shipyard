@@ -119,6 +119,8 @@ with open(os.environ['TEST_ROOT'] + '/calls', 'a') as f: f.write(json.dumps(args
 if any('pulls' in x for x in args): sys.exit(42)
 if os.environ['TEST_KIND'] == 'postfail' and any(x.startswith('body=<!-- discovery-report') for x in args): sys.exit(1)
 if any(x.endswith('/issues/123') for x in args):
+ if '-q' in args and any('labels[].name' in x for x in args):
+  print('status:ignore' if os.environ['TEST_KIND'] == 'ignored' else 'discovery'); sys.exit(0)
  if os.environ.get('LOOKUP_ERROR'):
   print('HTTP 500', file=sys.stderr); sys.exit(1)
  if '-q' in args: print('issue')
@@ -201,6 +203,13 @@ exec "$REAL_GIT" "$@"
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertTrue(any('agent-outcome: discovery-incomplete' in a for c in calls for a in c))
         self.assertFalse(clean)
+
+    def test_ignored_issue_has_no_comments_or_agent_run(self):
+        result, calls, gitcalls, brief, _ = self.run_agent(kind='ignored')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(brief, '')
+        self.assertFalse(any('/comments' in arg for call in calls for arg in call))
+        self.assertNotIn('push ', gitcalls)
 
     def test_lookup_error_fails_before_agent(self):
         result, calls, gitcalls, brief, _ = self.run_agent(lookup_error=True)

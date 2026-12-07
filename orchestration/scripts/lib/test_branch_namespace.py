@@ -50,7 +50,7 @@ class NamespaceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"GH_TOKEN": "token", "RUNNER_TEMP": td}), \
              mock.patch.object(claimed, "MODELS_TOML", Path(td) / "absent"), \
              mock.patch.object(claimed, "AGENT_SCRIPT", SCRIPTS / "agent/run-agent"), \
-             mock.patch.object(claimed, "gh_json", side_effect=[{"private": True}, {"state": "open", "labels": [{"name": "status:claimed"}]}]), \
+             mock.patch.object(claimed, "gh_json", side_effect=[{"private": True}, {"state": "open", "labels": [{"name": "status:claimed"}]}, {"state": "open", "labels": [{"name": "status:claimed"}]}]), \
              mock.patch.object(claimed.discovery, "is_discovery", return_value=False), \
              mock.patch.object(claimed, "has_open_pr", return_value=False), \
              mock.patch.object(claimed, "active_runs_in_repo", return_value=(set(), {}, {})), \
@@ -238,7 +238,8 @@ class NamespaceTests(unittest.TestCase):
         for branch, accepted in (("custom/team/issue-7", True), ("agent/issue-7", True), ("human/issue-7", False)):
             info = {"state": "OPEN", "headRefName": branch, "labels": [{"name": "status:stuck"}]}
             with self.subTest(branch=branch), mock.patch.object(ceo, "_fetch_pr_rest", return_value=info), \
-                 mock.patch.object(ceo, "gh") as gh, mock.patch.object(ceo, "delete_label"):
+                 mock.patch.object(ceo, "gh") as gh, mock.patch.object(ceo, "delete_label"), \
+                 mock.patch.object(ceo, "gh_json", return_value={"state": "open", "labels": []}):
                 executed, rejected = ceo.execute_plan({"decision": "act", "pr_ops": [{"pr": 1, "action": "close"}]}, state)
                 self.assertEqual(bool(executed), accepted)
                 self.assertEqual(bool(rejected), not accepted)

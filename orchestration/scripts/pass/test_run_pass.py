@@ -76,6 +76,22 @@ class ResolveTests(unittest.TestCase):
     def resolve(self, event='issues', action='labeled', n=1, label='pass:a', actor='trusted'):
         return resolver.resolve('o/r', event, action, n, label, actor)
 
+    def test_ignored_issues_never_resolve_or_wake_parent(self):
+        self.issues[1]['labels'].append({'name': 'status:ignore'})
+        self.assertIsNone(self.resolve())
+        self.issues[1]['issue_dependencies_summary']['blocked_by'] = 1
+        identity = 'a' * 32
+        self.comments = [{'body': f'<!-- shipyard-pass-plan-ready:pass:a:{identity} -->',
+                          'user': {'login': 'trusted'}}]
+        self.assertIsNone(self.resolve(event='workflow_dispatch'))
+        self.issues[1] = issue()
+        self.issues[2]['labels'] = [{'name': 'status:ignore'}]
+        self.parents = [issue()]
+        self.assertIsNone(self.resolve(action='closed', n=2))
+        self.issues[2]['labels'] = []
+        self.issues[1]['labels'].append({'name': 'status:ignore'})
+        self.assertIsNone(self.resolve(action='closed', n=2))
+
     def test_labeled_config_trust_and_guards(self):
         self.assertEqual(self.resolve(), (1, 'pass:a'))
         self.assertIsNone(self.resolve(label='unknown'))
@@ -558,6 +574,22 @@ class RunnerTests(unittest.TestCase):
         creates = [d for m, p, d in self.calls if m == 'POST' and p.endswith('/issues')]
         self.assertEqual([x['title'] for x in creates], ['a', 'b'])
         self.assertIn(3, self.edges[1])
+
+    def test_existing_ignored_child_is_never_reused_or_mutated(self):
+        ignored = issue(2, labels=('status:ignore',))
+        ignored['title'] = 'a'
+        self.subs.append(ignored)
+        self.issues[2] = ignored
+        with self.assertRaisesRegex(ValueError, 'operator-ignored'):
+            runner.main()
+        self.assertFalse(any(m != 'GET' for m, _, _ in self.calls))
+
+    def test_ignored_issue_does_not_finish_even_with_done_marker(self):
+        self.issues[1]['labels'].append({'name': 'status:ignore'})
+        self.comments.append({'body': '<!-- shipyard-pass:pass:a done -->', 'user': {'login': 'github-actions[bot]'}})
+        self.assertEqual(runner.main(), 0)
+        self.assertFalse(self.phases)
+        self.assertFalse(any(m != 'GET' for m, _, _ in self.calls))
 
     def test_closed_missing_label_and_pr_skip(self):
         self.issues[1]['state'] = 'closed'

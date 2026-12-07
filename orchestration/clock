@@ -184,7 +184,7 @@ def sweep_passes(repo, dry, cfg):
                 issue = api(f'{base}/issues/{number}')
                 summary = issue.get('issue_dependencies_summary')
                 if (issue.get('state') != 'open' or 'pull_request' in issue or label not in labels(issue)
-                        or labels(issue) & {'needs:human', 'needs-human'}):
+                        or labels(issue) & {'needs:human', 'needs-human', 'status:ignore'}):
                     continue
                 # A privileged dispatch must not turn an untrusted public label into
                 # an authorized pass. Match resolve-pass's closed-event trust gate.
@@ -465,6 +465,8 @@ def sweep(repo, dry, *, implement=True, cfg=None):
             continue
         try:
             issue = api(f'repos/{repo}/issues/{number}')
+            if 'status:ignore' in labels(issue):
+                continue
             if issue['state'] != 'open' or 'status:pick' not in labels(issue):
                 print(f'{repo}: label PR #{pr["number"]} status:stuck')
                 if not dry:
@@ -479,9 +481,12 @@ def sweep(repo, dry, *, implement=True, cfg=None):
     repo_implement = config.implement_enabled(cfg=cfg) if cfg is not None else True
     allow_pick = implement and repo_implement
     for issue in issues:
-        if 'pull_request' in issue or not {'status:claimed', 'status:pick'} <= labels(issue) or issue['number'] in open_numbers or age(issue['updated_at']) <= 900:
+        if 'status:ignore' in labels(issue) or 'pull_request' in issue or not {'status:claimed', 'status:pick'} <= labels(issue) or issue['number'] in open_numbers or age(issue['updated_at']) <= 900:
             continue
         try:
+            fresh = api(f'repos/{repo}/issues/{issue["number"]}')
+            if 'status:ignore' in labels(fresh):
+                continue
             pick_exists = allow_pick and exists(repo, 'status-pick.yml')
             print(f'{repo}: recover issue #{issue["number"]}')
             if not dry:

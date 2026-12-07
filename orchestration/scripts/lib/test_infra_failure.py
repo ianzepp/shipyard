@@ -45,6 +45,7 @@ class InfraFailureTests(unittest.TestCase):
                     with mock.patch.object(mod, "REPO", "example/app"), mock.patch.object(mod, "ISSUE", 42), \
                          mock.patch.object(mod, "RUN_ID", "new"), mock.patch.object(mod, "RUN_URL", "https://new"), \
                          mock.patch.object(mod, "TRUSTED_BOTS", {"trusted[bot]"}), \
+                         mock.patch.object(mod, "gh_json", return_value={"labels": []}), \
                          mock.patch.object(mod, "gh", side_effect=[response, ""]) as gh:
                         self.assertEqual(mod.post_infra_failure("latest reason"), 2)
                     lookup, write = gh.call_args_list

@@ -279,6 +279,8 @@ class Reconciler:
             if '404' not in str(exc):
                 raise
             linked = {}
+        if linked and 'status:ignore' in labels(linked):
+            return
         if linked:
             try:
                 discovery_issue = discovery.is_discovery(self.repo, issue, api, issue=linked)

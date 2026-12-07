@@ -30,6 +30,15 @@ class FindingTests(unittest.TestCase):
         self.f = finding()
         self.key = cso.finding_key(self.f)
 
+    def test_ignored_tracking_issue_is_noop(self):
+        issue = {'state': 'open', 'labels': [{'name': 'needs:cso'}, {'name': 'status:ignore'}]}
+        with patch.object(cso, 'REPO', 'o/r'), patch.object(cso, 'ISSUE', '1'), \
+             patch.object(cso, 'main_config', return_value={}), \
+             patch.object(cso, 'api', side_effect=[{'private': True}, issue]), \
+             patch.object(cso, 'gh') as write, patch.object(cso.subprocess, 'run') as model:
+            self.assertEqual(cso.main(), 0)
+        write.assert_not_called(); model.assert_not_called()
+
     def test_private_issue_and_dedup(self):
         selected = cso.select([self.f, self.f], {}, set())
         self.assertEqual(len(selected), 1)

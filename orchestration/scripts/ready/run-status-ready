@@ -135,6 +135,8 @@ def main() -> int:
         return 0
 
     existing = {lb["name"] for lb in (iss.get("labels") or [])}
+    if "status:ignore" in existing:
+        return 0
     auto_reason = AUTO if AUTO in existing else next((p for p in ("priority:p0", "priority:p1") if p in existing), "")
     if READY not in existing or not auto_reason:
         print(f"skipping {REPO}#{ISSUE}: requires {READY} plus {AUTO} or priority:p0/p1 (have: {sorted(existing)})")
