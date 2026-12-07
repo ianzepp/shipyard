@@ -60,21 +60,16 @@ research-codebase  research-examples   research-prior-art  research-baselines
 - **Explicit draft closeout & dual-model review handoff:** Once the frozen
   draft PR passes the mechanical pre-review gate, `draft` records the PR URL
   and head SHA on `#<draft-issue>`, **closes `#<draft-issue>`** (keeping the
-  manuscript PR open with `Refs #<draft-issue>`), and annotates both `review-*`
-  child issues with the PR URL and head SHA. Because Shipyard's built-in
-  `needs:auditor` workflow runs one fixed configured auditor role (taking only
-  an issue number, not a model selector) and `status:pick` dispatches
-  implementation work, dual-family `t0` independence uses one of two supported
-  paths:
-  1. **Automated first lens + explicit second family:** Apply `needs:auditor`
-     to **one** review issue (using the repo's configured auditor model family)
-     and label the **second** review issue `needs:human` so it is run on a
-     different `t0` model family (or via a repo-specific workflow that pins a
-     second model route).
-  2. **Dual operator/harness sub-agents:** Label both review issues
-     `needs:human` and launch two independent read-only sessions on two
-     distinct `t0` model families against the frozen PR head SHA.
-  Neither reviewer reads the other's report or drafting chat.
+  manuscript PR open with `Refs #<draft-issue>`), annotates both `review-*`
+  child issues with the PR URL and head SHA, and labels both review issues
+  `needs:human`. *(Do not route Wave 3 through `needs:auditor` or
+  `status:pick`: `needs:auditor` checks out `main` rather than an unmerged PR
+  SHA and runs a single fixed role, while `status:pick` dispatches
+  implementation agents.)* The operator or a multi-model harness then launches
+  two independent read-only sessions—checked out to that exact frozen PR head
+  SHA—on **two different `t0` model families** (or triggers a repo-owned review
+  workflow that checks out the frozen SHA and selects each lens and model
+  family). Neither reviewer reads the other's report or drafting chat.
 - **Reserved manual boundary:** Once both `t0` reviews are posted and closed,
   the `polish` child (`needs:human`) anchors the interactive closeout session
   for disposition, voice tuning, visual PDF audit, review archival, and merge.

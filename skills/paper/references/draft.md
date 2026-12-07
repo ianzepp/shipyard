@@ -82,19 +82,15 @@ green:
    edges on both `review-*` issues clear immediately.
 3. **Hand off Wave 3 (`review-technical` and `review-community`) for two
    distinct `t0` model families:** Comment the manuscript PR URL and frozen
-   `head` SHA onto both review child issues, then execute the charter's Wave 3
-   dual-family handoff rule:
-   - *Hybrid automated + second family:* Apply `needs:auditor` to **one**
-     review issue (running the repo's configured auditor model family) and
-     label the **second** review issue `needs:human` with a note naming the
-     first reviewer's model family so the second review runs explicitly on a
-     different `t0` family (never apply `needs:auditor` to both issues—the
-     built-in auditor workflow accepts only an issue number and would reuse the
-     same role/family—and never apply `status:pick`, which dispatches
-     implementation agents).
-   - *Dual harness/operator dispatch:* Label both review issues `needs:human`
-     so the operator or multi-model harness launches two independent read-only
-     sessions on distinct `t0` model families against the frozen PR head SHA.
+   `head` SHA onto both review child issues, and label **both** review issues
+   `needs:human` so the operator or multi-model harness launches two
+   independent read-only `t0` sessions—checked out to that exact frozen PR head
+   SHA—on two distinct model families (or invokes a repo-owned review workflow
+   that checks out the frozen SHA and explicitly selects each lens and model
+   family). *(Never apply `needs:auditor` to Wave 3: Shipyard's built-in
+   auditor checks out `main` rather than the unmerged PR branch, treats issue
+   text as untrusted data rather than instructions, and uses one fixed role.
+   Never apply `status:pick`, which dispatches implementation agents.)*
 
 ## Done When
 

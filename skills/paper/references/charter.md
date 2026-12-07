@@ -75,23 +75,16 @@ never an implementation-ready trigger label) containing:
      closes).
    - **Wave 3 (`review-technical`, `review-community`, blocked by Wave 2):**
      Keep unlabeled until `draft` closes `#<draft-issue>` with the frozen PR
-     head SHA. Because Shipyard's built-in `needs:auditor` workflow runs a
-     single configured auditor role (accepting only `issue`, not a model route)
-     and `status:pick` dispatches implementation work rather than read-only
-     model selection, choose one of two supported dual-family patterns in the
-     charter:
-     - *Hybrid automated + second family:* `draft` applies `needs:auditor` to
-       **one** review issue (Lens A or B on the repo's configured auditor
-       family) and labels the **other** review issue `needs:human` so it is
-       explicitly run on a different `t0` model family (never apply
-       `needs:auditor` to both unless a repo-owned workflow routes them to
-       distinct model families).
-     - *Dual harness/operator dispatch:* `draft` labels both review issues
-       `needs:human` so the operator or multi-model harness spawns two
-       independent read-only `t0` sessions on distinct model families.
-     *(Never apply `needs:auditor` before `draft` completes, because
-     `needs:auditor` fires immediately on label without waiting for
-     `blocked_by`.)*
+     head SHA, at which point `draft` annotates both review issues with the PR
+     URL + frozen `head` SHA and labels **both** `needs:human`. The operator or
+     a multi-model harness then spawns two independent read-only `t0` sessions
+     checked out to that exact frozen PR head SHA on two distinct model
+     families (or runs a repo-owned review workflow that checks out the frozen
+     SHA and selects each lens and model family). *(Never apply `needs:auditor`
+     to Wave 3—Shipyard's built-in auditor checks out `main` rather than an
+     unmerged PR head SHA, treats issue content as untrusted data, and runs a
+     single configured role—and never apply `status:pick`, which dispatches
+     implementation work.)*
    - **Wave 4 (`polish`, blocked by Wave 3):** Apply `needs:human` so automated
      orchestration parks cleanly for the interactive manual closeout session.
 
