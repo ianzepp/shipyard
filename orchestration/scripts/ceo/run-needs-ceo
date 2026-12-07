@@ -1011,15 +1011,17 @@ def trace_special_epics(
             ignored = {item["number"]: item for item in cache.get_sub_issues(rnum)
                        if "status:ignore" in label_set(item)}
             if (root.get("sub_issues_summary") or {}).get("total"):
-                for page in range(1, 4):
-                    children = gh_json("api", f"repos/{REPO}/issues/{rnum}/sub_issues?per_page=100&page={page}", check=False)
+                page = 1
+                while True:
+                    children = gh_json("api", f"repos/{REPO}/issues/{rnum}/sub_issues?per_page=100&page={page}")
                     if not isinstance(children, list):
-                        break
+                        raise ValueError("cannot verify special epic children")
                     for child in children:
                         if isinstance(child, dict) and child.get("number") and "status:ignore" in label_set(child):
                             ignored[child["number"]] = child
                     if len(children) < 100:
                         break
+                    page += 1
             completed = max(0, summary["completed"] - sum(i.get("state") == "closed" for i in ignored.values()))
             summary = {"total": max(completed, summary["total"] - len(ignored)), "completed": completed}
             trees.append({
@@ -2480,9 +2482,9 @@ def render_special_progress(
     """
     epic_num = tree["epic"]
     epic_it = by_num.get(epic_num) or (gcache.nodes.get(epic_num) if gcache else None) or {}
-    subs = effective_sub_summary(epic_it, by_num) if epic_it else (tree.get("sub_issues_summary") or {})
-    if subs.get("total", 0) == 0 and (tree.get("sub_issues_summary") or {}).get("total", 0) > 0:
-        subs = tree["sub_issues_summary"]
+    subs = tree.get("sub_issues_summary")
+    if subs is None:
+        subs = effective_sub_summary(epic_it, by_num) if epic_it else {}
     sub_tot = int(subs.get("total") or 0)
     sub_done = int(subs.get("completed") or 0)
 

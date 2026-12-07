@@ -866,6 +866,33 @@ class OperatorIgnoreTests(unittest.TestCase):
             trees, _ = ceo.trace_special_epics([root], {1: root, 4: visible}, set(), cache)
         self.assertEqual(trees[0]['sub_issues_summary'], {'total': 1, 'completed': 0})
 
+    def test_special_summary_checks_children_after_page_three(self):
+        root = _issue(1, ['special', 'epic'], sub_total=302, sub_done=1)
+        visible = [_issue(n, []) for n in range(2, 302)]
+        ignored_open = _issue(302, ['status:ignore'])
+        ignored_closed = _issue(303, ['status:ignore'], state='closed')
+        pages = [visible[:100], visible[100:200], visible[200:], [ignored_open, ignored_closed]]
+        cache = mock.Mock()
+        cache.nodes = {1: root}
+        cache.get_sub_issues.return_value = []
+        cache.get_blockers.return_value = []
+        with mock.patch.object(ceo, 'gh_json', side_effect=pages) as fetch:
+            trees, _ = ceo.trace_special_epics([root], {1: root}, set(), cache)
+        self.assertEqual(fetch.call_count, 4)
+        self.assertEqual(trees[0]['sub_issues_summary'], {'total': 300, 'completed': 0})
+        _, body = ceo.render_special_progress(trees[0], {1: root}, set(), {})
+        self.assertIn('0/300 direct sub-issues closed', body)
+
+    def test_special_summary_read_failure_fails_closed(self):
+        root = _issue(1, ['special', 'epic'], sub_total=101)
+        cache = mock.Mock()
+        cache.nodes = {1: root}
+        cache.get_sub_issues.return_value = []
+        cache.get_blockers.return_value = []
+        with mock.patch.object(ceo, 'gh_json', side_effect=[[_issue(n, []) for n in range(2, 102)], None]):
+            with self.assertRaisesRegex(ValueError, 'cannot verify special epic children'):
+                ceo.trace_special_epics([root], {1: root}, set(), cache)
+
     def test_special_tree_skips_ignored_descendants_and_counts(self):
         root = _issue(1, ['special', 'epic'], sub_total=2)
         ignored = _issue(2, ['status:ignore', 'status:ready'])
