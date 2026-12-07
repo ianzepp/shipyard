@@ -244,6 +244,9 @@ def parse_decision(raw: dict) -> dict:
 
 
 def post_infra_failure(reason: str) -> int:
+    fresh = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
+    if "status:ignore" in {lb["name"] for lb in (fresh.get("labels") or [])}:
+        return 0
     print(f"::error title=Status Reject did not complete::{reason}", file=sys.stderr)
 
     def render(attempts: int) -> str:
@@ -350,6 +353,8 @@ def main() -> int:
         return 0
 
     existing = {lb["name"] for lb in (iss.get("labels") or [])}
+    if "status:ignore" in existing:
+        return 0
     if EVENT_NAME == "issues" and LABEL not in existing:
         print(f"skipping {REPO}#{ISSUE}: {LABEL} not present")
         return 0

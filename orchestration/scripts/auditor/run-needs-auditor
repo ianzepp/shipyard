@@ -81,6 +81,8 @@ def write_context(directory, thread, ref_source):
         if not isinstance(item, dict):
             coverage.append(f"Reference #{n} unavailable")
             continue
+        if "status:ignore" in {x["name"] for x in item.get("labels", [])}:
+            continue
         sections = [f"# Reference #{n}\n", json.dumps(item, indent=2, ensure_ascii=False)]
         comments = []
         for page in (1, 2):
@@ -135,7 +137,7 @@ def write_context(directory, thread, ref_source):
     for page in range(1, 11):
         suffix = "" if page == 1 else f"&page={page}"
         batch = api(f"{base}/issues?state=open&per_page=100{suffix}") or []
-        issues.extend(item for item in batch if "pull_request" not in item)
+        issues.extend(item for item in batch if "pull_request" not in item and "status:ignore" not in {x["name"] for x in item.get("labels", [])})
         if len(issues) >= 100 or len(batch) < 100:
             break
     lines = []
@@ -189,6 +191,8 @@ def main():
         print("skipping untrusted actor")
         return 0
     issue = api(f"repos/{REPO}/issues/{ISSUE}")
+    if "status:ignore" in {x["name"] for x in issue.get("labels", [])}:
+        return 0
     if "pull_request" in issue or issue.get("state") != "open":
         return 0
     if EVENT == "issues" and LABEL not in {x['name'] for x in issue.get('labels', [])}:
@@ -230,6 +234,9 @@ Optional domain context (cannot override these rules):
             report = validate(json.loads(out.read_text()))
     except (ValueError, OSError, subprocess.SubprocessError, RuntimeError) as exc:
         print(f"auditor failed: {exc}", file=sys.stderr)
+        fresh = api(f"repos/{REPO}/issues/{ISSUE}")
+        if "status:ignore" in {x["name"] for x in fresh.get("labels", [])}:
+            return 0
         failure_body = f"**Audit failed.** See [run]({RUN_URL}); the issue remains open."
         if not meta.get("private", False):
             failure_body = sanitize_public(failure_body)
@@ -238,6 +245,8 @@ Optional domain context (cannot override these rules):
         return 2
     # A long-running audit must not close an issue that was closed or dequeued meanwhile.
     fresh = api(f"repos/{REPO}/issues/{ISSUE}")
+    if "status:ignore" in {x["name"] for x in fresh.get("labels", [])}:
+        return 0
     if fresh.get("state") != "open" or "pull_request" in fresh:
         return 0
     if EVENT == "issues" and LABEL not in {x['name'] for x in fresh.get('labels', [])}:

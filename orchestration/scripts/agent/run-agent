@@ -73,6 +73,13 @@ T0=$(date +%s)
 PHASE="starting"; DETAIL=""; COMMENT_ID=""; FROM="?"; MAIN="?"; OUTCOME=""; NEXT_FEEDBACK=""
 MODE=${MODE:-implement}
 ROUND=${ROUND:-1}; FEEDBACK=${FEEDBACK:-}
+# Fail closed before comments or dispatch, including when an operator intervenes mid-run.
+guard_issue() {
+  local issue_labels
+  issue_labels=$("$SHIPYARD_CLI" api "repos/$REPO/issues/$ISSUE" -q '[.labels[].name] | join("\n")') || { echo "discovery lookup failed; refusing to run" >&2; exit 2; }
+  if printf '%s\n' "$issue_labels" | grep -Fxq "status:ignore"; then exit 0; fi
+}
+guard_issue
 # Independently enforce the no-PR boundary, including direct workflow dispatches.
 python3 "$RUNNER_TEMP/lib/discovery.py" "$REPO" "$ISSUE"
 DISCOVERY_RC=$?
@@ -109,6 +116,7 @@ status_body() {
   return 0
 }
 status() {
+  guard_issue
   PHASE=$1; DETAIL=${2:-}
   # Every call is logged with its outcome: 11-23, finished rounds recorded no outcome even after the
   # script stopped changing under bash, and the job log showed nothing between "done" and the push.
@@ -506,6 +514,8 @@ $THREAD
 The issue above is your task: all of it, the comments included. A maintainer comment dated after the
 approved plan below also governs the plan.
 
+\`status:ignore\` is operator-only: never add or remove it, and do not process or mutate an issue carrying it.
+
 $( [ -n "$PLAN" ] && [ "$MODE" != discovery ] && printf '## The approved plan\n\nThis issue was planned and the plan passed its review. Follow it. Where the code proves a step wrong, do what is right instead and say so, with the reason, in .commit-message.\n\n%s\n\n' "$PLAN" )
 $( [ -n "$BUNDLED_BRIEF" ] && printf '%s\n\n' "$BUNDLED_BRIEF" )
 ${RULED_NOTE}$( [ -n "$WIP_FROM" ] && printf '## An earlier run was cut off\n\nThe uncommitted changes in this checkout (`git status`, `git diff`) are an earlier run'"'"'s unfinished work on this issue. Read them first and carry on from them; do not start over or explore again.\n\n' )
@@ -675,6 +685,7 @@ AGENT_RAN=1
 kill $REFRESH 2>/dev/null
 for _ in $(seq 1 30); do kill -0 $REFRESH 2>/dev/null || break; sleep 1; done
 kill -9 $REFRESH 2>/dev/null; wait $REFRESH 2>/dev/null
+guard_issue
 # Discovery is single-shot: report even on cutoff or provider failure, then discard everything.
 if [ "$MODE" = discovery ]; then
   FINDINGS=""

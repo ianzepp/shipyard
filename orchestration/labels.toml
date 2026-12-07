@@ -32,6 +32,11 @@ color = "0052cc"
 description = "Claimed by an implementing agent lane"
 
 [[labels]]
+name = "status:ignore"
+color = "cfd3d7"
+description = "Operator-only: never processed, mutated, or auto-labeled by Shipyard"
+
+[[labels]]
 name = "status:parked"
 color = "cfd3d7"
 description = "Paused waiting on human input or external blocker"

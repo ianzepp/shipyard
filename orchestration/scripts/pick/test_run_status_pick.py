@@ -114,6 +114,14 @@ class StatusPickTest(unittest.TestCase):
         # A stuck PR and its claimed issue are not counted twice.
         self.assertEqual(self.claimed_writes(), [(10, ['agent:t2', 'status:claimed'])])
 
+    def test_ignored_candidate_is_not_claimed_or_counted(self):
+        self.toml = b'[repo]\nmax_concurrent_prs = 1\n'
+        self.claimed = [issue(5, ['status:claimed', 'status:ignore'])]
+        self.pick = [issue(10, ['status:pick', 'priority:p0', 'status:ignore']),
+                     issue(11, ['status:pick', 'priority:p1'])]
+        runner.main()
+        self.assertEqual(self.claimed_writes(), [(11, ['agent:t2', 'status:claimed'])])
+
     def test_cap_reached_claims_nothing(self):
         self.toml = b'[repo]\nmax_concurrent_prs = 2\n'
         self.prs = [pr(1, 1)]

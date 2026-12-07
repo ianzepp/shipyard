@@ -19,6 +19,7 @@ DEFAULT_SKIP_LABELS = frozenset({
     "epic",
     "other-repo",
     "status:releasing",
+    "status:ignore",
     "needs:ceo",
     "ceo-report",
     "cto-report",
@@ -627,11 +628,22 @@ def managed_branch_prefixes(repo_root: str | Path | None = None, *, cfg: dict | 
     return tuple(dict.fromkeys((branch_prefix(repo_root, cfg=cfg), "agent")))
 
 
+def managed_branch_issue(head: str, prefixes: tuple[str, ...]) -> int | None:
+    """Parse an issue number from any supported managed branch form."""
+    for prefix in prefixes:
+        match = re.fullmatch(re.escape(prefix) + r"/issue-([1-9][0-9]*)(?:[-/][A-Za-z0-9._/-]+)?", head)
+        if match:
+            return int(match.group(1))
+    return None
+
+
 def gate_labels(repo_root: str | Path | None = None, *, cfg: dict | None = None) -> tuple[str, str]:
     """Optional `(gate_label, gate_ruled_label)` pair (e.g. `language` / `language:ruled`)."""
     repo = _reconcile_repo(repo_root, cfg)
     gate = str(repo.get("gate_label") or os.environ.get("SHIPYARD_GATE_LABEL") or "").strip()
     ruled = str(repo.get("gate_ruled_label") or os.environ.get("SHIPYARD_GATE_RULED_LABEL") or "").strip()
+    if "status:ignore" in (gate, ruled):
+        raise ValueError("status:ignore is operator-only")
     if gate and not ruled:
         ruled = f"{gate}:ruled"
     return gate, ruled
@@ -661,6 +673,8 @@ def passes_config(repo_root: str | Path | None = None, *, cfg: dict | None = Non
     for label, settings in passes.items():
         if not isinstance(label, str) or not label or label != label.strip():
             raise ValueError("pass label must be a non-empty string without surrounding whitespace")
+        if label == "status:ignore":
+            raise ValueError("status:ignore is operator-only")
         if not isinstance(settings, dict):
             raise ValueError(f"pass {label!r} must be a table")
         enabled = settings.get("enabled", True)
@@ -685,6 +699,8 @@ def passes_config(repo_root: str | Path | None = None, *, cfg: dict | None = Non
             if not isinstance(value, list) or any(not isinstance(x, str) or not x.strip() for x in value):
                 raise ValueError(f"pass {label!r} {key} must be a list of non-empty strings")
             normalized[key] = list(value)
+        if any("status:ignore" in normalized[key] for key in ("child_labels", "on_complete_labels")):
+            raise ValueError("status:ignore is operator-only")
         for path in normalized["skills"]:
             _pass_path(path, "skills")
         prompt = normalized["prompt"]

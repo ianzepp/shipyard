@@ -120,6 +120,14 @@ class SweepTests(unittest.TestCase):
         with patch.object(clock, 'api', side_effect=self.api):
             clock.sweep('o/r', dry)
 
+    def test_ignore_suppresses_claim_recovery_and_pr_dispatch(self):
+        self.setup_data()
+        self.prs = [self.pr(13, 3)]
+        self.linked[3]['labels'].append({'name': 'status:ignore'})
+        self.issues[0]['labels'].append({'name': 'status:ignore'})
+        self.run_sweep()
+        self.assertFalse(any(method != 'GET' for _, method, _ in self.calls))
+
     def test_all_sweeps(self):
         self.setup_data()
         self.run_sweep()
@@ -336,6 +344,11 @@ class PassSweepTests(unittest.TestCase):
         self.comments = [{'body': '- [ ] #11 Fix\n\n<!-- shipyard-pass:pass:a round:1 -->',
                           'user': {'login': 'github-actions[bot]'}}]
         self.subs = [{'number': 11, 'state': 'closed'}]
+
+    def test_ignored_pass_issue_is_never_dispatched(self):
+        self.issue['labels'].append({'name': 'status:ignore'})
+        self.run_pass()
+        self.assertFalse(self.writes)
 
     def test_due_never_run_and_closed_round(self):
         self.run_pass()
@@ -870,6 +883,11 @@ class StageRecoveryTests(unittest.TestCase):
         self.calls.clear()
         self.runs.pop()
         self.assertEqual(self.recover(), ['3'])
+
+    def test_ignored_issue_is_not_dispatched(self):
+        self.issues[1]['labels'].append({'name': 'status:ignore'})
+        self.assertEqual(self.recover(), ['2', '3'])
+        self.assertFalse(any('/issues/1/timeline?' in e for e, _, _ in self.calls))
 
     def test_skip_guards_and_linked_pr(self):
         self.issues[1]['labels'].append({'name': 'custom:hold'})

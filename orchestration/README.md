@@ -4,6 +4,10 @@ Reusable, org-agnostic GitHub Actions workflows and pipeline scripts for turning
 
 > Looking for an agent-executable onboarding runbook? See [`skills/onboard/SKILL.md`](../skills/onboard/SKILL.md).
 
+## Operator-only ignore label
+
+`status:ignore` is exclusively managed by operators. Shipyard and its agents must never add or remove it, process or mutate an issue carrying it, or dispatch work for it.
+
 ## Forge REST API
 
 `orchestration/shipyard api` is the forge abstraction seam used by orchestration

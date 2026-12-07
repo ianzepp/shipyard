@@ -101,6 +101,7 @@ if sys.argv[1] == '--resolve':
  print("PI_MODEL=test; PI_THINKING=''; TOML_BUDGET_S=10; FORMAT=pi-json")
  sys.exit(0)
 pathlib.Path(os.environ['TEST_ROOT'], 'brief').write_text(pathlib.Path(sys.argv[2]).read_text())
+if os.environ['TEST_KIND'] == 'ignore_after': pathlib.Path(os.environ['TEST_ROOT'], 'ignore_now').touch()
 if os.environ['TEST_KIND'] != 'clean':
  pathlib.Path('tracked').write_text('experiment ' + 'x'*15000)
  pathlib.Path('new').write_text('local experiment')
@@ -121,7 +122,7 @@ if os.environ['TEST_KIND'] == 'postfail' and any(x.startswith('body=<!-- discove
 if any(x.endswith('/issues/123') for x in args):
  if os.environ.get('LOOKUP_ERROR'):
   print('HTTP 500', file=sys.stderr); sys.exit(1)
- if '-q' in args: print('issue')
+ if '-q' in args: print('status:ignore' if os.environ['TEST_KIND'] == 'ignored' or (os.environ['TEST_KIND'] == 'ignore_after' and os.path.exists(os.environ['TEST_ROOT'] + '/ignore_now')) else 'issue')
  else: print(json.dumps({'number':123,'labels':[{'name':'discovery'}]}))
 elif any('/comments' in x for x in args) and '-f' in args: print('42')
 ''')
@@ -201,6 +202,21 @@ exec "$REAL_GIT" "$@"
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertTrue(any('agent-outcome: discovery-incomplete' in a for c in calls for a in c))
         self.assertFalse(clean)
+
+    def test_ignore_added_during_agent_prevents_report_and_dispatch(self):
+        result, calls, _, brief, _ = self.run_agent(kind='ignore_after')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(brief)
+        self.assertFalse(any('body=<!-- discovery-report' in arg for call in calls for arg in call))
+        self.assertFalse(any('pulls' in arg for call in calls for arg in call))
+        last_read = max(i for i, call in enumerate(calls) if any(x.endswith('/issues/123') for x in call))
+        self.assertFalse(any('-f' in call or '-X' in call for call in calls[last_read + 1:]))
+
+    def test_ignored_issue_never_invokes_agent_or_posts(self):
+        result, calls, _, brief, _ = self.run_agent(kind='ignored')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(brief, '')
+        self.assertFalse(any('-f' in call or '-X' in call for call in calls))
 
     def test_lookup_error_fails_before_agent(self):
         result, calls, gitcalls, brief, _ = self.run_agent(lookup_error=True)

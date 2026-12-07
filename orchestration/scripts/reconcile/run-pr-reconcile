@@ -83,11 +83,7 @@ class Reconciler:
         head = pr.get('head') or {}
         if ((head.get('repo') or {}).get('full_name') or '').lower() != self.repo.lower():
             return None
-        for prefix in self.prefixes:
-            match = re.fullmatch(re.escape(prefix) + r'/issue-([1-9][0-9]*)(?:[-/][A-Za-z0-9._/-]+)?', head.get('ref') or '')
-            if match:
-                return int(match.group(1))
-        return None
+        return config.managed_branch_issue(head.get('ref') or '', self.prefixes)
 
     def active(self, branch, issue):
         for status in ('queued', 'in_progress'):
@@ -235,6 +231,14 @@ class Reconciler:
             return
         if self.public and not self.trusted((pr.get('user') or {}).get('login', '')):
             return
+        try:
+            linked = api(f'{self.base}/issues/{self.branch_issue(pr)}')
+        except RuntimeError as exc:
+            if '404' not in str(exc):
+                raise
+            linked = {}
+        if 'status:ignore' in labels(linked):
+            return
         # Each claim is a commit containing its owner and dispatch phase.
         # Ref creation and non-force fast-forwards serialize competing runs.
         ref = f'heads/shipyard-reconcile-lock/pr-{number}'
@@ -279,6 +283,8 @@ class Reconciler:
             if '404' not in str(exc):
                 raise
             linked = {}
+        if 'status:ignore' in labels(linked):
+            return
         if linked:
             try:
                 discovery_issue = discovery.is_discovery(self.repo, issue, api, issue=linked)
