@@ -39,6 +39,7 @@ def labels(issue):
 def eligible(issue):
     summary = issue.get('issue_dependencies_summary')
     return (issue.get('state') == 'open' and 'pull_request' not in issue
+            and 'status:ignore' not in labels(issue)
             and isinstance(summary, dict) and type(summary.get('blocked_by')) is int
             and summary['blocked_by'] == 0)
 
@@ -119,11 +120,15 @@ def resolve(repo, event, action, number, trigger, actor):
         if eligible(issue) and (event == 'workflow_dispatch' or trigger in labels(issue)):
             return (issue['number'], trigger)
         if (event == 'workflow_dispatch' and issue.get('state') == 'open' and 'pull_request' not in issue
+                and 'status:ignore' not in labels(issue)
                 and unfinished_plan(number, trigger)):
             return (issue['number'], trigger)
         return None
 
     if event != 'issues' or action != 'closed':
+        return None
+    source = api(f'{base}/issues/{number}')
+    if 'status:ignore' in labels(source):
         return None
     parent = optional(f'{base}/issues/{number}/parent')
     candidates = [parent] if isinstance(parent, dict) else []

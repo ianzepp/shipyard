@@ -135,6 +135,8 @@ def main() -> int:
         return 0
 
     existing = {lb["name"] for lb in (iss.get("labels") or [])}
+    if "status:ignore" in existing:
+        return 0
     auto_reason = AUTO if AUTO in existing else next((p for p in ("priority:p0", "priority:p1") if p in existing), "")
     if READY not in existing or not auto_reason:
         print(f"skipping {REPO}#{ISSUE}: requires {READY} plus {AUTO} or priority:p0/p1 (have: {sorted(existing)})")
@@ -160,6 +162,9 @@ def main() -> int:
         print(f"skipping {REPO}#{ISSUE}: issue already has an open PR")
         return 0
 
+    fresh = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
+    if "status:ignore" in {lb["name"] for lb in (fresh.get("labels") or [])}:
+        return 0
     added_pick = PICK not in existing
     if added_pick:
         gh("api", f"repos/{REPO}/issues/{ISSUE}/labels", "-f", f"labels[]={PICK}")

@@ -235,6 +235,15 @@ class Reconciler:
             return
         if self.public and not self.trusted((pr.get('user') or {}).get('login', '')):
             return
+        issue = self.branch_issue(pr)
+        try:
+            linked = api(f'{self.base}/issues/{issue}')
+        except RuntimeError as exc:
+            if '404' not in str(exc):
+                raise
+            linked = {}
+        if linked and 'status:ignore' in labels(linked):
+            return
         # Each claim is a commit containing its owner and dispatch phase.
         # Ref creation and non-force fast-forwards serialize competing runs.
         ref = f'heads/shipyard-reconcile-lock/pr-{number}'
@@ -279,6 +288,8 @@ class Reconciler:
             if '404' not in str(exc):
                 raise
             linked = {}
+        if linked and 'status:ignore' in labels(linked):
+            return
         if linked:
             try:
                 discovery_issue = discovery.is_discovery(self.repo, issue, api, issue=linked)

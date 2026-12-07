@@ -287,6 +287,8 @@ def main():
     if not issue or issue.get('pull_request'):
         human('Linked issue does not exist')
         return
+    if 'status:ignore' in labels(issue):
+        return
     sha = pr['head']['sha']
     checks = api(f'{base}/commits/{sha}/check-runs?per_page=100&filter=all', paginate=True)
     statuses = api(f'{base}/commits/{sha}/statuses?per_page=100', paginate=True)
@@ -306,6 +308,10 @@ def main():
                           'earlier_rulings': [c for c in issue_comments[:-100] if '**Ruling:**' in (c.get('body') or '')],
                           'diff': diff, 'main_log': log}, default=str)
     v = model(context)
+    # The operator may halt this issue during diagnosis, regardless of verdict.
+    issue = api(linked_path)
+    if 'status:ignore' in labels(issue):
+        return
     action = v['verdict']
     if action == 'needs-human':
         human(v['summary'], v['rationale']); return
@@ -322,6 +328,8 @@ def main():
     if not failure and action in ('merge', 'unblock-issue'):
         try:
             issue = api(linked_path)
+            if 'status:ignore' in labels(issue):
+                return
             if issue and issue.get('pull_request'): issue = None
         except RuntimeError as exc:
             if '404' not in str(exc): raise

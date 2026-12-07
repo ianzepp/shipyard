@@ -311,6 +311,8 @@ def main() -> int:
         print(f"skipping {REPO}#{ISSUE}: issue is {iss.get('state')}")
         return 0
     existing = {lb["name"] for lb in (iss.get("labels") or [])}
+    if "status:ignore" in existing:
+        return 0
     if EVENT_NAME == "issues" and LABEL not in existing:
         print(f"skipping {REPO}#{ISSUE}: {LABEL} already cleared")
         return 0
@@ -402,6 +404,10 @@ def main() -> int:
             raise
         print(f"status-claimed: discovery launch failed: {err}", file=sys.stderr)
         proc = subprocess.CompletedProcess([], 1)
+    # The operator may have halted the issue while the worker was running.
+    fresh = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
+    if "status:ignore" in {lb["name"] for lb in (fresh.get("labels") or [])}:
+        return 0
     if discovery_mode:
         marker = f"<!-- agent-outcome: discovery run:{RUN_ID} -->"
         try:

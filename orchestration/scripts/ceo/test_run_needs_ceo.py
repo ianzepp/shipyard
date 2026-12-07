@@ -108,6 +108,7 @@ class ConfiguredTriggerTests(unittest.TestCase):
                 {'issue': 3, 'add': ['custom-protected']},
             ]}
             with mock.patch.object(configured_ceo, 'ISSUE', 100), \
+                 mock.patch.object(configured_ceo, 'gh_json', side_effect=lambda *a, **kw: state['by_num'][int(a[-1].rsplit('/', 1)[-1])]), \
                  mock.patch.object(configured_ceo, 'add_labels') as add:
                 executed, rejected = configured_ceo.execute_plan(plan, state, dry_run=False)
             self.assertEqual(len(executed), 2)
@@ -789,7 +790,7 @@ class ScheduledCeoTests(unittest.TestCase):
             ],
         }
         with mock.patch.object(ceo, "REPO", "o/r"), mock.patch.object(ceo, "ISSUE", 11062), \
-             mock.patch.object(ceo, "gh") as mock_gh:
+             mock.patch.object(ceo, "gh_json", return_value=ready), mock.patch.object(ceo, "gh") as mock_gh:
             executed, rejected = ceo.execute_plan(plan, state, dry_run=False)
         self.assertEqual(executed, [])
         self.assertEqual(len(rejected), 2)
@@ -806,6 +807,148 @@ class ScheduledCeoTests(unittest.TestCase):
         # Still wakes up if a stuck PR needs resolution while draining.
         state["stuck_agent_prs"] = [{"number": 99}]
         self.assertIsNone(ceo.evaluate_fail_fast(state))
+
+
+class OperatorIgnoreTests(unittest.TestCase):
+    def test_rejects_add_remove_and_mutations_on_ignored_issue(self):
+        self.assertIn('status:ignore', ceo.PROTECTED_LABELS)
+        self.assertIn('status:ignore', ceo.FORBIDDEN_REMOVE_LABELS)
+        state = _base_state({1: _issue(1, []), 2: _issue(2, []),
+                             3: _issue(3, ['status:ignore', 'status:ready'])})
+        plan = {'label_ops': [{'issue': 1, 'add': ['status:ignore']},
+                              {'issue': 2, 'remove': ['status:ignore']},
+                              {'issue': 3, 'add': ['status:pick'], 'comment': 'no'}],
+                'close_ops': [{'issue': 3, 'state_reason': 'completed'}]}
+        with mock.patch.object(ceo, 'ISSUE', 100), mock.patch.object(ceo, 'gh') as write, \
+             mock.patch.object(ceo, 'gh_json', side_effect=lambda *a, **kw: state['by_num'][int(a[-1].rsplit('/', 1)[-1])]), \
+             mock.patch.object(ceo, 'add_labels') as add, mock.patch.object(ceo, 'delete_label') as delete:
+            executed, rejected = ceo.execute_plan(plan, state)
+        self.assertEqual(executed, [])
+        self.assertEqual(len(rejected), 4)
+        write.assert_not_called(); add.assert_not_called(); delete.assert_not_called()
+
+    def test_operator_halt_during_board_pass_wins_over_snapshot(self):
+        state = _base_state({1: _issue(1, ['status:ready'])})
+        fresh = _issue(1, ['status:ready', 'status:ignore'])
+        with mock.patch.object(ceo, 'ISSUE', 100), mock.patch.object(ceo, 'gh_json', return_value=fresh), \
+             mock.patch.object(ceo, 'gh') as write, mock.patch.object(ceo, 'add_labels') as add:
+            executed, rejected = ceo.execute_plan({'label_ops': [{'issue': 1, 'add': ['status:pick']}]}, state)
+        self.assertEqual(executed, [])
+        self.assertEqual(len(rejected), 1)
+        write.assert_not_called(); add.assert_not_called()
+
+    def test_ignored_linked_issue_blocks_suffixed_managed_pr(self):
+        pr = {'state': 'OPEN', 'headRefName': 'shipyard/issue-3-retry',
+              'labels': [{'name': 'status:stuck'}], 'isCrossRepository': False}
+        with mock.patch.object(ceo, '_fetch_pr_rest', return_value=pr), \
+             mock.patch.object(ceo, 'gh_json', return_value=_issue(3, ['status:ignore'])), \
+             mock.patch.object(ceo, 'gh') as write:
+            executed, rejected = ceo.execute_plan({'decision': 'act', 'pr_ops': [{'pr': 10, 'action': 'close'}]}, _base_state({}))
+        self.assertEqual(executed, [])
+        self.assertEqual(len(rejected), 1)
+        write.assert_not_called()
+
+    def test_ignored_ceo_issue_is_not_finalized(self):
+        ignored = _issue(9, ['status:ignore', 'needs:ceo'])
+        with mock.patch.object(ceo, 'ISSUE', 9), mock.patch.object(ceo, 'gh_json', return_value=ignored), \
+             mock.patch.object(ceo, 'gh') as write, mock.patch.object(ceo, 'delete_label') as delete:
+            ceo.finalize_issue('report', 'summary')
+        write.assert_not_called(); delete.assert_not_called()
+
+    def test_fetch_snapshot_excludes_all_ignored_categories(self):
+        issues = [_issue(1, ['status:ignore', 'status:pick']),
+                  _issue(2, ['status:ignore', 'needs:human']),
+                  _issue(3, ['status:ignore', 'status:ready']),
+                  _issue(4, ['status:ignore', 'special']), _issue(5, ['status:ready'])]
+        with mock.patch.object(ceo, 'gh_json', return_value=issues), mock.patch.object(ceo, 'ISSUE', 100):
+            result = ceo.fetch_open_issues(False)
+        self.assertEqual([i['number'] for i in result], [5])
+
+    def test_snapshot_counts_exclude_ignored_backlog(self):
+        issues = [_issue(1, ['status:ignore', 'status:pick'], blocked_by=1),
+                  _issue(2, ['status:ignore', 'needs:human']),
+                  _issue(3, ['status:ignore', 'status:ready']),
+                  _issue(4, ['status:ignore']), _issue(5, ['status:ready'])]
+        with mock.patch.object(ceo, 'ISSUE', 100), mock.patch.object(ceo, 'gh_json', return_value=issues), \
+             mock.patch.object(ceo, 'fetch_open_prs', return_value=[]), \
+             mock.patch.object(ceo, 'fetch_active_runs', return_value={'by_workflow': {}, 'agent_busy_issues': set()}):
+            state = ceo.collect_repo_state(_issue(100, []), False, {'triage': True, 'status_pick': True})
+        metrics = state['metrics']
+        self.assertEqual(metrics['total_open_issues'], 1)
+        self.assertEqual(metrics['actionable_ready'], 1)
+        for key in ('blocked_pick', 'blocked_ready', 'needs_human', 'unlabeled_leaf'):
+            self.assertEqual(metrics[key], 0, key)
+
+    def test_special_checklist_summary_excludes_ignored_open_and_closed(self):
+        root = _issue(1, ['special', 'epic'])
+        root['body'] = '- [ ] #2\n- [x] #3\n- [ ] #4'
+        ignored_open = _issue(2, ['status:ignore'])
+        ignored_closed = _issue(3, ['status:ignore'], state='closed')
+        visible = _issue(4, ['status:ready'])
+        cache = mock.Mock()
+        cache.nodes = {1: root, 4: visible}
+        cache.get_sub_issues.side_effect = lambda n: [visible] if n == 1 else []
+        cache.get_blockers.return_value = []
+        def fetch(*args, **kwargs):
+            return {'2': ignored_open, '3': ignored_closed}[args[-1].rsplit('/', 1)[-1]]
+        with mock.patch.object(ceo, 'gh_json', side_effect=fetch):
+            trees, _ = ceo.trace_special_epics([root], {1: root, 4: visible}, set(), cache)
+        self.assertEqual(trees[0]['sub_issues_summary'], {'total': 1, 'completed': 0})
+
+    def test_special_summary_excludes_closed_ignored_children(self):
+        root = _issue(1, ['special', 'epic'], sub_total=3, sub_done=1)
+        closed = _issue(2, ['status:ignore'], state='closed')
+        ignored = _issue(3, ['status:ignore'])
+        visible = _issue(4, ['status:ready'])
+        cache = mock.Mock()
+        cache.nodes = {1: root, 4: visible}
+        cache.get_sub_issues.side_effect = lambda n: [ignored, visible] if n == 1 else []
+        cache.get_blockers.return_value = []
+        with mock.patch.object(ceo, 'gh_json', return_value=[closed, ignored, visible]):
+            trees, _ = ceo.trace_special_epics([root], {1: root, 4: visible}, set(), cache)
+        self.assertEqual(trees[0]['sub_issues_summary'], {'total': 1, 'completed': 0})
+
+    def test_special_summary_checks_children_after_page_three(self):
+        root = _issue(1, ['special', 'epic'], sub_total=302, sub_done=1)
+        visible = [_issue(n, []) for n in range(2, 302)]
+        ignored_open = _issue(302, ['status:ignore'])
+        ignored_closed = _issue(303, ['status:ignore'], state='closed')
+        pages = [visible[:100], visible[100:200], visible[200:], [ignored_open, ignored_closed]]
+        cache = mock.Mock()
+        cache.nodes = {1: root}
+        cache.get_sub_issues.return_value = []
+        cache.get_blockers.return_value = []
+        with mock.patch.object(ceo, 'gh_json', side_effect=pages) as fetch:
+            trees, _ = ceo.trace_special_epics([root], {1: root}, set(), cache)
+        self.assertEqual(fetch.call_count, 4)
+        self.assertEqual(trees[0]['sub_issues_summary'], {'total': 300, 'completed': 0})
+        _, body = ceo.render_special_progress(trees[0], {1: root}, set(), {})
+        self.assertIn('0/300 direct sub-issues closed', body)
+
+    def test_special_summary_read_failure_fails_closed(self):
+        root = _issue(1, ['special', 'epic'], sub_total=101)
+        cache = mock.Mock()
+        cache.nodes = {1: root}
+        cache.get_sub_issues.return_value = []
+        cache.get_blockers.return_value = []
+        with mock.patch.object(ceo, 'gh_json', side_effect=[[_issue(n, []) for n in range(2, 102)], None]):
+            with self.assertRaisesRegex(ValueError, 'cannot verify special epic children'):
+                ceo.trace_special_epics([root], {1: root}, set(), cache)
+
+    def test_special_tree_skips_ignored_descendants_and_counts(self):
+        root = _issue(1, ['special', 'epic'], sub_total=2)
+        ignored = _issue(2, ['status:ignore', 'status:ready'])
+        visible = _issue(3, ['status:ready'])
+        cache = mock.Mock()
+        cache.nodes = {1: root, 2: ignored, 3: visible}
+        cache.get_sub_issues.side_effect = lambda n: [ignored, visible] if n == 1 else []
+        cache.get_blockers.return_value = []
+        with mock.patch.object(ceo, 'gh_json', return_value=[ignored, visible]):
+            trees, nums = ceo.trace_special_epics([root], {1: root, 3: visible}, set(), cache)
+        self.assertEqual(nums, {1, 3})
+        self.assertEqual({x['number'] for x in trees[0]['nodes']}, {1, 3})
+        self.assertEqual(trees[0]['sub_issues_summary']['total'], 1)
+        self.assertNotIn(2, trees[0]['actionable_nums'])
 
 
 if __name__ == "__main__":

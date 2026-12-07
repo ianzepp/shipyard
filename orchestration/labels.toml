@@ -2,6 +2,11 @@
 # Applied idempotently by `orchestration/bootstrap <owner/repo> --labels`.
 
 [[labels]]
+name = "status:ignore"
+color = "cfd3d7"
+description = "Operator-only: Shipyard completely ignores this issue"
+
+[[labels]]
 name = "status:triage"
 color = "fbca04"
 description = "Queued for automated triage"

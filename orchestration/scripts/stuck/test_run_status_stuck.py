@@ -80,6 +80,24 @@ class RecoveryTests(unittest.TestCase):
         self.assertFalse(any(m == 'DELETE' and 'status%3Astuck' in p for p, m, _ in self.writes()))
         self.assertFalse(any(p.endswith('/merge') or m == 'PATCH' for p, m, _ in self.writes()))
 
+    def test_ignored_linked_issue_has_no_pr_actions(self):
+        self.issue['labels'].append({'name': 'status:ignore'})
+        runner.main()
+        self.assertEqual(self.writes(), [])
+        self.model_mock.assert_not_called()
+
+    def test_ignored_during_diagnosis_stops_every_verdict(self):
+        for verdict in ('merge', 'close', 'unblock-issue', 'needs-human'):
+            with self.subTest(verdict=verdict):
+                self.calls.clear()
+                self.issue['labels'] = []
+                def halt(context):
+                    self.issue['labels'].append({'name': 'status:ignore'})
+                    return {'verdict': verdict, 'summary': 'Diagnosis', 'rationale': []}
+                self.model_mock.side_effect = halt
+                runner.main()
+                self.assertEqual(self.writes(), [])
+
     def test_merge(self):
         runner.main()
         self.assertIn(('repos/org/repo/pulls/42/merge', 'PUT', {'merge_method': 'squash', 'sha': SHA}), self.writes())

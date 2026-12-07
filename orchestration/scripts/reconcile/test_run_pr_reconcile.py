@@ -117,6 +117,12 @@ class ReconcileTest(unittest.TestCase):
     def writes(self, suffix):
         return [(m, d) for p, m, d in self.calls if p.endswith(suffix) and m != 'GET']
 
+    def test_ignored_issue_blocks_all_pr_and_issue_actions(self):
+        self.issue['labels'].append({'name': 'status:ignore'})
+        self.run_pr()
+        mutations = [(p, m) for p, m, _ in self.calls if m != 'GET']
+        self.assertEqual(mutations, [])
+
     def test_discovery_blocks_merge_and_dispatch_and_warns_once(self):
         for inherited in (False, True):
             for condition in ('green', 'failed', 'conflict'):

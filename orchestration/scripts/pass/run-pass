@@ -101,6 +101,7 @@ def child_comments(base, number, bots, cache, budget):
 def active(issue, label):
     summary = issue.get('issue_dependencies_summary')
     return (issue.get('state') == 'open' and 'pull_request' not in issue
+            and 'status:ignore' not in {x.get('name') for x in issue.get('labels', []) if isinstance(x, dict)}
             and label in {x.get('name') for x in issue.get('labels', []) if isinstance(x, dict)}
             and isinstance(summary, dict) and type(summary.get('blocked_by')) is int
             and summary['blocked_by'] == 0)
@@ -467,6 +468,8 @@ def apply_plan(base, parent, label, settings, round_no, result, existing, journa
     used = set()
     for child in children:
         old = by_key.get(child['key']) or by_title.get(child['title'].strip().casefold())
+        if old and 'status:ignore' in {x.get('name') for x in old.get('labels', []) if isinstance(x, dict)}:
+            raise ValueError('plan matches an operator-ignored issue')
         if old and old['number'] in used:
             raise ValueError('multiple plan children match the same existing issue')
         if old:
@@ -569,7 +572,7 @@ def main():
     if settings is None:
         return 0
     issue = api(f'{base}/issues/{number}')
-    if issue.get('state') != 'open' or 'pull_request' in issue:
+    if issue.get('state') != 'open' or 'pull_request' in issue or 'status:ignore' in {x.get('name') for x in issue.get('labels', []) if isinstance(x, dict)}:
         return 0
     comments = api(f'{base}/issues/{number}/comments?per_page=100', paginate=True)
     bots = config.trusted_bots(cfg=cfg)

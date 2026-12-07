@@ -73,6 +73,16 @@ T0=$(date +%s)
 PHASE="starting"; DETAIL=""; COMMENT_ID=""; FROM="?"; MAIN="?"; OUTCOME=""; NEXT_FEEDBACK=""
 MODE=${MODE:-implement}
 ROUND=${ROUND:-1}; FEEDBACK=${FEEDBACK:-}
+# Fail closed before any status comment or dispatch work on an operator-ignored issue.
+ensure_not_ignored() {
+  local labels
+  labels=$("$SHIPYARD_CLI" api "repos/$REPO/issues/$ISSUE" -q '[.labels[].name] | join("\n")') || { echo "cannot read issue labels" >&2; exit 2; }
+  if printf '%s\n' "$labels" | grep -Fxq "status:ignore"; then
+    echo "run-agent: issue is operator-ignored"
+    exit 0
+  fi
+}
+ensure_not_ignored
 # Independently enforce the no-PR boundary, including direct workflow dispatches.
 python3 "$RUNNER_TEMP/lib/discovery.py" "$REPO" "$ISSUE"
 DISCOVERY_RC=$?
@@ -109,6 +119,7 @@ status_body() {
   return 0
 }
 status() {
+  ensure_not_ignored
   PHASE=$1; DETAIL=${2:-}
   # Every call is logged with its outcome: 11-23, finished rounds recorded no outcome even after the
   # script stopped changing under bash, and the job log showed nothing between "done" and the push.
@@ -503,6 +514,8 @@ $THREAD
 
 # Your task
 
+`status:ignore` is operator-only: never add or remove it, or touch any issue carrying it.
+
 The issue above is your task: all of it, the comments included. A maintainer comment dated after the
 approved plan below also governs the plan.
 
@@ -675,6 +688,8 @@ AGENT_RAN=1
 kill $REFRESH 2>/dev/null
 for _ in $(seq 1 30); do kill -0 $REFRESH 2>/dev/null || break; sleep 1; done
 kill -9 $REFRESH 2>/dev/null; wait $REFRESH 2>/dev/null
+# Stop before reporting, pushing, or opening a PR if an operator halted the run.
+ensure_not_ignored
 # Discovery is single-shot: report even on cutoff or provider failure, then discard everything.
 if [ "$MODE" = discovery ]; then
   FINDINGS=""

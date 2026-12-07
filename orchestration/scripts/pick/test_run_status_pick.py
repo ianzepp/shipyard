@@ -91,7 +91,7 @@ class StatusPickTest(unittest.TestCase):
             return '{}'
         if method == 'GET' and suffix.startswith('/issues/'):
             number = int(suffix.rsplit('/', 1)[-1])
-            return json.dumps(self.details[number])
+            return json.dumps(self.details.get(number) or next(i for i in self.pick if i['number'] == number))
         raise AssertionError((path, method))
 
     def claimed_writes(self):
@@ -112,6 +112,37 @@ class StatusPickTest(unittest.TestCase):
         runner.main()
         # One active PR plus two claimed issues without PRs leaves one slot.
         # A stuck PR and its claimed issue are not counted twice.
+        self.assertEqual(self.claimed_writes(), [(10, ['agent:t2', 'status:claimed'])])
+
+    def test_newly_ignored_candidate_is_rechecked_before_claim(self):
+        self.toml = b'[repo]\nmax_concurrent_prs = 1\n'
+        self.pick = [issue(9, ['status:pick']), issue(10, ['status:pick'])]
+        self.details[9] = issue(9, ['status:pick', 'status:ignore'])
+        runner.main()
+        self.assertEqual(self.claimed_writes(), [(10, ['agent:t2', 'status:claimed'])])
+
+    def test_ignored_event_does_not_sweep_other_candidates(self):
+        runner.ISSUE = '9'
+        self.details[9] = issue(9, ['status:ignore', 'status:pick'])
+        self.pick = [issue(10, ['status:pick'])]
+        with mock.patch.object(runner, 'read_config') as config_read:
+            runner.main()
+        config_read.assert_not_called()
+        self.assertEqual(self.claimed_writes(), [])
+
+    def test_event_issue_read_failure_stops_sweep(self):
+        runner.ISSUE = '9'
+        with mock.patch.object(runner, 'api', side_effect=RuntimeError('offline')), \
+             mock.patch.object(runner, 'read_config') as config_read:
+            with self.assertRaisesRegex(RuntimeError, 'offline'):
+                runner.main()
+        config_read.assert_not_called()
+
+    def test_ignored_issue_is_not_claimed_or_counted_as_busy(self):
+        self.toml = b'[repo]\nmax_concurrent_prs = 1\n'
+        self.claimed = [issue(2, ['status:claimed', 'status:ignore'])]
+        self.pick = [issue(9, ['status:pick', 'status:ignore']), issue(10, ['status:pick'])]
+        runner.main()
         self.assertEqual(self.claimed_writes(), [(10, ['agent:t2', 'status:claimed'])])
 
     def test_cap_reached_claims_nothing(self):
