@@ -80,11 +80,21 @@ green:
    `head` SHA, and executed verification results, then close `#<draft-issue>`
    (`gh issue close #<draft-issue> --reason completed`) so the `blocked_by`
    edges on both `review-*` issues clear immediately.
-3. **Dispatch Wave 3 (`review-technical` and `review-community`):** Comment the
-   manuscript PR URL and frozen `head` SHA onto both review child issues and
-   trigger them on two distinct `t0` model routes (applying `needs:auditor`,
-   triggering the repo's review workflow dispatch, or applying `status:pick`
-   per the charter's Wave 3 dispatch rule).
+3. **Hand off Wave 3 (`review-technical` and `review-community`) for two
+   distinct `t0` model families:** Comment the manuscript PR URL and frozen
+   `head` SHA onto both review child issues, then execute the charter's Wave 3
+   dual-family handoff rule:
+   - *Hybrid automated + second family:* Apply `needs:auditor` to **one**
+     review issue (running the repo's configured auditor model family) and
+     label the **second** review issue `needs:human` with a note naming the
+     first reviewer's model family so the second review runs explicitly on a
+     different `t0` family (never apply `needs:auditor` to both issues—the
+     built-in auditor workflow accepts only an issue number and would reuse the
+     same role/family—and never apply `status:pick`, which dispatches
+     implementation agents).
+   - *Dual harness/operator dispatch:* Label both review issues `needs:human`
+     so the operator or multi-model harness launches two independent read-only
+     sessions on distinct `t0` model families against the frozen PR head SHA.
 
 ## Done When
 
@@ -95,4 +105,5 @@ green:
       with zero blocking mechanical errors.
 - [ ] Manuscript PR opened with `Refs #<draft-issue>` at a frozen head SHA,
       `#<draft-issue>` closed with handoff evidence, and both `review-*` child
-      issues updated with the PR URL + SHA and dispatched.
+      issues annotated with the PR URL + SHA and routed per the charter's
+      dual-family Wave 3 rule.
