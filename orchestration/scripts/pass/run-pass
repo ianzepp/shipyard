@@ -610,6 +610,8 @@ def main():
     settings = dict(settings, _discovery=(discovery.is_discovery(repo, number, api, issue=issue)
                                          or 'discovery' in settings['child_labels']))
     subs = api(f'{base}/issues/{number}/sub_issues?per_page=100', paginate=True)
+    subs = [sub for sub in subs if not any(
+        lb.get('name') == 'status:ignore' for lb in sub.get('labels', []) if isinstance(lb, dict))]
     # Cross-reference events provide the linked PRs as well as child state.
     context_subs = []
     trust_cache = {}

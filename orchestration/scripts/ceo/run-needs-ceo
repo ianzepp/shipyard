@@ -2471,9 +2471,9 @@ def execute_plan(plan: dict, state: dict, *, dry_run: bool = False) -> tuple[lis
             if pr_info.get("state") != "OPEN" or pr_info.get("isCrossRepository") or not head.startswith(tuple(prefix + "/" for prefix in shipyard_config.managed_branch_prefixes())) or "status:stuck" not in plbls:
                 rejected.append(f"{tag}: must be an open same-repo `status:stuck` managed PR")
                 continue
-            m_link = re.match(r"^(?:" + "|".join(re.escape(p) for p in shipyard_config.managed_branch_prefixes()) + r")/issue-(\d+)$", head)
-            if m_link:
-                linked = gh_json("api", f"repos/{REPO}/issues/{int(m_link.group(1))}", check=False)
+            linked_num = shipyard_config.managed_branch_issue(head, shipyard_config.managed_branch_prefixes())
+            if linked_num is not None:
+                linked = gh_json("api", f"repos/{REPO}/issues/{linked_num}", check=False)
                 if not isinstance(linked, dict) or "status:ignore" in label_set(linked):
                     rejected.append(f"{tag}: linked issue unavailable or ignored")
                     continue

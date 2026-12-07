@@ -136,6 +136,25 @@ class IgnoreTests(unittest.TestCase):
         self.assertTrue(any("cannot remove protected" in r for r in rejected))
         gh.assert_not_called()
 
+    def test_pr_operations_check_ignored_suffixed_managed_branches(self):
+        state = _base_state({})
+        for branch in ('shipyard/issue-123-fix', 'agent/issue-123/fix'):
+            for action in ('close', 'merge'):
+                for linked in (_issue(123, ['status:ignore'], state='closed'), None):
+                    with self.subTest(branch=branch, action=action, linked=linked):
+                        pr = {'state': 'OPEN', 'isCrossRepository': False, 'headRefName': branch,
+                              'headRefOid': 'abc', 'labels': [{'name': 'status:stuck'}]}
+                        plan = {'pr_ops': [{'pr': 9, 'action': action, 'comment': 'comment'}]}
+                        with mock.patch.object(ceo, '_fetch_pr_rest', return_value=pr), \
+                             mock.patch.object(ceo, '_fetch_pr_view_resolved', return_value=pr), \
+                             mock.patch.object(ceo, 'gh_json', return_value=linked) as fetch, \
+                             mock.patch.object(ceo, 'gh') as write:
+                            executed, rejected = ceo.execute_plan(plan, state)
+                        self.assertFalse(executed)
+                        self.assertIn('linked issue unavailable or ignored', rejected[0])
+                        self.assertTrue(fetch.call_args.args[1].endswith('/issues/123'))
+                        write.assert_not_called()
+
     def test_ignored_ceo_and_epic_receive_no_report(self):
         ignored = _issue(1, ['status:ignore', 'special'])
         with mock.patch.object(ceo, 'ISSUE', 1), mock.patch.object(ceo, 'gh_json', return_value=ignored), \

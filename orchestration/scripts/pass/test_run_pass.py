@@ -311,6 +311,29 @@ class RunnerTests(unittest.TestCase):
             runner.main()
         self.assertFalse([call for call in self.calls if call[0] != 'GET'])
 
+    def test_ignored_child_is_excluded_from_audit_and_verify_context(self):
+        for verify in (False, True):
+            with self.subTest(verify=verify):
+                self.setUp_child_context(verify)
+                self.assertEqual(runner.main(), 0)
+                self.assertEqual([entry['issue']['number'] for entry in self.context_subs], [3])
+                self.assertFalse(any('/issues/2/timeline?' in path or '/issues/2/comments?' in path
+                                     or '/pulls/77' in path for _, path, _ in self.calls))
+                self.calls.clear()
+                self.comments.clear()
+                self.issues[1]['state'] = 'open'
+
+    def setUp_child_context(self, verify):
+        ignored = issue(2, labels=['status:ignore'], state='closed')
+        visible = issue(3, state='closed')
+        self.issues.update({2: ignored, 3: visible})
+        self.subs = [ignored, visible]
+        self.timelines[2] = [{'event': 'cross-referenced', 'source': {'issue': {
+            'number': 77, 'pull_request': {'url': 'https://api.github.com/repos/o/r/pulls/77'}}}}]
+        if verify:
+            self.round_marker(0)
+        self.result = {'outcome': 'needs_human', 'summary': 'review', 'children': []}
+
     def test_last_child_wake_resumes_then_verifies(self):
         self.result['children'] = [child('a')]
         failed = False

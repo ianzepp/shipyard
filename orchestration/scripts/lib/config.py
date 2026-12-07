@@ -628,6 +628,15 @@ def managed_branch_prefixes(repo_root: str | Path | None = None, *, cfg: dict | 
     return tuple(dict.fromkeys((branch_prefix(repo_root, cfg=cfg), "agent")))
 
 
+def managed_branch_issue(head: str, prefixes: tuple[str, ...]) -> int | None:
+    """Parse an issue number from any supported managed branch form."""
+    for prefix in prefixes:
+        match = re.fullmatch(re.escape(prefix) + r"/issue-([1-9][0-9]*)(?:[-/][A-Za-z0-9._/-]+)?", head)
+        if match:
+            return int(match.group(1))
+    return None
+
+
 def gate_labels(repo_root: str | Path | None = None, *, cfg: dict | None = None) -> tuple[str, str]:
     """Optional `(gate_label, gate_ruled_label)` pair (e.g. `language` / `language:ruled`)."""
     repo = _reconcile_repo(repo_root, cfg)
