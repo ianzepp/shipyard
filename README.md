@@ -144,6 +144,7 @@ counters each failure mode directly:
 | Oversized issue to split, or a PR to cut into commits | [`slicer`](skills/slicer/SKILL.md) | Ordered child issues (`Part of #<n>`) or PR commit slices |
 | Grounded issue to take through branch, PR, gate, and polish | [`factory`](skills/factory/SKILL.md) | Branch, signed-off commits, gated PR ready for review |
 | Working files that could be leaner, clearer, or better tested | [`polish`](skills/polish/SKILL.md) | Separate per-file polish commits (`Polish-Primary:` trailer) |
+| Repo-wide syntax, keyword, or API migration needing zero missed items | [`surgery`](skills/surgery/SKILL.md) | Closed-world census, minimal-diff rework (no formatter churn), lock-in, zero-survivor & diff-purity audit |
 | Repository security audit | [`cso`](skills/cso/SKILL.md) | Threat-model-first security review with private disclosure |
 | PR, merged PR, or commit range to verify independently | [`auditor`](skills/auditor/SKILL.md) | Pre-merge `COMMENT` review (`P0`–`P2`) or post-merge triage issues |
 | Proposed issue, PR, or migration needing blast-radius analysis | [`consequences`](skills/consequences/SKILL.md) | Read-only forward impact trace |
@@ -250,6 +251,7 @@ skill to have an agent walk through the setup.
 | [`slicer`](skills/slicer/SKILL.md) | Splits oversized issues into ≤ 6 ordered child issues (`Part of #<n>`, `blocked-by`), cuts one PR into ordered commit slices, or cuts rework slices |
 | [`factory`](skills/factory/SKILL.md) | Runs one issue end to end: intake → plan/slice → branch & signed-off commits → PR → gate → polish → due audit → ready for review |
 | [`polish`](skills/polish/SKILL.md) | Subtractive per-file improvement loop in separate commits (`Polish-Primary:` trailer); includes `scripts/suggest-polish-files.py` |
+| [`surgery`](skills/surgery/SKILL.md) | Exhaustive, zero-missed-item, minimal-diff repo-wide rework (syntax/operator migrations, retirements, locale/diagnostic sweeps) with zero formatter churn; includes `scripts/diff-purity.py` |
 | [`auditor`](skills/auditor/SKILL.md) | Read-only pre-merge PR audit (pinned `base..head`, anti-thrash, test-weakening tally) and post-merge holistic `main` audit |
 
 ### Review Lenses & Utilities
@@ -338,7 +340,7 @@ Shipyard works with **coarse granularity** and **zero repo bookkeeping files**:
 skills/<name>/
   SKILL.md            name, description, and procedure
   references/         detail loaded only when needed
-  scripts/            deterministic helpers (polish, cleanliness, readme, reporting, carousel, reel, herald)
+  scripts/            deterministic helpers (polish, surgery, cleanliness, readme, reporting, paper, carousel, reel, herald)
   agents/openai.yaml  display metadata for compatible harnesses
 orchestration/        org-agnostic runner scripts, label catalog, and repo bootstrapper
 .github/workflows/    reusable shipyard-*.yml workflows (and self-hosted dogfooding callers)

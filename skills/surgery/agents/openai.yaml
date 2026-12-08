@@ -1,0 +1,4 @@
+interface:
+  display_name: "Surgery"
+  short_description: "Execute exhaustive, zero-missed-item, minimal-diff repo-wide rework"
+  default_prompt: "Use $surgery to run an exhaustive, minimal-diff migration or retirement: define the surgical contract and preservation register, take a closed-world census across every surface, apply token-exact edits without formatter churn, lock in the retirement, and pass post-op zero-survivor and diff-purity audits."
