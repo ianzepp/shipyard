@@ -186,8 +186,19 @@ class PaperLintTest(unittest.TestCase):
                 "\\begin{table}[htbp]\n"
                 "  \\resizebox{\\linewidth}{!}{\\begin{tabular}{ll} C & D \\\\ \\end{tabular}}\n"
                 "\\end{table}\n"
+                "\\resizebox{\\linewidth}{!}{\n"
+                "  \\begin{tabular}{ll} E & F \\\\ \\end{tabular}\n"
+                "}\n"
+                "\\begin{adjustbox}{max width=\\linewidth}\n"
+                "  \\begin{tabularx}{\\linewidth}{lX} G & H \\\\ \\end{tabularx}\n"
+                "\\end{adjustbox}\n"
+                "\\fitwidth{\n"
+                "  \\begin{tabular*}{\\linewidth}{ll} I & J \\\\ \\end{tabular*}\n"
+                "}\n"
                 "\\begin{figure}[htbp]\n"
-                "  \\resizebox{\\linewidth}{!}{\\begin{tikzpicture}\\end{tikzpicture}}\n"
+                "  \\resizebox{\\linewidth}{!}{\n"
+                "    \\begin{tikzpicture}\\end{tikzpicture}\n"
+                "  }\n"
                 "\\end{figure}\n"
                 "\\begin{table}[htbp]\n"
                 "  \\begin{tabularx}{\\linewidth}{lX} Clean & Unscaled \\\\ \\end{tabularx}\n"
@@ -203,8 +214,8 @@ class PaperLintTest(unittest.TestCase):
             )
             findings = self.mod.lint_paper(root, log_path=log)
             shrink_findings = [f for f in findings if f.code == "TEX_TABLE_SHRINK"]
-            # Must catch both \fitwidth and \resizebox inside table, but NOT \resizebox inside figure
-            self.assertEqual(len(shrink_findings), 2)
+            # Must catch all 5 table shrinks (float + multiline non-float), but NOT \resizebox inside figure
+            self.assertEqual(len(shrink_findings), 5)
             self.assertTrue(all(f.severity == "error" for f in shrink_findings))
             codes = {f.code for f in findings}
             self.assertIn("TEX_RIGID_SECTION_PLACEINS", codes)
