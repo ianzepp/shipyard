@@ -58,6 +58,13 @@ class HostHardwareSummary:
 
 
 @dataclass
+class ToolchainEntry:
+    tool: str
+    path: str
+    value: str
+
+
+@dataclass
 class RepeatAnomaly:
     path: str
     label: str
@@ -98,16 +105,25 @@ class ReceiptProvenance:
     gpu_groups: list[GpuGroupSummary] = field(default_factory=list)
     host_hardware: list[HostHardwareSummary] = field(default_factory=list)
     hardware_notes: list[str] = field(default_factory=list)
-    nvcc_version: str = UNRECORDED
+    toolchain_entries: list[ToolchainEntry] = field(default_factory=list)
     nvcc_arches: list[str] = field(default_factory=list)
-    pytorch_version: str = UNRECORDED
-    triton_version: str = UNRECORDED
-    container_image: str = UNRECORDED
-    domain_libraries: dict[str, str] = field(default_factory=dict)
     forcing_modes: list[str] = field(default_factory=list)
     repeat_anomalies: list[RepeatAnomaly] = field(default_factory=list)
     status_anomalies: list[StatusAnomaly] = field(default_factory=list)
     verbatim_error_notes: list[str] = field(default_factory=list)
+
+    def entries_for(self, tool: str) -> list[ToolchainEntry]:
+        return [e for e in self.toolchain_entries if e.tool == tool]
+
+    def summary_for(self, tool: str) -> str:
+        items = self.entries_for(tool)
+        if not items:
+            return UNRECORDED
+        if len(items) == 1 and "." not in items[0].path and "[" not in items[0].path:
+            return items[0].value
+        if len(items) == 1 and items[0].path in ("hardware.nvcc_version", "exllamav3.version"):
+            return items[0].value
+        return "; ".join(f"{e.value} @{e.path}" for e in items)
 
 
 def sha256_file(path: Path) -> str:
@@ -223,6 +239,31 @@ def row_label(obj: dict[str, Any]) -> str:
     return ", ".join(parts) if parts else "<unnamed>"
 
 
+def _extract_direct_tool_map(obj: dict[str, Any]) -> dict[str, tuple[str, str]]:
+    """Extract toolchain fields declared directly on `obj` (not recursively).
+
+    Returns {tool_name: (field_key, extracted_value)}.
+    """
+    found: dict[str, tuple[str, str]] = {}
+    for k, v in obj.items():
+        kl = k.lower()
+        if isinstance(v, str) and v.strip():
+            val = v.strip()
+            if kl in ("torch_env", "pytorch_version", "torch"):
+                found["pytorch"] = (k, val)
+            elif kl == "triton_version" or (kl == "triton" and re.search(r"\d+\.\d+", val)):
+                found["triton"] = (k, val)
+            elif kl in ("image", "imagename", "container_image", "docker_image"):
+                found["container_image"] = (k, val)
+            elif kl == "nvcc_version":
+                found["nvcc"] = (k, extract_nvcc_line(val))
+            elif kl == "nvcc_flags" and "nvcc" not in found:
+                found["nvcc"] = (k, f"flags only ({val})")
+            elif kl == "exllamav3_version":
+                found["exllamav3"] = (k, val)
+    return found
+
+
 def audit_receipt(path: Path, *, default_reps: int = 3, base_dir: Path | None = None) -> ReceiptProvenance:
     raw_bytes = path.read_bytes()
     digest = hashlib.sha256(raw_bytes).hexdigest()
@@ -270,16 +311,21 @@ def audit_receipt(path: Path, *, default_reps: int = 3, base_dir: Path | None = 
     rep_seen: set[tuple[str, str, str, int]] = set()
     status_seen: set[tuple[str, str, str, str]] = set()
     err_notes_seen: set[str] = set()
+    toolchain_seen: set[tuple[str, str, str]] = set()
 
-    def walk(obj: Any, prefix: str = "") -> None:
+    def add_toolchain(tool: str, scope_path: str, value: str) -> None:
+        key = (tool, scope_path, value)
+        if key not in toolchain_seen:
+            toolchain_seen.add(key)
+            rec.toolchain_entries.append(ToolchainEntry(tool=tool, path=scope_path, value=value))
+
+    def walk(obj: Any, prefix: str = "", inherited_tools: frozenset[str] = frozenset()) -> None:
         if isinstance(obj, dict):
             # Hardware blocks
             if prefix.endswith(".hardware") or prefix == "hardware":
                 for k, v in obj.items():
                     if isinstance(v, str) and "gpus_csv" in k:
                         rec.gpu_groups.extend(parse_gpus_csv(f"{prefix}.{k}", v))
-                    elif k == "nvcc_version" and isinstance(v, str) and v.strip():
-                        rec.nvcc_version = extract_nvcc_line(v)
                 host = parse_host_hardware(prefix, obj)
                 if host is not None:
                     rec.host_hardware.append(host)
@@ -287,27 +333,26 @@ def audit_receipt(path: Path, *, default_reps: int = 3, base_dir: Path | None = 
             if "hardware" in obj and isinstance(obj["hardware"], str) and obj["hardware"].strip():
                 rec.hardware_notes.append(obj["hardware"].strip())
 
-            # Direct toolchain keys
+            # Direct toolchain keys on this object (preserving exact scope path)
+            direct_tools = _extract_direct_tool_map(obj)
+            for tool, (fkey, val) in direct_tools.items():
+                add_toolchain(tool, f"{prefix}.{fkey}" if prefix else fkey, val)
+
+            # Hardware nested nvcc_version counts as inherited for this object's scope
+            hw_blk = obj.get("hardware")
+            hw_tools = _extract_direct_tool_map(hw_blk) if isinstance(hw_blk, dict) else {}
+            current_inherited = inherited_tools | frozenset(direct_tools.keys()) | frozenset(hw_tools.keys())
+
             for k, v in obj.items():
                 kl = k.lower()
                 child = f"{prefix}.{k}" if prefix else k
                 if isinstance(v, str) and v.strip():
                     val = v.strip()
-                    if kl in ("torch_env", "pytorch_version", "torch") and rec.pytorch_version == UNRECORDED:
-                        rec.pytorch_version = val
-                    elif kl in ("triton_version",) or (kl == "triton" and re.search(r"\d+\.\d+", val)):
-                        rec.triton_version = val
-                    elif kl in ("image", "imagename", "container_image", "docker_image") and rec.container_image == UNRECORDED:
-                        rec.container_image = val
-                    elif kl == "nvcc_flags":
+                    if kl == "nvcc_flags":
                         for m in re.finditer(r"-arch=(sm_[0-9a-zA-Z_]+)", val):
                             nvcc_arches_set.add(m.group(1))
-                        if rec.nvcc_version == UNRECORDED:
-                            rec.nvcc_version = f"flags only ({val})"
                     elif kl == "arch" and prefix.endswith(".compile"):
                         nvcc_arches_set.add(val)
-                    elif kl == "exllamav3_version":
-                        rec.domain_libraries["exllamav3"] = val
                     elif kl == "forcing_mode":
                         extra = ""
                         fst = obj.get("forcing_self_test")
@@ -325,13 +370,21 @@ def audit_receipt(path: Path, *, default_reps: int = 3, base_dir: Path | None = 
                             err_notes_seen.add(note_entry)
                             rec.verbatim_error_notes.append(note_entry)
 
-                # Domain library presence check (detect recorded vs. unrecorded wheel version)
+                # Explicit per-block domain library version check (recorded vs. <UNRECORDED>)
                 if kl == "exllamav3" and isinstance(v, dict):
                     ver = v.get("version")
                     if isinstance(ver, str) and ver.strip():
-                        rec.domain_libraries["exllamav3"] = ver.strip()
-                    elif "exllamav3" not in rec.domain_libraries:
-                        rec.domain_libraries["exllamav3"] = UNRECORDED
+                        add_toolchain("exllamav3", f"{child}.version", ver.strip())
+                    else:
+                        add_toolchain("exllamav3", child, UNRECORDED)
+
+                # Detect PyTorch runs present without any recorded pytorch version in scope
+                if kl == "pytorch" and isinstance(v, (list, dict)) and "pytorch" not in current_inherited:
+                    has_local_ver = isinstance(v, dict) and any(
+                        isinstance(v.get(vk), str) and v.get(vk).strip() for vk in ("version", "pytorch_version", "torch_env")
+                    )
+                    if not has_local_ver:
+                        add_toolchain("pytorch", child, UNRECORDED)
 
             # Repeat count checks
             if default_reps > 0:
@@ -399,11 +452,30 @@ def audit_receipt(path: Path, *, default_reps: int = 3, base_dir: Path | None = 
 
             for k, v in obj.items():
                 if isinstance(v, (dict, list)):
-                    walk(v, f"{prefix}.{k}" if prefix else k)
+                    walk(v, f"{prefix}.{k}" if prefix else k, current_inherited)
         elif isinstance(obj, list):
+            # If sibling dict items in a list have mixed toolchain recording (some record a tool
+            # version and others omit it without an inherited parent value), mark the omitting items
+            # explicitly as <UNRECORDED> so one run's version is never projected onto another.
+            dict_items = [(idx, item) for idx, item in enumerate(obj) if isinstance(item, dict)]
+            sibling_tools: set[str] = set()
+            item_direct: dict[int, set[str]] = {}
+            for idx, item in dict_items:
+                found = set(_extract_direct_tool_map(item).keys())
+                hw = item.get("hardware")
+                if isinstance(hw, dict):
+                    found |= set(_extract_direct_tool_map(hw).keys())
+                item_direct[idx] = found
+                sibling_tools |= found
+            for idx, item in dict_items:
+                item_path = f"{prefix}[{idx}]"
+                for tool in sorted(sibling_tools - inherited_tools):
+                    if tool not in item_direct[idx]:
+                        add_toolchain(tool, item_path, UNRECORDED)
+
             for idx, item in enumerate(obj):
                 if isinstance(item, (dict, list)):
-                    walk(item, f"{prefix}[{idx}]")
+                    walk(item, f"{prefix}[{idx}]", inherited_tools)
 
     walk(doc)
     rec.nvcc_arches = sorted(nvcc_arches_set)
@@ -546,7 +618,6 @@ def discover_receipts(inputs: list[Path]) -> list[Path]:
             for child in sorted(p.rglob("*.json")):
                 if child.is_file() and "__pycache__" not in child.parts:
                     found.append(child.resolve())
-    # Deduplicate while preserving sorted order
     unique = sorted(set(found))
     if not unique:
         raise FileNotFoundError("no .json receipt files found under supplied --receipts paths")
@@ -561,19 +632,21 @@ def render_markdown(receipts: list[ReceiptProvenance], mirrors: list[MirrorCompa
     lines.append(f"- **Expected default repeats:** {default_reps}")
     lines.append("")
 
-    lines.append("## 1. Toolchain & Release Provenance (Recorded vs. `<UNRECORDED>`)")
+    lines.append("## 1. Toolchain & Release Provenance (Scoped; Recorded vs. `<UNRECORDED>`)")
     lines.append("")
     lines.append("| Receipt | Release / Version | `nvcc` (Arches) | PyTorch | Triton | Container | Domain Libs |")
     lines.append("| --- | --- | --- | --- | --- | --- | --- |")
     for r in receipts:
         rel_ver = r.tool_release if r.tool_release == r.tool_version else f"{r.tool_release} / {r.tool_version}"
-        nvcc_s = r.nvcc_version
+        nvcc_s = r.summary_for("nvcc")
         if r.nvcc_arches:
             nvcc_s = f"{nvcc_s} ({', '.join(r.nvcc_arches)})"
-        libs = ", ".join(f"{k}={v}" for k, v in sorted(r.domain_libraries.items())) if r.domain_libraries else "—"
-        lines.append(
-            f"| `{r.path}` | `{rel_ver}` | `{nvcc_s}` | `{r.pytorch_version}` | `{r.triton_version}` | `{r.container_image}` | `{libs}` |"
-        )
+        pt_s = r.summary_for("pytorch")
+        tr_s = r.summary_for("triton")
+        ct_s = r.summary_for("container_image")
+        extra_tools = sorted({e.tool for e in r.toolchain_entries} - {"nvcc", "pytorch", "triton", "container_image"})
+        libs = "; ".join(f"{t}={r.summary_for(t)}" for t in extra_tools) if extra_tools else "—"
+        lines.append(f"| `{r.path}` | `{rel_ver}` | `{nvcc_s}` | `{pt_s}` | `{tr_s}` | `{ct_s}` | `{libs}` |")
     lines.append("")
 
     lines.append("## 2. Hardware Inventory & Exact SI/IEC Capacities")

@@ -68,13 +68,16 @@ class ReceiptProvenanceDumpTest(unittest.TestCase):
         self.assertEqual(rec.tool_release, "tool-v1.0.0")
         self.assertEqual(rec.tool_version, "tool 1.0.0")
         self.assertEqual(rec.source_commit, "abc123")
-        self.assertEqual(rec.nvcc_version, "Cuda compilation tools, release 13.2, V13.2.86")
+        self.assertEqual(rec.summary_for("nvcc"), "Cuda compilation tools, release 13.2, V13.2.86")
         self.assertEqual(rec.nvcc_arches, ["sm_103a"])
-        self.assertEqual(rec.pytorch_version, "2.12.0+cu132 13.2 8")
+        self.assertEqual(rec.summary_for("pytorch"), "2.12.0+cu132 13.2 8")
         # Unrecorded fields must stay explicitly marked <UNRECORDED>
-        self.assertEqual(rec.triton_version, self.mod.UNRECORDED)
-        self.assertEqual(rec.container_image, self.mod.UNRECORDED)
-        self.assertEqual(rec.domain_libraries["exllamav3"], self.mod.UNRECORDED)
+        self.assertEqual(rec.summary_for("triton"), self.mod.UNRECORDED)
+        self.assertEqual(rec.summary_for("container_image"), self.mod.UNRECORDED)
+        exl_entries = rec.entries_for("exllamav3")
+        self.assertEqual(len(exl_entries), 1)
+        self.assertEqual(exl_entries[0].path, "workload.exllamav3")
+        self.assertEqual(exl_entries[0].value, self.mod.UNRECORDED)
 
         # Two distinct GPU CSV groups (2x PC and 1x AC) with exact SI/IEC math
         self.assertEqual(len(rec.gpu_groups), 2)
@@ -99,6 +102,75 @@ class ReceiptProvenanceDumpTest(unittest.TestCase):
         # Forcing mode recorded
         self.assertTrue(any("fixed_spin_pre_fix" in fm for fm in rec.forcing_modes))
 
+    def test_preserves_per_run_toolchain_provenance_on_mixed_recording(self) -> None:
+        """Never collapse nested per-run versions onto sibling runs that omitted them."""
+        doc = {
+            "date": "2026-12-07",
+            "runs": [
+                {
+                    "label": "run_new",
+                    "pytorch_version": "2.12.0+cu132",
+                    "triton_version": "3.3.0",
+                    "container_image": "org/cuda:13.2",
+                    "hardware": {"nvcc_version": "Cuda compilation tools, release 13.2, V13.2.86"},
+                },
+                {
+                    "label": "run_old_partial",
+                    "pytorch_version": "2.8.0+cu128",
+                    # omits triton_version, container_image, and nvcc_version
+                },
+                {
+                    "label": "run_unrecorded",
+                    # omits all four toolchain fields
+                },
+            ],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "mixed.json"
+            p.write_text(json.dumps(doc), encoding="utf-8")
+            rec = self.mod.audit_receipt(p, default_reps=3)
+
+        pt = {(e.path, e.value) for e in rec.entries_for("pytorch")}
+        self.assertEqual(
+            pt,
+            {
+                ("runs[0].pytorch_version", "2.12.0+cu132"),
+                ("runs[1].pytorch_version", "2.8.0+cu128"),
+                ("runs[2]", self.mod.UNRECORDED),
+            },
+        )
+        tr = {(e.path, e.value) for e in rec.entries_for("triton")}
+        self.assertEqual(
+            tr,
+            {
+                ("runs[0].triton_version", "3.3.0"),
+                ("runs[1]", self.mod.UNRECORDED),
+                ("runs[2]", self.mod.UNRECORDED),
+            },
+        )
+        ct = {(e.path, e.value) for e in rec.entries_for("container_image")}
+        self.assertEqual(
+            ct,
+            {
+                ("runs[0].container_image", "org/cuda:13.2"),
+                ("runs[1]", self.mod.UNRECORDED),
+                ("runs[2]", self.mod.UNRECORDED),
+            },
+        )
+        nv = {(e.path, e.value) for e in rec.entries_for("nvcc")}
+        self.assertEqual(
+            nv,
+            {
+                ("runs[0].hardware.nvcc_version", "Cuda compilation tools, release 13.2, V13.2.86"),
+                ("runs[1]", self.mod.UNRECORDED),
+                ("runs[2]", self.mod.UNRECORDED),
+            },
+        )
+        md = self.mod.render_markdown([rec], [], default_reps=3)
+        self.assertIn("2.12.0+cu132 @runs[0].pytorch_version", md)
+        self.assertIn("2.8.0+cu128 @runs[1].pytorch_version", md)
+        self.assertIn("<UNRECORDED> @runs[2]", md)
+
     def test_extracts_host_hardware_and_verbatim_error_notes(self) -> None:
         doc = {
             "date": "2026-12-07",
@@ -121,7 +193,7 @@ class ReceiptProvenanceDumpTest(unittest.TestCase):
             p.write_text(json.dumps(doc), encoding="utf-8")
             rec = self.mod.audit_receipt(p, default_reps=3)
 
-        self.assertEqual(rec.pytorch_version, "2.8.0+cu128")
+        self.assertEqual(rec.summary_for("pytorch"), "2.8.0+cu128")
         self.assertEqual(rec.nvcc_arches, ["sm_100a"])
         self.assertEqual(len(rec.host_hardware), 1)
         self.assertAlmostEqual(rec.host_hardware[0].mem_gib, 8.00, places=2)
