@@ -46,11 +46,21 @@ Run all automated and visual checks on the revised manuscript:
    ```
    Confirm **zero** `Overfull \hbox` and zero blocking lint errors.
 3. Repo public-hygiene check (e.g., `./scripta/check-public-hygiene`).
-4. **Visual / Page-Break Inspection:** Check `pdfinfo` / `pdftotext` (or render
-   pages to PNG and inspect) for:
-   - Orphaned section headings at page bottoms (`\needspace` if needed).
-   - Tables or figures floating mid-sentence or far from first reference.
-   - Broken monospace/identifier wraps or 2–4 line trailing orphan final pages.
+4. **Mandatory Page-by-Page Visual PNG Inspection:** Do **not** rely on
+   `pdftotext` or `0 Overfull \hbox` alone. Render **every** page of the final
+   compiled PDF to an external scratch directory outside the git worktree:
+   ```bash
+   pdftoppm -png -r 130 <paper>.pdf <external-scratch-dir>/page
+   ```
+   Visually inspect every rendered page image and fix any defect before
+   shipping:
+   - Unscaled, comfortably readable table font sizes across all portrait and
+     landscape tables (zero `\adjustbox`/`\resizebox` micro-scaling; tables
+     flush with captions and footnotes).
+   - Zero multi-inch blank whitespace voids above or below floats.
+   - Zero orphaned section headings at page bottoms (`\needspace` if needed),
+     zero `Overfull \vbox` or page-number collisions, clean landscape page
+     styling, crisp figures, and no 2–4 line trailing orphan final pages.
 
 ### 4. Short Delta Shepherd Check
 Run one focused high-end delta check verifying *only* that:
@@ -78,8 +88,8 @@ Run one focused high-end delta check verifying *only* that:
 
 - [ ] Every `Blocking` finding from both `t0` reviews is resolved or explicitly
       dispositioned with operator sign-off.
-- [ ] Verified build, `paper-lint.py`, public hygiene, and visual page-layout
-      audit are all green.
+- [ ] Verified build, `paper-lint.py`, public hygiene, and mandatory
+      page-by-page PNG visual audit are all green.
 - [ ] Short delta shepherd pass confirms zero lingering blockers or
       abstract/body contradictions.
 - [ ] Both reviews are scrubbed and archived under `reviews/`; series index is

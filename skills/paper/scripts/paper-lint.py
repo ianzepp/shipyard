@@ -54,9 +54,12 @@ ACRONYMS_TO_PROTECT = (
 
 SKIP_PROSE_ENVS = {
     "verbatim", "Verbatim", "lstlisting", "minted", "tikzpicture",
-    "tabular", "tabularx", "equation", "equation*", "align", "align*",
+    "tabular", "tabularx", "tabular*", "equation", "equation*", "align", "align*",
     "table", "table*", "figure", "figure*",
 }
+
+SHRINK_CMD_RE = re.compile(r"\\(?:adjustbox|resizebox|scalebox)\b")
+RIGID_PLACEINS_RE = re.compile(r"\\usepackage\[[^\]]*\bsection\b[^\]]*\]\{placeins\}")
 
 
 @dataclass(frozen=True)
@@ -128,6 +131,7 @@ def check_tex_file(
     jargon_patterns: list[tuple[str, re.Pattern[str]]],
     max_paragraph_words: int = 250,
     figure_labels: set[str] | None = None,
+    shrink_macros: set[str] | None = None,
 ) -> list[Finding]:
     findings: list[Finding] = []
     lines = tex_path.read_text(encoding="utf-8").splitlines()
@@ -162,6 +166,11 @@ def check_tex_file(
     begin_re = re.compile(r"\\begin\{([^}]+)\}")
     end_re = re.compile(r"\\end\{([^}]+)\}")
     listing_ref_re = re.compile(r"\bListing(?:~|\s+)\\ref\{([^}]+)\}")
+    shrink_macro_re = (
+        re.compile(r"\\(?:" + "|".join(re.escape(m) for m in sorted(shrink_macros)) + r")(?![A-Za-z@])")
+        if shrink_macros
+        else None
+    )
     claim_re = re.compile(
         r"\b(two|three|four|five|six|seven|eight|[2-8])\s+"
         r"(?:[a-z-]+\s+){0,3}"
@@ -185,8 +194,35 @@ def check_tex_file(
 
         body_active = in_document or not has_begin_document
 
+        # Preamble / document-wide layout checks
+        if stripped and RIGID_PLACEINS_RE.search(stripped):
+            findings.append(
+                Finding(
+                    severity="warning",
+                    code="TEX_RIGID_SECTION_PLACEINS",
+                    path=rel_path,
+                    line=lineno,
+                    message="\\usepackage[section]{placeins} combined with top/bottom floats often traps tables at page bottoms with multi-inch white voids; prefer \\usepackage{flafter} + [htbp] + \\raggedbottom and explicit \\FloatBarrier only before \\appendix/\\bibliography.",
+                )
+            )
+
         # Check placeholders (TODO/TBD/FIXME/XXX), accent escapes, ref mismatches, jargon, and overclaims
         if body_active and stripped:
+            in_table = any(e in ("table", "table*") for e in env_stack)
+            if in_table or r"\begin{tabular" in stripped:
+                m_shrink = SHRINK_CMD_RE.search(stripped)
+                if not m_shrink and shrink_macro_re is not None:
+                    m_shrink = shrink_macro_re.search(stripped)
+                if m_shrink:
+                    findings.append(
+                        Finding(
+                            severity="error",
+                            code="TEX_TABLE_SHRINK",
+                            path=rel_path,
+                            line=lineno,
+                            message=f"Table uses shrink-to-fit scaling (`{m_shrink.group(0)}`); never photographically shrink tabular fonts. Use unscaled `tabularx`, two-line `\\makecell` headers, or `pdflscape` landscape pages instead.",
+                        )
+                    )
             m_todo = re.search(r"\b(TODO|TBD|FIXME|XXX)\b", stripped)
             if m_todo:
                 findings.append(
@@ -357,6 +393,26 @@ def check_log_file(log_path: Path, rel_path: str) -> list[Finding]:
                     message=line.strip(),
                 )
             )
+        elif line.startswith("Overfull \\vbox"):
+            findings.append(
+                Finding(
+                    severity="error",
+                    code="LOG_OVERFULL_VBOX",
+                    path=rel_path,
+                    line=lineno,
+                    message=line.strip(),
+                )
+            )
+        elif "Annotation out of page boundary" in line:
+            findings.append(
+                Finding(
+                    severity="error",
+                    code="LOG_ANNOTATION_OUT_OF_BOUNDS",
+                    path=rel_path,
+                    line=lineno,
+                    message=line.strip(),
+                )
+            )
         elif "Package hyperref Warning: Token not allowed in a PDF string" in line:
             findings.append(
                 Finding(
@@ -368,6 +424,38 @@ def check_log_file(log_path: Path, rel_path: str) -> list[Finding]:
                 )
             )
     return findings
+
+
+def collect_shrink_macros(tex_files: list[Path]) -> set[str]:
+    """Collect custom LaTeX macro names defined via \\adjustbox, \\resizebox, or \\scalebox."""
+    macros: set[str] = set()
+    def_re = re.compile(
+        r"\\(?:re|provide)?newcommand\*?\{\\([A-Za-z@]+)\}(?:\[\d+\])?(?:\[[^\]]*\])?\{"
+    )
+    for tex in tex_files:
+        text = "\n".join(strip_tex_comment(ln) for ln in tex.read_text(encoding="utf-8").splitlines())
+        pos = 0
+        while True:
+            m = def_re.search(text, pos)
+            if not m:
+                break
+            depth = 1
+            idx = m.end()
+            while idx < len(text) and depth > 0:
+                ch = text[idx]
+                if ch == "\\" and idx + 1 < len(text) and text[idx + 1] in "{}":
+                    idx += 2
+                    continue
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                idx += 1
+            body = text[m.end() : idx - 1] if depth == 0 else text[m.end() :]
+            if SHRINK_CMD_RE.search(body):
+                macros.add(m.group(1))
+            pos = idx
+    return macros
 
 
 def collect_figure_labels(tex_files: list[Path]) -> set[str]:
@@ -522,6 +610,7 @@ def lint_paper(
         if not any(part.startswith(".") for part in tex.relative_to(paper_dir).parts)
     ]
     figure_labels = collect_figure_labels(tex_files)
+    shrink_macros = collect_shrink_macros(tex_files)
     for tex in tex_files:
         rel = str(tex.relative_to(paper_dir))
         findings.extend(
@@ -531,6 +620,7 @@ def lint_paper(
                 jargon_patterns,
                 max_paragraph_words=max_paragraph_words,
                 figure_labels=figure_labels,
+                shrink_macros=shrink_macros,
             )
         )
 

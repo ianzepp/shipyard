@@ -54,11 +54,19 @@ Chair and First-Time External Reader**.
    - Flag any leaked internal struct/enum names, crate names, private paths,
      workspace slang, or changelog-style narration ("now replaces deprecated X").
 6. **Compiled-PDF Visual Audit, Prose Economy & Top 5 Objections:**
-   - **Inspect the compiled PDF directly (`pdftotext -layout` / `pdfinfo`):**
-     check for corrupted LaTeX escapes/stray diacritics (e.g., `\"` inside
-     `\code`), `Listing N` vs. `Figure N` caption/reference mismatches,
-     misplaced floats splitting sections/lists, broken wraps, orphan final
-     pages, and mis-sorted bibliography entries.
+   - **Inspect the compiled PDF visually (`pdftoppm -png` + image inspection,
+     alongside `pdftotext -layout` / `pdfinfo`):** render the PDF to an
+     external scratch directory outside the git worktree and inspect rendered
+     page images for:
+     - Photographically shrunk / unreadable table fonts (`\adjustbox` /
+       `\resizebox` micro-text instead of unscaled `tabularx` or `pdflscape`).
+     - Multi-inch blank whitespace voids above or below tables/figures (often
+       caused by `[tb]`-only floats + `\usepackage[section]{placeins}`).
+     - Corrupted LaTeX escapes/stray diacritics (e.g., `\"` inside `\code`),
+       `Listing N` vs. `Figure N` caption/reference mismatches, orphaned
+       section headings, `Overfull \vbox` / page-number collisions, awkward
+       landscape headers, broken wraps, orphan final pages, and mis-sorted
+       bibliography entries.
    - Flag `>250`-word walls of prose, duplicated paragraphs, semicolon-stuffed
      tables, and buried thesis points.
    - Enumerate the **Top 5 Community Objections** the paper must preempt.
@@ -90,9 +98,9 @@ Chair and First-Time External Reader**.
 
 ## Done When
 
-- [ ] Entire manuscript, compiled PDF (`pdftotext -layout` / `pdfinfo`),
-      captions, tables, charter alignment, and bibliography audited from an
-      external cold-read perspective.
+- [ ] Entire manuscript, compiled PDF (rendered PNG pages + `pdftotext -layout`
+      / `pdfinfo`), captions, tables, charter alignment, and bibliography
+      audited from an external cold-read perspective.
 - [ ] Review posted as a `COMMENT` review on the review issue/PR (or written to
       the external scratch review path in local mode) with clear `Blocking` vs.
       `Editorial` separation.
