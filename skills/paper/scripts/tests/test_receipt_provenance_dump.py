@@ -171,6 +171,51 @@ class ReceiptProvenanceDumpTest(unittest.TestCase):
         self.assertIn("2.8.0+cu128 @runs[1].pytorch_version", md)
         self.assertIn("<UNRECORDED> @runs[2]", md)
 
+    def test_extracts_nested_environment_and_pytorch_block_versions(self) -> None:
+        """Detect mixed toolchain versions inside arbitrary nested blocks and pytorch.version."""
+        doc = {
+            "date": "2026-12-07",
+            "runs": [
+                {
+                    "label": "nested_env",
+                    "environment": {
+                        "pytorch": {"version": "2.12.0+cu132"},
+                        "triton": {"version": "3.3.0"},
+                        "container_image": "org/cuda:13.2",
+                    },
+                },
+                {
+                    "label": "missing_env",
+                },
+            ],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "nested.json"
+            p.write_text(json.dumps(doc), encoding="utf-8")
+            rec = self.mod.audit_receipt(p, default_reps=3)
+
+        self.assertEqual(
+            {(e.path, e.value) for e in rec.entries_for("pytorch")},
+            {
+                ("runs[0].environment.pytorch.version", "2.12.0+cu132"),
+                ("runs[1]", self.mod.UNRECORDED),
+            },
+        )
+        self.assertEqual(
+            {(e.path, e.value) for e in rec.entries_for("triton")},
+            {
+                ("runs[0].environment.triton.version", "3.3.0"),
+                ("runs[1]", self.mod.UNRECORDED),
+            },
+        )
+        self.assertEqual(
+            {(e.path, e.value) for e in rec.entries_for("container_image")},
+            {
+                ("runs[0].environment.container_image", "org/cuda:13.2"),
+                ("runs[1]", self.mod.UNRECORDED),
+            },
+        )
+
     def test_extracts_host_hardware_and_verbatim_error_notes(self) -> None:
         doc = {
             "date": "2026-12-07",

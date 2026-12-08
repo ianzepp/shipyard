@@ -261,7 +261,26 @@ def _extract_direct_tool_map(obj: dict[str, Any]) -> dict[str, tuple[str, str]]:
                 found["nvcc"] = (k, f"flags only ({val})")
             elif kl == "exllamav3_version":
                 found["exllamav3"] = (k, val)
+        elif isinstance(v, dict) and kl in ("pytorch", "triton", "exllamav3"):
+            ver = v.get("version")
+            if isinstance(ver, str) and ver.strip():
+                found[kl] = (f"{k}.version", ver.strip())
     return found
+
+
+def _collect_subtree_tools(obj: Any) -> set[str]:
+    """Return every toolchain name recorded anywhere within `obj`'s subtree."""
+    tools: set[str] = set()
+    if isinstance(obj, dict):
+        tools |= set(_extract_direct_tool_map(obj).keys())
+        for v in obj.values():
+            if isinstance(v, (dict, list)):
+                tools |= _collect_subtree_tools(v)
+    elif isinstance(obj, list):
+        for item in obj:
+            if isinstance(item, (dict, list)):
+                tools |= _collect_subtree_tools(item)
+    return tools
 
 
 def audit_receipt(path: Path, *, default_reps: int = 3, base_dir: Path | None = None) -> ReceiptProvenance:
@@ -373,18 +392,13 @@ def audit_receipt(path: Path, *, default_reps: int = 3, base_dir: Path | None = 
                 # Explicit per-block domain library version check (recorded vs. <UNRECORDED>)
                 if kl == "exllamav3" and isinstance(v, dict):
                     ver = v.get("version")
-                    if isinstance(ver, str) and ver.strip():
-                        add_toolchain("exllamav3", f"{child}.version", ver.strip())
-                    else:
+                    if not (isinstance(ver, str) and ver.strip()):
                         add_toolchain("exllamav3", child, UNRECORDED)
 
-                # Detect PyTorch runs present without any recorded pytorch version in scope
-                if kl == "pytorch" and isinstance(v, (list, dict)) and "pytorch" not in current_inherited:
-                    has_local_ver = isinstance(v, dict) and any(
-                        isinstance(v.get(vk), str) and v.get(vk).strip() for vk in ("version", "pytorch_version", "torch_env")
-                    )
-                    if not has_local_ver:
-                        add_toolchain("pytorch", child, UNRECORDED)
+                # Detect PyTorch or Triton blocks present without any recorded version in scope
+                if kl in ("pytorch", "triton") and isinstance(v, (list, dict)) and kl not in current_inherited:
+                    if kl not in _collect_subtree_tools(v):
+                        add_toolchain(kl, child, UNRECORDED)
 
             # Repeat count checks
             if default_reps > 0:
@@ -459,18 +473,15 @@ def audit_receipt(path: Path, *, default_reps: int = 3, base_dir: Path | None = 
             # explicitly as <UNRECORDED> so one run's version is never projected onto another.
             dict_items = [(idx, item) for idx, item in enumerate(obj) if isinstance(item, dict)]
             sibling_tools: set[str] = set()
-            item_direct: dict[int, set[str]] = {}
+            item_tools: dict[int, set[str]] = {}
             for idx, item in dict_items:
-                found = set(_extract_direct_tool_map(item).keys())
-                hw = item.get("hardware")
-                if isinstance(hw, dict):
-                    found |= set(_extract_direct_tool_map(hw).keys())
-                item_direct[idx] = found
+                found = _collect_subtree_tools(item)
+                item_tools[idx] = found
                 sibling_tools |= found
             for idx, item in dict_items:
                 item_path = f"{prefix}[{idx}]"
                 for tool in sorted(sibling_tools - inherited_tools):
-                    if tool not in item_direct[idx]:
+                    if tool not in item_tools[idx]:
                         add_toolchain(tool, item_path, UNRECORDED)
 
             for idx, item in enumerate(obj):
