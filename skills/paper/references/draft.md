@@ -33,10 +33,27 @@ pre-review gate *before* dispatching `t0` reviewers.
      headline ("zero ambiguity", "beats X at every scale" when a row loses).
    - Verify every announced count matches its list ("four constructs" = 4
      bullets).
-5. **Prose economy & scannability:**
+5. **Prose economy, table typography & float layout:**
    - Keep paragraphs focused (avoid `> 250`-word multi-topic walls).
    - Keep table cells crisp (1–2 lines) and never duplicate whole paragraphs
      across sections.
+   - **Never shrink-to-fit tables:** Never wrap `tabular` in `\adjustbox`,
+     `\resizebox`, `\scalebox`, or custom scale macros (e.g., `\fitwidth`).
+     Shrinking silences `Overfull \hbox` by crushing table fonts down to
+     unreadable 3.5–6 pt micro-text. Keep every table at an unscaled font size
+     (`\footnotesize` or `\scriptsize` minimum): use `tabularx{\linewidth}`
+     with wrapping `X`/`p{...}` columns for prose tables, compact two-line
+     `\makecell` headers + `\tabcolsep` tuning for numeric synthesis tables,
+     and `pdflscape` landscape pages (`\begin{landscape}` + `\pagestyle{plain}`
+     + full-width `tabular*`) for 10+ column appendix matrices.
+   - **Prevent multi-inch float voids & orphan headings:** Prefer `[htbp]`
+     floats with `\usepackage{flafter}` and `\raggedbottom`. Avoid combining
+     `[tb]`-only floats with `\usepackage[section]{placeins}`, which traps
+     tables at page bottoms under 2–3 inch blank voids; place `\FloatBarrier`
+     only before `\appendix` and `\bibliography`. Guard headings near page
+     bottoms with `\needspace{5\baselineskip}` rather than
+     `\usepackage[nobottomtitles*]{titlesec}` (which can overflow `\vbox`
+     across lists).
    - Quote listing outputs verbatim from `research-examples` and assert them in
      the build script where possible.
 
@@ -64,6 +81,11 @@ following must pass and be recorded in the PR body:
    exactly (and check that units `GB` vs. `GiB` are consistent). Also verify
    every `Figure`/`Listing` caption label matches its prose reference (`Listing`
    vs. `Figure`).
+5. **Visual PNG spot check:** Render the compiled PDF to PNGs outside the git
+   worktree (`pdftoppm -png -r 130 <paper>.pdf <scratch>/page`) and visually
+   inspect pages containing tables and figures to verify unscaled, readable
+   table typography and balanced float placement (zero multi-inch blank voids
+   or margin/page-number overlaps) before dispatching `t0` reviews.
 
 ## PR Handoff & Explicit Draft-Issue Closeout
 

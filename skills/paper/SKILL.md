@@ -119,14 +119,16 @@ during camera-ready `polish`:
 python3 <skill-dir>/scripts/paper-lint.py --paper-dir <path/to/paper> [--log <build.log>] [--jargon-file <patterns.txt>]
 ```
 
-Checks LaTeX/log hazards (`Overfull \hbox`, `Missing character`, undefined
-citations/refs, `hyperref` PDF-string warnings), prose defects (LaTeX accent
-escapes inside `\code`/`\texttt`, `Listing~\ref` pointing to `\begin{figure}`,
-claimed bullet counts vs. actual items, `>250`-word walls of prose,
-`TODO`/`TBD`/`FIXME` markers, unhedged overclaim phrases, configurable
-insider-jargon terms), and BibTeX hygiene (unprotected acronyms in titles,
-journal venues misclassified as `@inproceedings`, un-inverted `Jr.`/`Sr.`
-author names, undated `@misc` URLs).
+Checks LaTeX/log hazards (`Overfull \hbox`, `Overfull \vbox`, out-of-bounds
+PDF annotations, `Missing character`, undefined citations/refs, `hyperref`
+PDF-string warnings), layout anti-patterns (`\adjustbox`/`\resizebox`/`\scalebox`
+and shrink-wrapper macros inside tables, `\usepackage[section]{placeins}`
+float traps), prose defects (LaTeX accent escapes inside `\code`/`\texttt`,
+`Listing~\ref` pointing to `\begin{figure}`, claimed bullet counts vs. actual
+items, `>250`-word walls of prose, `TODO`/`TBD`/`FIXME` markers, unhedged
+overclaim phrases, configurable insider-jargon terms), and BibTeX hygiene
+(unprotected acronyms in titles, journal venues misclassified as
+`@inproceedings`, un-inverted `Jr.`/`Sr.` author names, undated `@misc` URLs).
 
 ## Directing Sub-Agents
 
@@ -147,3 +149,4 @@ Target: <repo>#<issue-or-pr> · Pinned ref: <sha> · Toolchain: <version>.
 | "Send the raw draft straight to `t0` reviewers." | Burning frontier review budget on missing glyphs, jargon leaks, and bullet-count bugs crowds out deep technical critique. |
 | "Use the same prompt on both `t0` reviewers." | Distinct lenses (`review-technical` vs. `review-community`) on two model families catch non-overlapping failure modes. |
 | "Auto-apply every review suggestion." | Reviewers can conflict or push out-of-scope work. Reconcile explicitly via a disposition matrix during `polish`. |
+| "Zero `Overfull \hbox` means the PDF looks fine." | `\adjustbox`/`\resizebox` silences `Overfull \hbox` by crushing tables to unreadable 3.5–6 pt micro-text, and `[tb]` + `[section]{placeins}` leaves multi-inch white voids. Always render and inspect the PNG pages. |

@@ -54,9 +54,136 @@ ACRONYMS_TO_PROTECT = (
 
 SKIP_PROSE_ENVS = {
     "verbatim", "Verbatim", "lstlisting", "minted", "tikzpicture",
-    "tabular", "tabularx", "equation", "equation*", "align", "align*",
+    "tabular", "tabularx", "tabular*", "equation", "equation*", "align", "align*",
     "table", "table*", "figure", "figure*",
 }
+
+SHRINK_CMD_RE = re.compile(r"\\(?:adjustbox|resizebox|scalebox)\b")
+TABULAR_BEGIN_RE = re.compile(r"\\begin\{(?:tabular[x*]?|longtable)\}")
+RIGID_PLACEINS_RE = re.compile(r"\\usepackage\[[^\]]*\bsection\b[^\]]*\]\{placeins\}")
+
+
+def _skip_ws_and_opt_args(text: str, pos: int) -> int:
+    """Advance past whitespace and optional `[...]` LaTeX arguments."""
+    n = len(text)
+    while pos < n:
+        while pos < n and text[pos].isspace():
+            pos += 1
+        if pos < n and text[pos] == "[":
+            depth = 1
+            pos += 1
+            while pos < n and depth > 0:
+                if text[pos] == "\\" and pos + 1 < n:
+                    pos += 2
+                    continue
+                if text[pos] == "[":
+                    depth += 1
+                elif text[pos] == "]":
+                    depth -= 1
+                pos += 1
+            continue
+        break
+    return pos
+
+
+def _read_brace_group(text: str, pos: int) -> tuple[str | None, int]:
+    """Read a balanced `{...}` group starting at `pos` (after skipping whitespace/opt args)."""
+    pos = _skip_ws_and_opt_args(text, pos)
+    if pos >= len(text) or text[pos] != "{":
+        return None, pos
+    depth = 1
+    start = pos + 1
+    idx = start
+    while idx < len(text) and depth > 0:
+        ch = text[idx]
+        if ch == "\\" and idx + 1 < len(text) and text[idx + 1] in "{}":
+            idx += 2
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        idx += 1
+    body = text[start : idx - 1] if depth == 0 else text[start:]
+    return body, idx
+
+
+def find_multiline_table_shrinks(
+    lines: list[str],
+    shrink_macros: set[str] | None = None,
+) -> list[tuple[int, str]]:
+    """Detect shrink wrappers (including multiline wrappers outside `table` floats) around tabulars."""
+    has_begin_document = any(r"\begin{document}" in strip_tex_comment(ln) for ln in lines)
+    body_lines: list[tuple[int, str]] = []
+    in_doc = not has_begin_document
+    for lineno, raw in enumerate(lines, 1):
+        code = strip_tex_comment(raw)
+        if r"\begin{document}" in code:
+            in_doc = True
+            continue
+        if r"\end{document}" in code:
+            in_doc = False
+            continue
+        if in_doc:
+            body_lines.append((lineno, code))
+
+    if not body_lines:
+        return []
+
+    offsets: list[tuple[int, int]] = []
+    chunks: list[str] = []
+    cursor = 0
+    for lineno, code in body_lines:
+        offsets.append((cursor, lineno))
+        chunks.append(code)
+        cursor += len(code) + 1
+    text = "\n".join(chunks)
+
+    def offset_to_lineno(pos: int) -> int:
+        lo, hi = 0, len(offsets) - 1
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if offsets[mid][0] <= pos:
+                lo = mid
+            else:
+                hi = mid - 1
+        return offsets[lo][1]
+
+    hits: list[tuple[int, str]] = []
+    seen_lines: set[int] = set()
+
+    # 1. \begin{adjustbox}...\end{adjustbox} wrapping a tabular environment
+    for m in re.finditer(r"\\begin\{adjustbox\}(.*?)\\end\{adjustbox\}", text, flags=re.S):
+        if TABULAR_BEGIN_RE.search(m.group(1)):
+            ln = offset_to_lineno(m.start())
+            if ln not in seen_lines:
+                seen_lines.add(ln)
+                hits.append((ln, r"\begin{adjustbox}"))
+
+    # 2. Command forms: \adjustbox, \resizebox, \scalebox, and custom shrink macros
+    cmd_names = ["adjustbox", "resizebox", "scalebox"]
+    if shrink_macros:
+        cmd_names.extend(sorted(shrink_macros))
+    cmd_re = re.compile(r"\\(" + "|".join(re.escape(c) for c in cmd_names) + r")(?![A-Za-z@])")
+    arg_counts = {"resizebox": 3, "adjustbox": 2, "scalebox": 2}
+
+    for m in cmd_re.finditer(text):
+        cmd = m.group(1)
+        expected_groups = arg_counts.get(cmd, 1)
+        pos = m.end()
+        groups: list[str] = []
+        for _ in range(expected_groups):
+            grp, pos = _read_brace_group(text, pos)
+            if grp is None:
+                break
+            groups.append(grp)
+        if any(TABULAR_BEGIN_RE.search(g) for g in groups):
+            ln = offset_to_lineno(m.start())
+            if ln not in seen_lines:
+                seen_lines.add(ln)
+                hits.append((ln, "\\" + cmd))
+
+    return hits
 
 
 @dataclass(frozen=True)
@@ -128,6 +255,7 @@ def check_tex_file(
     jargon_patterns: list[tuple[str, re.Pattern[str]]],
     max_paragraph_words: int = 250,
     figure_labels: set[str] | None = None,
+    shrink_macros: set[str] | None = None,
 ) -> list[Finding]:
     findings: list[Finding] = []
     lines = tex_path.read_text(encoding="utf-8").splitlines()
@@ -162,6 +290,11 @@ def check_tex_file(
     begin_re = re.compile(r"\\begin\{([^}]+)\}")
     end_re = re.compile(r"\\end\{([^}]+)\}")
     listing_ref_re = re.compile(r"\bListing(?:~|\s+)\\ref\{([^}]+)\}")
+    shrink_macro_re = (
+        re.compile(r"\\(?:" + "|".join(re.escape(m) for m in sorted(shrink_macros)) + r")(?![A-Za-z@])")
+        if shrink_macros
+        else None
+    )
     claim_re = re.compile(
         r"\b(two|three|four|five|six|seven|eight|[2-8])\s+"
         r"(?:[a-z-]+\s+){0,3}"
@@ -169,6 +302,20 @@ def check_tex_file(
         r"[^.?!]*:\s*$",
         re.IGNORECASE,
     )
+
+    # Track multiline shrink wrappers (including non-float tabulars outside `table`)
+    shrink_flagged_lines: set[int] = set()
+    for shrink_ln, shrink_cmd in find_multiline_table_shrinks(lines, shrink_macros):
+        shrink_flagged_lines.add(shrink_ln)
+        findings.append(
+            Finding(
+                severity="error",
+                code="TEX_TABLE_SHRINK",
+                path=rel_path,
+                line=shrink_ln,
+                message=f"Table uses shrink-to-fit scaling (`{shrink_cmd}`); never photographically shrink tabular fonts. Use unscaled `tabularx`, two-line `\\makecell` headers, or `pdflscape` landscape pages instead.",
+            )
+        )
 
     for lineno, raw_line in enumerate(lines, 1):
         code_line = strip_tex_comment(raw_line)
@@ -185,8 +332,36 @@ def check_tex_file(
 
         body_active = in_document or not has_begin_document
 
+        # Preamble / document-wide layout checks
+        if stripped and RIGID_PLACEINS_RE.search(stripped):
+            findings.append(
+                Finding(
+                    severity="warning",
+                    code="TEX_RIGID_SECTION_PLACEINS",
+                    path=rel_path,
+                    line=lineno,
+                    message="\\usepackage[section]{placeins} combined with top/bottom floats often traps tables at page bottoms with multi-inch white voids; prefer \\usepackage{flafter} + [htbp] + \\raggedbottom and explicit \\FloatBarrier only before \\appendix/\\bibliography.",
+                )
+            )
+
         # Check placeholders (TODO/TBD/FIXME/XXX), accent escapes, ref mismatches, jargon, and overclaims
         if body_active and stripped:
+            in_table = any(e in ("table", "table*") for e in env_stack)
+            if in_table and lineno not in shrink_flagged_lines:
+                m_shrink = SHRINK_CMD_RE.search(stripped)
+                if not m_shrink and shrink_macro_re is not None:
+                    m_shrink = shrink_macro_re.search(stripped)
+                if m_shrink:
+                    shrink_flagged_lines.add(lineno)
+                    findings.append(
+                        Finding(
+                            severity="error",
+                            code="TEX_TABLE_SHRINK",
+                            path=rel_path,
+                            line=lineno,
+                            message=f"Table uses shrink-to-fit scaling (`{m_shrink.group(0)}`); never photographically shrink tabular fonts. Use unscaled `tabularx`, two-line `\\makecell` headers, or `pdflscape` landscape pages instead.",
+                        )
+                    )
             m_todo = re.search(r"\b(TODO|TBD|FIXME|XXX)\b", stripped)
             if m_todo:
                 findings.append(
@@ -357,6 +532,26 @@ def check_log_file(log_path: Path, rel_path: str) -> list[Finding]:
                     message=line.strip(),
                 )
             )
+        elif line.startswith("Overfull \\vbox"):
+            findings.append(
+                Finding(
+                    severity="error",
+                    code="LOG_OVERFULL_VBOX",
+                    path=rel_path,
+                    line=lineno,
+                    message=line.strip(),
+                )
+            )
+        elif "Annotation out of page boundary" in line:
+            findings.append(
+                Finding(
+                    severity="error",
+                    code="LOG_ANNOTATION_OUT_OF_BOUNDS",
+                    path=rel_path,
+                    line=lineno,
+                    message=line.strip(),
+                )
+            )
         elif "Package hyperref Warning: Token not allowed in a PDF string" in line:
             findings.append(
                 Finding(
@@ -368,6 +563,38 @@ def check_log_file(log_path: Path, rel_path: str) -> list[Finding]:
                 )
             )
     return findings
+
+
+def collect_shrink_macros(tex_files: list[Path]) -> set[str]:
+    """Collect custom LaTeX macro names defined via \\adjustbox, \\resizebox, or \\scalebox."""
+    macros: set[str] = set()
+    def_re = re.compile(
+        r"\\(?:re|provide)?newcommand\*?\{\\([A-Za-z@]+)\}(?:\[\d+\])?(?:\[[^\]]*\])?\{"
+    )
+    for tex in tex_files:
+        text = "\n".join(strip_tex_comment(ln) for ln in tex.read_text(encoding="utf-8").splitlines())
+        pos = 0
+        while True:
+            m = def_re.search(text, pos)
+            if not m:
+                break
+            depth = 1
+            idx = m.end()
+            while idx < len(text) and depth > 0:
+                ch = text[idx]
+                if ch == "\\" and idx + 1 < len(text) and text[idx + 1] in "{}":
+                    idx += 2
+                    continue
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                idx += 1
+            body = text[m.end() : idx - 1] if depth == 0 else text[m.end() :]
+            if SHRINK_CMD_RE.search(body):
+                macros.add(m.group(1))
+            pos = idx
+    return macros
 
 
 def collect_figure_labels(tex_files: list[Path]) -> set[str]:
@@ -522,6 +749,7 @@ def lint_paper(
         if not any(part.startswith(".") for part in tex.relative_to(paper_dir).parts)
     ]
     figure_labels = collect_figure_labels(tex_files)
+    shrink_macros = collect_shrink_macros(tex_files)
     for tex in tex_files:
         rel = str(tex.relative_to(paper_dir))
         findings.extend(
@@ -531,6 +759,7 @@ def lint_paper(
                 jargon_patterns,
                 max_paragraph_words=max_paragraph_words,
                 figure_labels=figure_labels,
+                shrink_macros=shrink_macros,
             )
         )
 

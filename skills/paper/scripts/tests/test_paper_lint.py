@@ -172,6 +172,56 @@ class PaperLintTest(unittest.TestCase):
             self.assertEqual(len(undated), 1)
             self.assertIn("docs2026", undated[0].message)
 
+    def test_detects_table_shrink_rigid_placeins_and_vbox_overflow(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "main.tex").write_text(
+                "\\documentclass{article}\n"
+                "\\usepackage[section]{placeins}\n"
+                "\\newcommand{\\fitwidth}[1]{\\adjustbox{max width=\\linewidth}{#1}}\n"
+                "\\begin{document}\n"
+                "\\begin{table}[tb]\n"
+                "  \\fitwidth{\\begin{tabular}{ll} A & B \\\\ \\end{tabular}}\n"
+                "\\end{table}\n"
+                "\\begin{table}[htbp]\n"
+                "  \\resizebox{\\linewidth}{!}{\\begin{tabular}{ll} C & D \\\\ \\end{tabular}}\n"
+                "\\end{table}\n"
+                "\\resizebox{\\linewidth}{!}{\n"
+                "  \\begin{tabular}{ll} E & F \\\\ \\end{tabular}\n"
+                "}\n"
+                "\\begin{adjustbox}{max width=\\linewidth}\n"
+                "  \\begin{tabularx}{\\linewidth}{lX} G & H \\\\ \\end{tabularx}\n"
+                "\\end{adjustbox}\n"
+                "\\fitwidth{\n"
+                "  \\begin{tabular*}{\\linewidth}{ll} I & J \\\\ \\end{tabular*}\n"
+                "}\n"
+                "\\begin{figure}[htbp]\n"
+                "  \\resizebox{\\linewidth}{!}{\n"
+                "    \\begin{tikzpicture}\\end{tikzpicture}\n"
+                "  }\n"
+                "\\end{figure}\n"
+                "\\begin{table}[htbp]\n"
+                "  \\begin{tabularx}{\\linewidth}{lX} Clean & Unscaled \\\\ \\end{tabularx}\n"
+                "\\end{table}\n"
+                "\\end{document}\n",
+                encoding="utf-8",
+            )
+            log = root / "build.log"
+            log.write_text(
+                "Overfull \\vbox (125.9pt too high) has occurred while \\output is active\n"
+                "warning: Annotation out of page boundary.\n",
+                encoding="utf-8",
+            )
+            findings = self.mod.lint_paper(root, log_path=log)
+            shrink_findings = [f for f in findings if f.code == "TEX_TABLE_SHRINK"]
+            # Must catch all 5 table shrinks (float + multiline non-float), but NOT \resizebox inside figure
+            self.assertEqual(len(shrink_findings), 5)
+            self.assertTrue(all(f.severity == "error" for f in shrink_findings))
+            codes = {f.code for f in findings}
+            self.assertIn("TEX_RIGID_SECTION_PLACEINS", codes)
+            self.assertIn("LOG_OVERFULL_VBOX", codes)
+            self.assertIn("LOG_ANNOTATION_OUT_OF_BOUNDS", codes)
+
 
 if __name__ == "__main__":
     unittest.main()
