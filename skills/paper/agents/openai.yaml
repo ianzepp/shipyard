@@ -1,4 +1,4 @@
 interface:
   display_name: "Paper"
   short_description: "Staged multi-agent research paper pipeline with subdomain lenses"
-  default_prompt: "Use $paper with the specified subdomain reference (charter, research-codebase, research-examples, research-prior-art, research-baselines, draft, review-technical, review-community, or polish) to execute one grounded stage of a technical paper."
+  default_prompt: "Use $paper with the specified subdomain reference (charter, research-codebase, research-examples, research-prior-art, research-baselines, draft, review-technical, review-community, polish, or audit-forensic) to execute one grounded stage of a technical paper."
