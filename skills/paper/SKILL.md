@@ -1,6 +1,6 @@
 ---
 name: paper
-description: Author, research, draft, adversarially review, and polish technical research papers through a staged, GitHub-tracked, multi-agent workflow. Load one specific subdomain reference per execution step (charter, research-codebase, research-examples, research-prior-art, research-baselines, draft, review-technical, review-community, polish).
+description: Author, research, draft, adversarially review, polish, and forensically audit technical research papers through a staged, GitHub-tracked, multi-agent workflow. Load one specific subdomain reference per execution step (charter, research-codebase, research-examples, research-prior-art, research-baselines, draft, review-technical, review-community, polish, audit-forensic).
 ---
 
 # Paper
@@ -27,6 +27,7 @@ reference file, and follow its contract strictly.
 | `review-technical` | [references/review-technical.md](references/review-technical.md) | Read-only cold read | `t0` (Model A) | Adversarial **Lens A** review (baselines, metrics, math/rooflines, code-vs.-prose fidelity, listing soundness) |
 | `review-community` | [references/review-community.md](references/review-community.md) | Read-only cold read | `t0` (Model B) | Adversarial **Lens B** review (overclaims, prior art, cold-read notation, scope honesty, jargon leaks, prose economy) |
 | `polish` | [references/polish.md](references/polish.md) | Interactive closeout | Manual (`t1`/`t0`) | Disposition matrix, targeted revisions, cross-section consistency check, visual PDF audit, scrubbed review archive, merge |
+| `audit-forensic` | [references/audit-forensic.md](references/audit-forensic.md) | Pre-publication audit / fix PR | `t1` / `t0` | Script-driven receipt-to-prose reconciliation, recorded-vs.-unrecorded provenance audit, companion dataset/demo parity check, and Canonical Verified Fact Sheet |
 
 ## Pipeline Flow & Shipyard Mapping
 
@@ -47,6 +48,9 @@ research-codebase  research-examples   research-prior-art  research-baselines
                         └─────────────────────┬─────────────────────┘
                                               ▼
                        [Manual]  polish       ──► Disposition, final voice, visual PDF check, archive, merge
+                                              │   (optional / pre-announcement or partner-review gate)
+                                              ▼
+                       [t1/t0]   audit-forensic ──► Receipt-to-prose audit, companion parity, Verified Fact Sheet
 ```
 
 - **Parallel research:** Each unblocked `research-*` child issue is dispatched
@@ -73,6 +77,11 @@ research-codebase  research-examples   research-prior-art  research-baselines
 - **Reserved manual boundary:** Once both `t0` reviews are posted and closed,
   the `polish` child (`needs:human`) anchors the interactive closeout session
   for disposition, voice tuning, visual PDF audit, review archival, and merge.
+- **Pre-publication forensic gate (`audit-forensic`):** Before external launch,
+  arXiv submission, or partner co-marketing (or standalone on any merged paper),
+  run `audit-forensic` to reconcile prose claims, rounding, repeat counts,
+  recorded-vs.-unrecorded toolchain provenance, and companion dataset/demo
+  artifacts against raw receipts, producing a Canonical Verified Fact Sheet.
 
 ## Execution Modes (GitHub Orchestration vs. Local Sub-Agents)
 
@@ -110,10 +119,10 @@ research-codebase  research-examples   research-prior-art  research-baselines
    until the draft passes the repo's verified build, hygiene check, and
    `scripts/paper-lint.py`.
 
-## Deterministic Helper
+## Deterministic Helpers
 
 Run the pre-review manuscript linter before requesting `t0` reviews and again
-during camera-ready `polish`:
+during camera-ready `polish` and `audit-forensic`:
 
 ```bash
 python3 <skill-dir>/scripts/paper-lint.py --paper-dir <path/to/paper> [--log <build.log>] [--jargon-file <patterns.txt>]
@@ -129,6 +138,19 @@ items, `>250`-word walls of prose, `TODO`/`TBD`/`FIXME` markers, unhedged
 overclaim phrases, configurable insider-jargon terms), and BibTeX hygiene
 (unprotected acronyms in titles, journal venues misclassified as
 `@inproceedings`, un-inverted `Jr.`/`Sr.` author names, undated `@misc` URLs).
+
+Before `audit-forensic` (or `research-baselines`), dump a deterministic
+ground-truth hardware, toolchain, repeat-count, and error ledger directly from
+the raw JSON receipts:
+
+```bash
+python3 <skill-dir>/scripts/receipt-provenance-dump.py --receipts <runs-dir-or-json>... [--mirror-dir <demos-dir>] [--default-reps 3] [--format markdown|json]
+```
+
+Extracts exact hardware SKUs and SI/IEC capacities (`MiB` → `GiB`/`TiB` and
+`GB`/`TB`), marks recorded vs. `<UNRECORDED>` compiler/framework/wheel/container
+versions, flags non-default repeat counts and non-`ok` status/error strings
+verbatim, and checks SHA-256 parity against mirrored receipts.
 
 ## Directing Sub-Agents
 
@@ -150,3 +172,4 @@ Target: <repo>#<issue-or-pr> · Pinned ref: <sha> · Toolchain: <version>.
 | "Use the same prompt on both `t0` reviewers." | Distinct lenses (`review-technical` vs. `review-community`) on two model families catch non-overlapping failure modes. |
 | "Auto-apply every review suggestion." | Reviewers can conflict or push out-of-scope work. Reconcile explicitly via a disposition matrix during `polish`. |
 | "Zero `Overfull \hbox` means the PDF looks fine." | `\adjustbox`/`\resizebox` silences `Overfull \hbox` by crushing tables to unreadable 3.5–6 pt micro-text, and `[tb]` + `[section]{placeins}` leaves multi-inch white voids. Always render and inspect the PNG pages. |
+| "Passing `verify-receipts.py` guarantees prose and dataset cards are clean." | Table/plot verifiers do not catch prose rung swaps, rounding errors, unrecorded wheel tags, repeat-count misstatements, or companion dataset/demo drift. Run `audit-forensic` before external release. |
