@@ -96,8 +96,8 @@ def role():
         return os.environ['STUCK_ROLE']
     try:
         with config.resolve_models_toml().open('rb') as f:
-            rows = tomllib.load(f).get('roles', [])
-        if any(r.get('name') == 'stuck' and r.get('enabled', True) for r in rows):
+            cfg = tomllib.load(f)
+        if models.has_enabled_role(cfg, 'stuck'):
             return 'stuck'
     except (OSError, ValueError, TypeError):
         pass

@@ -471,6 +471,16 @@ model = "glm-5.4"
             self.assertEqual([(c.provider, c.model) for c in models_mod.resolve_candidates(bypass_cfg, tier='t1')],
                              [('zai', 'glm-5.4')])
 
+            # 5. Repo with `extends = "shipyard/default:balanced"` still loads cleanly for flow checks
+            #    when no runner fallback file is present (e.g. GitHub-hosted CI runners).
+            os.environ.pop('MODELS_TOML', None)
+            repo.write_text('extends = "shipyard/default:balanced"\n')
+            no_runner_cfg = config.load_models_config(root)
+            self.assertEqual(no_runner_cfg['extends'], 'shipyard/default:balanced')
+            self.assertTrue(models_mod.flow_enabled(no_runner_cfg, 'pr_audit'))
+            with self.assertRaisesRegex(ValueError, 'unknown model preset'):
+                models_mod.resolve_candidates(no_runner_cfg, tier='t1')
+
     def test_https_redirect_cannot_downgrade_even_if_it_would_return_to_https(self):
         import io
         import urllib.request
