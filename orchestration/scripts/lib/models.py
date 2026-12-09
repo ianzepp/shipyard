@@ -474,6 +474,8 @@ def validate_models_config(cfg: Mapping[str, Any]) -> dict[str, Any]:
         for key, val in models_table.items():
             if key == "overrides":
                 _overrides_table(cfg)
+            elif "/" not in key:
+                raise ValueError(f"models key {key!r} must be namespaced (e.g. 'shipyard/default' or 'vendor/model')")
             elif isinstance(val, dict):
                 _resolve_preset_slots(models_table, key)
             else:
