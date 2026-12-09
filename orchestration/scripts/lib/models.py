@@ -24,6 +24,7 @@ _RESERVED_TOP_KEYS = frozenset({
     "budgets",
     "limits",
     "aliases",
+    "enabled_roles",
 })
 
 
@@ -492,8 +493,22 @@ def legacy_to_unified(
         if slots:
             out["slots"] = slots
     else:
-        if slots:
-            out["models"] = {"shipyard/default": {k: v for k, v in slots.items() if v}}
+        default_slots = {k: v for k, v in slots.items() if v}
+        # Track legacy role names that had enabled=true even without model/tier (e.g. unit-test stubs).
+        enabled_role_names = sorted({
+            str(r["name"])
+            for r in (legacy_roles if isinstance(legacy_roles, list) else [])
+            if isinstance(r, dict) and r.get("name") and r.get("enabled", True)
+        })
+        if default_slots or enabled_role_names:
+            out["models"] = {
+                "shipyard/default": default_slots,
+                "shipyard/default:balanced": {"extends": "shipyard/default"},
+                "shipyard/default:light": {"extends": "shipyard/default"},
+                "shipyard/default:heavy": {"extends": "shipyard/default"},
+            }
+        if enabled_role_names:
+            out["enabled_roles"] = enabled_role_names
     if budgets:
         out["budgets"] = budgets
     if limits:
@@ -518,7 +533,16 @@ def validate_models_config(cfg: Mapping[str, Any]) -> dict[str, Any]:
                 _resolve_preset_slots(models_table, key)
             else:
                 _as_spec_list(val, f"models.{key}")
-        _active_slots(cfg)
+        extends = cfg.get("extends")
+        if extends is not None and (not isinstance(extends, str) or not extends.strip()):
+            raise ValueError("extends must be a non-empty string")
+        # Validate preset resolution when presets are present (e.g. merged with runner/hub config);
+        # allow a standalone repo file with `extends = "shipyard/..."` to load for flow checks on
+        # hosts without a runner models.toml (resolve_candidates still requires the preset to exist).
+        if models_table or extends is None:
+            _active_slots(cfg)
+        else:
+            _extract_slot_overrides(cfg)
         budgets = cfg.get("budgets")
         if budgets is not None:
             if not isinstance(budgets, dict):
@@ -750,10 +774,34 @@ def _expand_unified(
     return emitted, trace
 
 
+def has_enabled_role(cfg: Mapping[str, Any], name: str) -> bool:
+    """Return True when `name` is configured as an enabled role in legacy or unified config."""
+    if not isinstance(cfg, Mapping) or not name:
+        return False
+    if is_unified_models_config(cfg):
+        if f"role:{name}" in _overrides_table(cfg):
+            return True
+        if cfg.get("extends") is not None and not _models_table(cfg):
+            slots = _extract_slot_overrides(cfg)
+        else:
+            slots = _active_slots(cfg)
+        if name in slots and bool(slots[name]):
+            return True
+        enabled_roles = cfg.get("enabled_roles")
+        return isinstance(enabled_roles, list) and name in enabled_roles
+    roles = cfg.get("roles")
+    if not isinstance(roles, list):
+        return False
+    return any(isinstance(r, dict) and r.get("name") == name and r.get("enabled", True) for r in roles)
+
+
 def configured_tiers(cfg: Mapping[str, Any]) -> list[str]:
     """Return every tier named by config, ordered highest to lowest (`t0`, `t1`, ...)."""
     if is_unified_models_config(cfg):
-        slots = _active_slots(cfg)
+        if cfg.get("extends") is not None and not _models_table(cfg):
+            slots = _extract_slot_overrides(cfg)
+        else:
+            slots = _active_slots(cfg)
         return sorted(k for k in slots if _TIER_RE.match(k))
     return sorted({
         row["tier"]

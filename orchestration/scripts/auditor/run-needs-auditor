@@ -50,11 +50,11 @@ def role():
         return override
     try:
         with config.resolve_models_toml().open("rb") as f:
-            roles = tomllib.load(f).get("roles", [])
+            cfg = tomllib.load(f)
         for name in ("auditor", "pr-audit", "cto", "pr-review"):
-            if any(r.get("name") == name and r.get("enabled", True) for r in roles):
+            if models.has_enabled_role(cfg, name):
                 return name
-    except (OSError, ValueError):
+    except (OSError, ValueError, TypeError):
         pass
     return "pr-review"
 
