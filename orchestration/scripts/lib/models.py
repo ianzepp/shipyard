@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -46,6 +47,8 @@ class ProviderConfig:
     max_tokens: int | None = None
     reasoning: bool = False
     thinking_level_map: dict[str, str | None] = field(default_factory=dict)
+    hold_min: float | None = None
+    shared_quota: bool = False
 
     def __post_init__(self):
         if not isinstance(self.name, str) or not self.name:
@@ -56,6 +59,15 @@ class ProviderConfig:
             raise ValueError(f"provider {self.name}: enabled must be a boolean")
         if not isinstance(self.reasoning, bool):
             raise ValueError(f"provider {self.name}: reasoning must be a boolean")
+        if not isinstance(self.shared_quota, bool):
+            raise ValueError(f"provider {self.name}: shared_quota must be a boolean")
+        if self.hold_min is not None and (
+            isinstance(self.hold_min, bool)
+            or not isinstance(self.hold_min, (int, float))
+            or not math.isfinite(self.hold_min)
+            or self.hold_min < 0
+        ):
+            raise ValueError(f"provider {self.name}: hold_min must be a non-negative finite number")
         for key in ("api", "base_url", "base_url_env", "api_key_env", "api_key_file"):
             value = getattr(self, key)
             if value is not None and (not isinstance(value, str) or not value):
@@ -124,9 +136,10 @@ def _merged_raw_gateways(cfg: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
             if "hold_min" in value and (
                 isinstance(value["hold_min"], bool)
                 or not isinstance(value["hold_min"], (int, float))
+                or not math.isfinite(value["hold_min"])
                 or value["hold_min"] < 0
             ):
-                raise ValueError(f"provider {name}: hold_min must be a non-negative number")
+                raise ValueError(f"provider {name}: hold_min must be a non-negative finite number")
             prev = out.get(name, {})
             merged = {**prev, **value}
             if prev.get("enabled") is False or value.get("enabled") is False:
@@ -380,6 +393,8 @@ def legacy_to_unified(
             combined = {**base_src, **repo_src}
             if base_src.get("enabled") is False:
                 combined["enabled"] = False
+            if base_src.get("shared_quota") is True:
+                combined["shared_quota"] = True
             b_slots, r_slots = base_src.get("slots"), repo_src.get("slots")
             if type(b_slots) is int and b_slots > 0:
                 combined["slots"] = min(b_slots, r_slots) if (type(r_slots) is int and r_slots > 0) else b_slots

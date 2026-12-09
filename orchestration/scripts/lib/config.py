@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import datetime
 import json
+import math
 import os
 import re
 import subprocess
@@ -395,9 +396,10 @@ def _merge_gateway_tables(base_raw: dict, override_raw: dict) -> dict:
         if "hold_min" in prov and (
             isinstance(prov["hold_min"], bool)
             or not isinstance(prov["hold_min"], (int, float))
+            or not math.isfinite(prov["hold_min"])
             or prov["hold_min"] < 0
         ):
-            raise ValueError(f"provider {name}: hold_min must be a non-negative number")
+            raise ValueError(f"provider {name}: hold_min must be a non-negative finite number")
         base_prov = merged.get(name, {})
         combined = {**base_prov, **prov}
         # If the runner/hub gateway holds credentials (api_key_file/api_key_env), downstream
@@ -410,6 +412,8 @@ def _merge_gateway_tables(base_raw: dict, override_raw: dict) -> dict:
                     combined.pop(locked, None)
         if base_prov.get("enabled") is False:
             combined["enabled"] = False
+        if base_prov.get("shared_quota") is True:
+            combined["shared_quota"] = True
         b_slots, o_slots = base_prov.get("slots"), prov.get("slots")
         if type(b_slots) is int and b_slots > 0:
             combined["slots"] = min(b_slots, o_slots) if (type(o_slots) is int and o_slots > 0) else b_slots
@@ -701,17 +705,22 @@ def resolve_models_toml(repo_root: str | Path | None = None, *, trusted_ref: str
     root = Path(repo_root) if repo_root is not None else find_repo_root()
     repo = _repo_models(root, trusted_ref)
     org = _org_models(root, trusted_ref)
-    if org is not None:
-        try:
+    keep_repo_path = False
+    try:
+        if org is not None:
             cfg = _merged_org_models(org, repo)
-        finally:
-            org.unlink()
-    else:
-        if repo is None:
-            return _fallback_models()
-        cfg, inherited = _load_repo_models(repo)
-        if not inherited:
-            return repo
+        else:
+            if repo is None:
+                return _fallback_models()
+            cfg, inherited = _load_repo_models(repo)
+            if not inherited:
+                keep_repo_path = True
+                return repo
+    finally:
+        if org is not None:
+            org.unlink(missing_ok=True)
+        if trusted_ref is not None and repo is not None and not keep_repo_path:
+            repo.unlink(missing_ok=True)
     fd, name = tempfile.mkstemp(prefix="shipyard-merged-models-", suffix=".toml",
                                 dir=os.environ.get("RUNNER_TEMP") or None)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -725,13 +734,16 @@ def load_models_config(repo_root: str | Path | None = None, *, trusted_ref: str 
     root = Path(repo_root) if repo_root is not None else find_repo_root()
     repo = _repo_models(root, trusted_ref)
     org = _org_models(root, trusted_ref)
-    if org is not None:
-        try:
+    try:
+        if org is not None:
             return _merged_org_models(org, repo)
-        finally:
-            org.unlink()
-    if repo is not None:
-        return _load_repo_models(repo)[0]
+        if repo is not None:
+            return _load_repo_models(repo)[0]
+    finally:
+        if org is not None:
+            org.unlink(missing_ok=True)
+        if trusted_ref is not None and repo is not None:
+            repo.unlink(missing_ok=True)
     path = _fallback_models()
     if not path.is_file():
         return {}
@@ -750,6 +762,40 @@ def resolve_usage_log() -> Path | None:
         if cache_dir.is_dir():
             return cache_dir / "token-usage.jsonl"
     return None
+
+
+def resolve_cooldown_dir() -> Path | None:
+    """Resolve shared per-runner cooldown stamp directory (never inside a repo checkout)."""
+    repo_root = find_repo_root()
+
+    def _safe_dir(candidate: Path) -> Path | None:
+        if not candidate.is_absolute():
+            return None
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            return None
+        if repo_root is not None:
+            try:
+                if resolved.is_relative_to(repo_root.resolve()):
+                    return None
+            except OSError:
+                pass
+        return candidate
+
+    env_dir = (os.environ.get("SHIPYARD_COOLDOWN_DIR") or "").strip()
+    if env_dir:
+        if env_dir.lower() in ("off", "none", "0", "false"):
+            return None
+        return _safe_dir(Path(env_dir).expanduser())
+    lane_dir = (os.environ.get("LANE_DIR") or "").strip()
+    if lane_dir:
+        cache_dir = Path(lane_dir).parent.parent / "cache"
+        if cache_dir.is_dir():
+            return _safe_dir(cache_dir / "cooldowns")
+    xdg_raw = (os.environ.get("XDG_CACHE_HOME") or "").strip()
+    xdg_cache = Path(xdg_raw).expanduser() if xdg_raw else (Path.home() / ".cache")
+    return _safe_dir(xdg_cache / "shipyard/cooldowns")
 
 
 def _reconcile_repo(repo_root, cfg):

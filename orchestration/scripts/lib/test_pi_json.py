@@ -30,7 +30,14 @@ class PiJsonTest(unittest.TestCase):
         self.schema = self.root / 'schema'
         self.schema.write_text('{"required":["ok"]}')
         self.out = self.root / 'out'
-        self.env = dict(os.environ, SHIPYARD_ORG_CONFIG_DIR=str(self.root), PATH=str(self.bin) + os.pathsep + os.environ['PATH'], REPO_DIR=str(self.repo), GITHUB_EVENT_NAME='pull_request')
+        self.env = dict(
+            os.environ,
+            SHIPYARD_ORG_CONFIG_DIR=str(self.root),
+            SHIPYARD_COOLDOWN_DIR=str(self.root / 'cooldowns'),
+            PATH=str(self.bin) + os.pathsep + os.environ['PATH'],
+            REPO_DIR=str(self.repo),
+            GITHUB_EVENT_NAME='pull_request',
+        )
         self.env.pop('SHIPYARD_TRUSTED_REF', None)
         self.env.pop('MODELS_TOML', None)
 
@@ -235,6 +242,112 @@ model = "m1"
         self.assertIn('LLM execution disabled', result.stderr)
         self.assertNotIn('Traceback', result.stderr)
         self.assertFalse(self.out.exists())
+
+    def test_usage_limit_cooldown_skips_subsequent_probes_and_respects_all_cooled_valve(self):
+        cd_dir = self.root / 'cooldowns'
+        self.env['SHIPYARD_COOLDOWN_DIR'] = str(cd_dir)
+        log_file = self.root / 'invocations.log'
+        first_cmd = self.root / 'first_cmd'
+        first_cmd.write_text(f'''#!/usr/bin/env python3
+import os, sys
+from pathlib import Path
+Path({str(log_file)!r}).open('a').write('first:' + os.environ.get('SHIPYARD_MODEL', '') + '\\n')
+if os.environ.get('FIRST_FAIL', '1') == '1':
+    print('429: free-models-per-day limit exceeded', file=sys.stderr)
+    sys.exit(1)
+print('{{"ok": true}}')
+''')
+        first_cmd.chmod(0o755)
+        second_cmd = self.root / 'second_cmd'
+        second_cmd.write_text(f'''#!/usr/bin/env python3
+import os
+from pathlib import Path
+Path({str(log_file)!r}).open('a').write('second:' + os.environ.get('SHIPYARD_MODEL', '') + '\\n')
+print('{{"ok": true}}')
+''')
+        second_cmd.chmod(0o755)
+        self.save_main(f'''[gateways.openrouter]
+driver = "command"
+command = ["{first_cmd}"]
+usage_limit = ["free-models-per-day", "rate.?limit"]
+hold_min = 5
+
+[gateways.zai]
+driver = "command"
+command = ["{second_cmd}"]
+hold_min = 5
+
+[models."shipyard/default"]
+review = ["openrouter/meta/muse-ember-1.1:free", "zai/glm-5.4"]
+''')
+        # Run 1: openrouter hits per-day limit -> records >=1800s model cooldown & falls back to zai.
+        r1 = self.run_role()
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertIn('cooldown 1800s', r1.stderr)
+        self.assertEqual(log_file.read_text().splitlines(), ['first:meta/muse-ember-1.1:free', 'second:glm-5.4'])
+
+        # Run 2: openrouter is skipped immediately without invoking first_cmd.
+        r2 = self.run_role()
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertIn('skipping openrouter/meta/muse-ember-1.1:free (cooldown', r2.stderr)
+        self.assertEqual(log_file.read_text().splitlines(), [
+            'first:meta/muse-ember-1.1:free', 'second:glm-5.4', 'second:glm-5.4',
+        ])
+
+        # Safety valve: if BOTH openrouter and zai are cooled, still probes the one expiring soonest (first_cmd here).
+        import time
+        for p in cd_dir.glob('*.json'):
+            p.write_text(json.dumps({'until': time.time() + 10}))
+        (cd_dir / 'mod-zai--glm-5.4.json').write_text(json.dumps({'until': time.time() + 600}))
+        self.env['FIRST_FAIL'] = '0'
+        r3 = self.run_role()
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        self.assertEqual(log_file.read_text().splitlines()[-1], 'first:meta/muse-ember-1.1:free')
+
+        # Corrupt Infinity stamp does not crash pi-json, and hold_min=0 ignores existing stamps.
+        (cd_dir / 'mod-openrouter--meta_muse-ember-1.1_free.json').write_text('{"until": Infinity}')
+        r4 = self.run_role()
+        self.assertEqual(r4.returncode, 0, r4.stderr)
+
+    def test_shared_quota_skips_same_gateway_candidates_within_same_run(self):
+        cd_dir = self.root / 'cooldowns'
+        self.env['SHIPYARD_COOLDOWN_DIR'] = str(cd_dir)
+        log_file = self.root / 'shared.log'
+        fail_cmd = self.root / 'shared_fail'
+        fail_cmd.write_text(f'''#!/usr/bin/env python3
+import os, sys
+from pathlib import Path
+Path({str(log_file)!r}).open('a').write(os.environ.get('SHIPYARD_MODEL', '') + '\\n')
+print('usage_limit_reached', file=sys.stderr)
+sys.exit(1)
+''')
+        fail_cmd.chmod(0o755)
+        ok_cmd = self.root / 'shared_ok'
+        ok_cmd.write_text(f'''#!/usr/bin/env python3
+import os
+from pathlib import Path
+Path({str(log_file)!r}).open('a').write('ok:' + os.environ.get('SHIPYARD_MODEL', '') + '\\n')
+print('{{"ok": true}}')
+''')
+        ok_cmd.chmod(0o755)
+        self.save_main(f'''[gateways.codex]
+driver = "command"
+command = ["{fail_cmd}"]
+shared_quota = true
+hold_min = 10
+
+[gateways.zai]
+driver = "command"
+command = ["{ok_cmd}"]
+
+[models."shipyard/default"]
+review = ["codex/m1", "codex/m2", "zai/glm-5.4"]
+''')
+        res = self.run_role()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        # codex/m2 was skipped within the same run because codex has shared_quota = true.
+        self.assertEqual(log_file.read_text().splitlines(), ['m1', 'ok:glm-5.4'])
+        self.assertIn("gateway 'codex' cooled earlier in this run", res.stderr)
 
 
 if __name__ == '__main__': unittest.main()
