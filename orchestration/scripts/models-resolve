@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""Inspect resolved Shipyard model candidates and override traces.
+
+Examples:
+  models-resolve --models-toml /vivi/orch/models.toml --role pr-review --explain
+  models-resolve --models-toml /vivi/orch/models.toml --preset shipyard/default:light --tier t1
+  models-resolve --models-toml /vivi/orch/models.toml --repo-root ~/radix --role pr-review --explain
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import tomllib
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
+import config as shipyard_config
+import models
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Dry-run Shipyard model resolution")
+    ap.add_argument("--models-toml", help="Path to hub/runner models.toml (sets MODELS_TOML)")
+    ap.add_argument("--repo-root", help="Repo checkout containing .github/shipyard/models.toml")
+    ap.add_argument("--preset", help="Simulate a repo with `extends = <preset>`")
+    target = ap.add_mutually_exclusive_group(required=True)
+    target.add_argument("--role", help="Resolve a role (e.g. pr-review, triage, ceo)")
+    target.add_argument("--tier", help="Resolve a tier (e.g. t0, t1, t2, t3)")
+    target.add_argument("--model", dest="model_name", help="Resolve a concrete model selector or alias")
+    ap.add_argument("--explain", action="store_true", help="Print step-by-step expansion and override trace")
+    ap.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output")
+    args = ap.parse_args(argv)
+
+    if args.models_toml:
+        os.environ["MODELS_TOML"] = str(Path(args.models_toml).expanduser())
+
+    if args.preset:
+        base_path = Path(args.models_toml).expanduser() if args.models_toml else shipyard_config._fallback_models()
+        with base_path.open("rb") as f:
+            base = tomllib.load(f)
+        cfg = shipyard_config._validate_models(shipyard_config._merge_models(base, {"extends": args.preset}))
+    elif args.repo_root:
+        cfg = shipyard_config.load_models_config(args.repo_root)
+    elif args.models_toml:
+        with Path(args.models_toml).expanduser().open("rb") as f:
+            cfg = shipyard_config._validate_models(tomllib.load(f))
+    else:
+        cfg = shipyard_config.load_models_config()
+
+    cands, trace = models.explain_candidates(
+        cfg,
+        role=args.role,
+        tier=args.tier,
+        model_name=args.model_name,
+    )
+
+    if args.as_json:
+        payload = {
+            "target": {"role": args.role, "tier": args.tier, "model": args.model_name},
+            "candidates": [
+                {
+                    "gateway": c.provider,
+                    "route": c.route,
+                    "model": c.model,
+                    "reasoning": c.reasoning,
+                    "budget_s": c.budget_s,
+                    "driver": c.driver,
+                }
+                for c in cands
+            ],
+        }
+        if args.explain:
+            payload["trace"] = trace
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    for idx, c in enumerate(cands, start=1):
+        spec = f"{c.route}/{c.model}" + (f":{c.reasoning}" if c.reasoning else "")
+        print(f"  {idx}. {spec}  (driver={c.driver}, budget={c.budget_s // 60}m)")
+    if args.explain:
+        print("\nTrace:")
+        for line in trace:
+            print(f"  - {line}")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (ValueError, OSError) as exc:
+        print(f"models-resolve: {exc}", file=sys.stderr)
+        raise SystemExit(1)

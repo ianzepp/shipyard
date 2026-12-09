@@ -132,6 +132,34 @@ sys.exit(int(os.environ.get('STUB_RC', '0')))
         with self.assertRaisesRegex(ValueError, 'trusted'):
             drivers.run(self.candidate('command', command=[str(self.stub)]), str(self.prompt), trusted=False)
 
+    def test_dynamic_pi_api_key_file_and_compat_and_trust_guard(self):
+        key_file = self.root / 'proxy-token'
+        key_file.write_text('super-secret-proxy-token\n')
+        c = self.candidate(
+            'pi',
+            base_url='http://hub.local:18180/openrouter/v1',
+            api='openai-completions',
+            api_key_file=str(key_file),
+            compat={'thinkingFormat': 'deepseek'},
+            context_window=128000,
+            max_tokens=16384,
+            reasoning=True,
+        )
+        # Untrusted context rejects api_key_file.
+        with self.assertRaisesRegex(ValueError, 'api_key_file requires trusted'):
+            drivers.run(c, str(self.prompt), trusted=False)
+        # Trusted context reads key into env var without writing secret into models.json.
+        res = drivers.run(c, str(self.prompt), trusted=True)
+        self.assertEqual(res.returncode, 0)
+        data = json.loads(self.capture.read_text())
+        prov = data['models']['providers']['route']
+        self.assertEqual(prov['apiKey'], 'SHIPYARD_PROVIDER_API_KEY')
+        self.assertEqual(prov['compat'], {'thinkingFormat': 'deepseek'})
+        self.assertEqual(prov['models'][0]['contextWindow'], 128000)
+        self.assertEqual(prov['models'][0]['maxTokens'], 16384)
+        self.assertTrue(prov['models'][0]['reasoning'])
+        self.assertNotIn('super-secret-proxy-token', json.dumps(data['models']))
+
     def test_plain_json_with_type_is_a_reply(self):
         c = self.candidate('command', command=[str(self.stub)])
         with patch.dict(os.environ, {'STUB_OUTPUT': '{"type":"report","ok":true}'}):
@@ -462,6 +490,62 @@ model = "m2"
                                      env=env, capture_output=True, text=True)
             self.assertEqual(blocked.returncode, 1)
             self.assertIn('LLM execution disabled', blocked.stderr)
+
+    def test_models_resolve_cli_and_run_review_pause_gate(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            repo = base / 'repo'
+            repo.mkdir()
+            subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+            subprocess.run(['git', '-C', str(repo), 'config', 'user.email', 'test@example.com'], check=True)
+            subprocess.run(['git', '-C', str(repo), 'config', 'user.name', 'Test'], check=True)
+            (repo / 'README.md').write_text('base\n')
+            subprocess.run(['git', '-C', str(repo), 'add', '.'], check=True)
+            subprocess.run(['git', '-C', str(repo), 'commit', '-qm', 'base'], check=True)
+
+            hub = base / 'hub.toml'
+            hub.write_text('''[flows]
+llm_enabled = true
+pr_review = false
+
+[gateways.openrouter]
+enabled = true
+
+[models]
+"shipyard/free-tier" = ["openrouter/meta/muse-ember-1.1:free"]
+
+[models."shipyard/default"]
+pr-review = ["shipyard/free-tier"]
+''')
+            cli = Path(__file__).resolve().parents[1] / 'models-resolve'
+            cli_res = subprocess.run(
+                [sys.executable, str(cli), '--models-toml', str(hub), '--role', 'pr-review', '--explain', '--json'],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(cli_res.returncode, 0, cli_res.stderr)
+            payload = json.loads(cli_res.stdout)
+            self.assertEqual(payload['candidates'][0]['model'], 'meta/muse-ember-1.1:free')
+            self.assertTrue(payload['trace'])
+
+            # run-review exits 0 with warning & summary when flows.pr_review = false
+            summary = base / 'summary.md'
+            review_script = Path(__file__).resolve().parents[1] / 'review/run-review'
+            env = dict(
+                os.environ,
+                MODELS_TOML=str(hub),
+                ORG_TOOLS=str(Path(__file__).resolve().parents[1]),
+                REVIEW_TOOLS=str(Path(__file__).resolve().parents[1] / 'review'),
+                RUNNER_TEMP=str(base),
+                PR='1',
+                REPO='org/repo',
+                GITHUB_STEP_SUMMARY=str(summary),
+                SHIPYARD_TRUSTED_REF='HEAD',
+            )
+            rev = subprocess.run(['bash', str(review_script)], cwd=str(repo), env=env, capture_output=True, text=True)
+            self.assertEqual(rev.returncode, 0, rev.stdout + rev.stderr)
+            self.assertIn('PR review paused', rev.stdout)
+            self.assertIn('flows.pr_review is false', summary.read_text())
 
 
 if __name__ == '__main__': unittest.main()

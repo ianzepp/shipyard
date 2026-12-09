@@ -26,7 +26,8 @@ def load_config(trusted_ref=None):
                 needs_fallback = tomllib.load(f).get('inherit_runner', True)
         elif repo is not None:
             with repo.open('rb') as f:
-                needs_fallback = bool(tomllib.load(f).get('inherit_runner', False))
+                raw_repo = tomllib.load(f)
+                needs_fallback = bool(raw_repo.get('inherit_runner', shipyard_config._default_inherit_runner(raw_repo)))
         if needs_fallback:
             fallback = shipyard_config._fallback_models()
             if root is not None and fallback.resolve().is_relative_to(root.resolve()):
@@ -54,19 +55,45 @@ def run(candidate, prompt_file, *, mode='role', role='', schema_file='', trusted
         raise ValueError(f'provider {cfg.name} is disabled')
     if cfg.driver == 'command' and not trusted:
         raise ValueError('command driver requires trusted configuration')
+    if cfg.api_key_file and not trusted:
+        raise ValueError('api_key_file requires trusted configuration')
     env = models.build_provider_env(cfg)
+    api_key_env_name = cfg.api_key_env
+    if cfg.api_key_file and not api_key_env_name:
+        key_path = Path(cfg.api_key_file).expanduser()
+        try:
+            key_val = key_path.read_text(encoding='utf-8').strip()
+        except (OSError, UnicodeDecodeError):
+            raise ValueError(f'unreadable api_key_file for provider {cfg.name}') from None
+        if not key_val:
+            raise ValueError(f'empty api_key_file for provider {cfg.name}')
+        api_key_env_name = 'SHIPYARD_PROVIDER_API_KEY'
+        env[api_key_env_name] = key_val
     env.update(SHIPYARD_MODE=mode, SHIPYARD_ROLE=role, SHIPYARD_MODEL=candidate.model,
                SHIPYARD_REASONING=candidate.reasoning, SHIPYARD_PROMPT_FILE=prompt_file,
                SHIPYARD_SCHEMA_FILE=schema_file, SHIPYARD_READ_ONLY='1' if mode == 'role' else '0')
     prompt = Path(prompt_file).read_text(encoding='utf-8')
-    with tempfile.TemporaryDirectory(prefix='shipyard-pi-') if cfg.driver == 'pi' and (cfg.base_url or cfg.base_url_env or cfg.api or cfg.api_key_env) else _null_dir() as directory:
+    needs_dynamic_pi = cfg.driver == 'pi' and bool(
+        cfg.base_url or cfg.base_url_env or cfg.api or cfg.api_key_env or cfg.api_key_file
+    )
+    with tempfile.TemporaryDirectory(prefix='shipyard-pi-') if needs_dynamic_pi else _null_dir() as directory:
         if directory:
             env['PI_CODING_AGENT_DIR'] = directory
-            provider = {'models': [{'id': candidate.model, 'name': candidate.model}]}
+            model_entry = {'id': candidate.model, 'name': candidate.model}
+            if cfg.reasoning or candidate.reasoning:
+                model_entry['reasoning'] = True
+            if cfg.context_window:
+                model_entry['contextWindow'] = cfg.context_window
+            if cfg.max_tokens:
+                model_entry['maxTokens'] = cfg.max_tokens
+            if cfg.thinking_level_map:
+                model_entry['thinkingLevelMap'] = cfg.thinking_level_map
+            provider = {'models': [model_entry]}
             url = cfg.base_url or (env.get(cfg.base_url_env) if cfg.base_url_env else None)
             if url: provider['baseUrl'] = url
             if cfg.api: provider['api'] = cfg.api
-            if cfg.api_key_env: provider['apiKey'] = cfg.api_key_env
+            if api_key_env_name: provider['apiKey'] = api_key_env_name
+            if cfg.compat: provider['compat'] = cfg.compat
             path = Path(directory) / 'models.json'
             path.write_text(json.dumps({'providers': {candidate.route: provider}}), encoding='utf-8')
             path.chmod(0o600)
