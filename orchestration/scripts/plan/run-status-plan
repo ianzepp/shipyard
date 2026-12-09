@@ -181,7 +181,8 @@ def apply_labels() -> str:
 def main() -> int:
     if MODELS_TOML.exists():
         cfg = tomllib.loads(MODELS_TOML.read_text())
-        if not cfg.get("flows", {}).get("plan", True):
+        flows = cfg.get("flows", {})
+        if not flows.get("llm_enabled", True) or not flows.get("plan", True):
             print("plan flow is paused in models.toml; skipping")
             return 0
 

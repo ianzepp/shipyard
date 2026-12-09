@@ -329,7 +329,7 @@ def main() -> int:
         return 0
 
     # Non-active early exits: release status:claimed so the issue never stays wedged.
-    if not flows.get("status_pick", True):
+    if not flows.get("llm_enabled", True) or not flows.get("status_pick", True):
         print("status_pick flow is paused in models.toml; releasing status:claimed")
         delete_label(LABEL)
         return 0

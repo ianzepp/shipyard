@@ -50,6 +50,8 @@ def load_config(trusted_ref=None):
 def run(candidate, prompt_file, *, mode='role', role='', schema_file='', trusted=True,
         timeout_prefix=(), event_sink=None):
     cfg = candidate.provider_cfg
+    if not cfg.enabled:
+        raise ValueError(f'provider {cfg.name} is disabled')
     if cfg.driver == 'command' and not trusted:
         raise ValueError('command driver requires trusted configuration')
     env = models.build_provider_env(cfg)

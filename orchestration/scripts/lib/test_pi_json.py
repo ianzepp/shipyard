@@ -177,5 +177,64 @@ order = 2
         self.assertIn('hit usage limit', result.stderr)
         self.assertTrue(json.loads(self.out.read_text())['structured_output']['ok'])
 
+    def test_runner_provider_disable_skips_repo_primary_model(self):
+        runner = self.root / 'runner-models.toml'
+        runner.write_text('''[providers.first]
+enabled = false
+driver = "command"
+command = ["/bin/echo", "{\\"ok\\": false}"]
+[providers.second]
+driver = "command"
+command = ["/bin/echo", "{\\"ok\\": true}"]
+[[roles]]
+name = "review"
+tier = "t1"
+order = 1
+''')
+        self.env['MODELS_TOML'] = str(runner)
+        self.save_main('''inherit_runner = true
+[[models]]
+tier = "t1"
+order = 1
+provider = "first"
+model = "m1"
+[[models]]
+tier = "t1"
+order = 2
+provider = "second"
+model = "m2"
+''')
+        result = self.run_role()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('second/m2', result.stderr)
+        self.assertNotIn('first/m1', result.stderr)
+        self.assertEqual(json.loads(self.out.read_text())['structured_output'], {'ok': True})
+
+    def test_llm_enabled_false_blocks_execution_cleanly(self):
+        runner = self.root / 'runner-models.toml'
+        runner.write_text('''[flows]
+llm_enabled = false
+[providers.safe]
+driver = "command"
+command = ["/bin/echo", "{\\"ok\\": true}"]
+[[roles]]
+name = "review"
+tier = "t1"
+order = 1
+''')
+        self.env['MODELS_TOML'] = str(runner)
+        self.save_main('''inherit_runner = true
+[[models]]
+tier = "t1"
+order = 1
+provider = "safe"
+model = "m1"
+''')
+        result = self.run_role()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('LLM execution disabled', result.stderr)
+        self.assertNotIn('Traceback', result.stderr)
+        self.assertFalse(self.out.exists())
+
 
 if __name__ == '__main__': unittest.main()

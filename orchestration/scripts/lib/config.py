@@ -366,10 +366,11 @@ def _fallback_models() -> Path:
 
 def _validate_models(cfg: dict) -> dict:
     try:
-        from .models import _providers
+        from .models import _providers, llm_enabled
     except ImportError:
-        from models import _providers
+        from models import _providers, llm_enabled
     _providers(cfg)
+    llm_enabled(cfg)
     return cfg
 
 
@@ -383,8 +384,20 @@ def _merge_models(merged: dict, cfg: dict) -> dict:
             for name, provider in value.items():
                 if not isinstance(provider, dict) or not isinstance(providers.get(name, {}), dict):
                     raise ValueError(f"provider {name} must be a table")
-                providers[name] = {**providers.get(name, {}), **provider}
+                base_prov = providers.get(name, {})
+                merged_prov = {**base_prov, **provider}
+                if base_prov.get("enabled") is False:
+                    merged_prov["enabled"] = False
+                providers[name] = merged_prov
             merged[key] = providers
+        elif key == "flows":
+            if not isinstance(value, dict) or not isinstance(merged.get(key, {}), dict):
+                raise ValueError("flows must be a table")
+            base_flows = merged.get(key, {})
+            merged_flows = {**base_flows, **value}
+            if base_flows.get("llm_enabled") is False:
+                merged_flows["llm_enabled"] = False
+            merged[key] = merged_flows
         elif key in ("models", "roles"):
             identity = "tier" if key == "models" else "name"
             replaced = {row.get(identity) for row in value}
