@@ -2612,7 +2612,7 @@ def main() -> int:
     if MODELS_TOML.exists():
         cfg = tomllib.loads(MODELS_TOML.read_text())
         flows = cfg.get("flows", {})
-        if not flows.get("needs_ceo", True):
+        if not flows.get("llm_enabled", True) or not flows.get("needs_ceo", True):
             print("needs_ceo flow is paused in models.toml; skipping")
             return 0
 

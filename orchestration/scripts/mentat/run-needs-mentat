@@ -103,7 +103,8 @@ def is_trusted(item: dict) -> bool:
 def flow_enabled(name: str = "needs_mentat") -> bool:
     try:
         cfg = tomllib.loads(MODELS_TOML.read_text(encoding="utf-8"))
-        return bool((cfg.get("flows") or {}).get(name, True))
+        flows = cfg.get("flows") or {}
+        return bool(flows.get("llm_enabled", True) and flows.get(name, True))
     except OSError:
         return True
 

@@ -4,6 +4,7 @@ from models import (
     ProviderConfig,
     build_provider_env,
     configured_tiers,
+    llm_enabled,
     model_alias,
     model_selector_map,
     parse_llm_env,
@@ -126,13 +127,60 @@ class ModelsTest(unittest.TestCase):
         self.assertEqual(model_alias(cfg['models'][1], cfg), 'p2/shared')
         # Provider p1 is disabled so bare 'shared' resolves to p2, and p1/shared is rejected.
         self.assertEqual(resolve_candidates(cfg, model_name='shared')[0].provider, 'p2')
+        self.assertEqual(model_selector_map(cfg)['shared'], ('p2', 'shared'))
         self.assertIsNone(resolve_model_selector(cfg, 'p1/shared'))
+        # Tier and role resolution also skip disabled providers.
+        self.assertEqual([c.provider for c in resolve_candidates(cfg, tier='t1')], ['p2'])
+        cfg['roles'] = [
+            {'name': 'tier-role', 'tier': 't1', 'order': 1},
+            {'name': 'direct-role', 'provider': 'p1', 'model': 'm1', 'order': 1},
+            {'name': 'direct-role', 'provider': 'p2', 'model': 'm2', 'order': 2},
+            {'name': 'only-disabled', 'provider': 'p1', 'model': 'm1', 'order': 1},
+        ]
+        self.assertEqual([c.provider for c in resolve_candidates(cfg, role='tier-role')], ['p2'])
+        self.assertEqual([(c.provider, c.model) for c in resolve_candidates(cfg, role='direct-role')], [('p2', 'm2')])
+        with self.assertRaisesRegex(ValueError, 'no enabled role'):
+            resolve_candidates(cfg, role='only-disabled')
+        cfg['providers']['p2']['enabled'] = False
+        with self.assertRaisesRegex(ValueError, 'no enabled model for tier'):
+            resolve_candidates(cfg, tier='t1')
+        with self.assertRaisesRegex(ValueError, 'no enabled model for tier'):
+            resolve_candidates(cfg, role='tier-role')
+
+    def test_role_falls_back_past_tier_when_all_tier_providers_disabled(self):
+        cfg = {
+            'providers': {'p1': {'enabled': False}, 'p2': {'enabled': True}},
+            'models': [{'tier': 't1', 'provider': 'p1', 'model': 'm1', 'order': 1}],
+            'roles': [
+                {'name': 'review', 'tier': 't1', 'order': 1},
+                {'name': 'review', 'provider': 'p2', 'model': 'backup', 'order': 2},
+            ],
+        }
+        self.assertEqual([(c.provider, c.model) for c in resolve_candidates(cfg, role='review')], [('p2', 'backup')])
+
+    def test_llm_enabled_master_kill_switch(self):
+        cfg = {
+            'flows': {'llm_enabled': False},
+            'models': [{'tier': 't1', 'provider': 'p', 'model': 'm', 'order': 1}],
+            'roles': [{'name': 'review', 'tier': 't1', 'order': 1}],
+        }
+        self.assertFalse(llm_enabled(cfg))
+        for kw in ({'tier': 't1'}, {'role': 'review'}, {'model_name': 'm'}):
+            with self.subTest(kw=kw), self.assertRaisesRegex(ValueError, 'LLM execution disabled'):
+                resolve_candidates(cfg, **kw)
+        self.assertTrue(llm_enabled({}))
+        self.assertTrue(llm_enabled({'flows': {'llm_enabled': True}}))
+        for bad in ({'flows': 'nope'}, {'flows': {'llm_enabled': 'false'}}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                llm_enabled(bad)
 
     def test_provider_schema(self):
         cfg = ProviderConfig('p', driver='command', command=['tool', '--arg'], usage_limit=['429'], extra_args=['-x'])
         self.assertEqual(cfg.command[0], 'tool')
+        self.assertTrue(cfg.enabled)
+        self.assertFalse(ProviderConfig('p', enabled=False).enabled)
         for kwargs in ({'command': 'oops'}, {'usage_limit': ['ok', 1]}, {'extra_args': 5},
-                       {'api_key_env': 'bad value'}, {'env_from': {'OUT': ''}}):
+                       {'api_key_env': 'bad value'}, {'env_from': {'OUT': ''}}, {'enabled': 'false'}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 ProviderConfig('p', **kwargs)
 

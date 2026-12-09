@@ -331,7 +331,8 @@ def open_followup_pr(body: str) -> int | None:
 def main() -> int:
     if MODELS_TOML.exists():
         cfg = tomllib.loads(MODELS_TOML.read_text())
-        if not cfg.get("flows", {}).get("triage", True):
+        flows = cfg.get("flows", {})
+        if not flows.get("llm_enabled", True) or not flows.get("triage", True):
             print("triage flow is paused in models.toml; skipping")
             return 0
 

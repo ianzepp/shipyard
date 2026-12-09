@@ -196,14 +196,16 @@ class ModelsConfigTest(unittest.TestCase):
             repo = root / '.github/shipyard/models.toml'
             repo.parent.mkdir(parents=True)
             local = root / 'local.toml'
-            local.write_text('[providers.p]\napi="old"\nbase_url="x"\n[[models]]\ntier="t1"\nmodel="old"\n[[models]]\ntier="t2"\nmodel="keep"\n[[roles]]\nname="a"\n[[roles]]\nname="b"\n')
-            repo.write_text('inherit_runner=true\n[providers.p]\napi="new"\n[[models]]\ntier="t1"\nmodel="new"\n[[roles]]\nname="a"\nmodel="new"\n')
+            local.write_text('[flows]\nllm_enabled=false\ntriage=true\n[providers.p]\napi="old"\nbase_url="x"\nenabled=false\n[[models]]\ntier="t1"\nmodel="old"\n[[models]]\ntier="t2"\nmodel="keep"\n[[roles]]\nname="a"\n[[roles]]\nname="b"\n')
+            repo.write_text('inherit_runner=true\n[flows]\nllm_enabled=true\ntriage=false\n[providers.p]\napi="new"\nenabled=true\n[[models]]\ntier="t1"\nmodel="new"\n[[roles]]\nname="a"\nmodel="new"\n')
             os.environ.update(MODELS_TOML=str(local), MODELS_TOML_URL='https://example.test/models', RUNNER_TEMP=td)
             import tomllib
             resolved = config.resolve_models_toml(root)
             cfg = config.load_models_config(root)
             self.assertEqual(tomllib.loads(resolved.read_text()), cfg)
-            self.assertEqual(cfg['providers']['p'], {'api': 'new', 'base_url': 'x'})
+            # Runner-level llm_enabled=false and provider enabled=false are monotonic and cannot be re-enabled downstream.
+            self.assertEqual(cfg['flows'], {'llm_enabled': False, 'triage': False})
+            self.assertEqual(cfg['providers']['p'], {'api': 'new', 'base_url': 'x', 'enabled': False})
             self.assertEqual({r['model'] for r in cfg['models']}, {'new', 'keep'})
             self.assertEqual({r['name'] for r in cfg['roles']}, {'a', 'b'})
             repo.unlink()

@@ -12,6 +12,7 @@ from typing import Any, Mapping
 class ProviderConfig:
     name: str
     driver: str = "pi"
+    enabled: bool = True
     api: str | None = None
     base_url: str | None = None
     base_url_env: str | None = None
@@ -27,6 +28,8 @@ class ProviderConfig:
             raise ValueError("provider name must be a nonempty string")
         if self.driver not in ("pi", "claude", "codex", "command"):
             raise ValueError(f"invalid driver for provider {self.name}")
+        if not isinstance(self.enabled, bool):
+            raise ValueError(f"provider {self.name}: enabled must be a boolean")
         for key in ("api", "base_url", "base_url_env", "api_key_env"):
             value = getattr(self, key)
             if value is not None and (not isinstance(value, str) or not value):
@@ -149,8 +152,16 @@ def resolve_model_selector(
 def model_selector_map(cfg: dict) -> dict[str, tuple[str, str]]:
     """Map every configured concrete selector (`model`, `provider/model`, optional `alias`) to `(provider, model)`."""
     out: dict[str, tuple[str, str]] = {}
+    provs = cfg.get("providers") if isinstance(cfg.get("providers"), dict) else {}
+
+    def _row_enabled(r: Mapping[str, Any]) -> bool:
+        if not r.get("enabled", True):
+            return False
+        pcfg = provs.get(r["provider"])
+        return not (isinstance(pcfg, dict) and not pcfg.get("enabled", True))
+
     rows = [r for r in cfg.get("models", []) if isinstance(r, dict) and r.get("provider") and r.get("model")]
-    rows.sort(key=lambda r: (not r.get("enabled", True), r.get("order", 99), str(r.get("tier") or "")))
+    rows.sort(key=lambda r: (not _row_enabled(r), r.get("order", 99), str(r.get("tier") or "")))
     for r in rows:
         pm = (str(r["provider"]), str(r["model"]))
         out.setdefault(f"{pm[0]}/{pm[1]}", pm)
@@ -161,13 +172,37 @@ def model_selector_map(cfg: dict) -> dict[str, tuple[str, str]]:
     return out
 
 
+def llm_enabled(cfg: dict) -> bool:
+    """Return False when the master `[flows].llm_enabled` kill switch is explicitly false."""
+    flows = cfg.get("flows")
+    if flows is None:
+        return True
+    if not isinstance(flows, dict):
+        raise ValueError("flows must be a table")
+    val = flows.get("llm_enabled", True)
+    if not isinstance(val, bool):
+        raise ValueError("flows.llm_enabled must be a boolean")
+    return val
+
+
 def resolve_candidates(cfg: dict, *, role: str | None = None, tier: str | None = None,
                        model_name: str | None = None, legacy_name: str | None = None) -> list[ModelCandidate]:
+    if not llm_enabled(cfg):
+        raise ValueError("LLM execution disabled (flows.llm_enabled = false)")
     providers = _providers(cfg)
 
+    def provider_enabled(row):
+        name = row.get("provider")
+        if not name:
+            return True
+        provider = providers.get(name)
+        return True if provider is None else provider.enabled
+
     def rows(kind, key, value):
-        return sorted((r for r in cfg.get(kind, []) if r.get(key) == value and r.get("enabled", True)),
-                      key=lambda r: r.get("order", 99))
+        return sorted(
+            (r for r in cfg.get(kind, []) if r.get(key) == value and r.get("enabled", True) and provider_enabled(r)),
+            key=lambda r: r.get("order", 99),
+        )
 
     def candidate(row, default_budget=30):
         name = row["provider"]
@@ -181,11 +216,14 @@ def resolve_candidates(cfg: dict, *, role: str | None = None, tier: str | None =
         if not selected:
             raise ValueError(f"no enabled role {role!r}")
         result = []
+        missing_tier = None
         for row in selected:
             if row.get("tier") and not row.get("model"):
                 matches = rows("models", "tier", row["tier"])
                 if not matches:
-                    raise ValueError(f"no enabled model for tier {row['tier']!r}")
+                    if missing_tier is None:
+                        missing_tier = row["tier"]
+                    continue
                 for match in matches:
                     merged = dict(match)
                     if row.get("budget_min"):
@@ -193,6 +231,10 @@ def resolve_candidates(cfg: dict, *, role: str | None = None, tier: str | None =
                     result.append(candidate(merged))
             else:
                 result.append(candidate(row, 25))
+        if not result:
+            if missing_tier is not None:
+                raise ValueError(f"no enabled model for tier {missing_tier!r}")
+            raise ValueError(f"no enabled role {role!r}")
         return result
     if tier:
         selected = rows("models", "tier", tier)

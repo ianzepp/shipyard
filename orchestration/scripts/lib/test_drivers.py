@@ -423,5 +423,45 @@ time.sleep(30)
                     proc.kill()
                     proc.communicate()
 
+    def test_run_rejects_disabled_provider_and_run_driver_honors_controls(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            prompt = root / 'prompt'
+            prompt.write_text('hello')
+            disabled = models.ModelCandidate('example', 'route', 'model', 'high', 60, 'pi', models.ProviderConfig('example', enabled=False))
+            with self.assertRaisesRegex(ValueError, 'provider example is disabled'):
+                drivers.run(disabled, str(prompt))
+            cfg = root / 'models.toml'
+            cfg.write_text('''[providers.p1]
+enabled = false
+[providers.p2]
+enabled = true
+[[models]]
+tier = "t1"
+order = 1
+provider = "p1"
+model = "m1"
+[[models]]
+tier = "t1"
+order = 2
+provider = "p2"
+model = "m2"
+''')
+            env = dict(os.environ, SHIPYARD_ORG_CONFIG_DIR=str(root), MODELS_TOML=str(cfg), REPO_DIR=str(root))
+            env.pop('GITHUB_EVENT_NAME', None)
+            env.pop('SHIPYARD_TRUSTED_REF', None)
+            script = Path(__file__).resolve().parents[1] / 'agent/run-driver'
+            snapshot = root / 'snapshot.json'
+            res = subprocess.run([sys.executable, str(script), '--resolve', 't1', str(snapshot)],
+                                 env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn('PI_MODEL=p2/m2', res.stdout)
+            cfg.write_text('[flows]\nllm_enabled = false\n' + cfg.read_text())
+            blocked = subprocess.run([sys.executable, str(script), '--resolve', 't1', str(snapshot)],
+                                     env=env, capture_output=True, text=True)
+            self.assertEqual(blocked.returncode, 1)
+            self.assertIn('LLM execution disabled', blocked.stderr)
+
 
 if __name__ == '__main__': unittest.main()

@@ -136,7 +136,8 @@ def flow_enabled() -> bool:
     try:
         with MODELS_TOML.open("rb") as f:
             cfg = tomllib.load(f)
-        return bool(cfg.get("flows", {}).get("needs_compact", True))
+        flows = cfg.get("flows", {})
+        return bool(flows.get("llm_enabled", True) and flows.get("needs_compact", True))
     except Exception:
         return True
 

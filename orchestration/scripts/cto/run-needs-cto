@@ -418,7 +418,8 @@ Lens 2: advisory architectural notes only, never issues. Each must cite merged c
 def main() -> int:
     if MODELS_TOML.exists():
         cfg = tomllib.loads(MODELS_TOML.read_text())
-        if not cfg.get("flows", {}).get("needs_cto", True):
+        flows = cfg.get("flows", {})
+        if not flows.get("llm_enabled", True) or not flows.get("needs_cto", True):
             print("needs_cto flow is paused in models.toml; skipping")
             return 0
 
