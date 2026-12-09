@@ -13,7 +13,9 @@ from urllib.parse import quote
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "lib"))
 import config
+import drivers
 import gh_tokens
+import models
 import prompts
 
 MARKER = '<!-- stuck-outcome:'
@@ -258,6 +260,10 @@ def main():
         return
     if os.environ.get('EVENT_NAME') == 'pull_request' and 'status:stuck' not in labels(pr):
         print('Skipping: status:stuck absent')
+        return
+    trusted_ref = os.environ.get('SHIPYARD_TRUSTED_REF') or 'origin/main'
+    if not models.flow_enabled(drivers.load_config(trusted_ref=trusted_ref), 'status_stuck'):
+        print('Skipping: status_stuck or llm_enabled flow is paused in models.toml')
         return
     comments = api(issue_path + '/comments?per_page=100', paginate=True)
     def outcome(action, summary, rationale=(), superseded=''):

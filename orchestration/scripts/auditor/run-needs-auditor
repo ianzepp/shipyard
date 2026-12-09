@@ -13,6 +13,7 @@ from urllib.parse import quote
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import config
 import gh_tokens
+import models
 import prompts
 
 REPO = os.environ.get("REPO", "")
@@ -199,6 +200,9 @@ def main():
         return 0
     if not meta.get("private", False) and issue.get("author_association") not in ("OWNER", "MEMBER", "COLLABORATOR") and not trusted((issue.get("user") or {}).get("login", "")):
         print("skipping untrusted issue author")
+        return 0
+    if not models.flow_enabled(config.load_models_config(), "needs_auditor"):
+        print("needs_auditor or llm_enabled flow is paused in models.toml; skipping")
         return 0
     try:
         sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()

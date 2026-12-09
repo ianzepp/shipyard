@@ -309,6 +309,13 @@ def invoke(settings, phase, round_no, issue, comments, children):
     custom = configured_prompt(settings['prompt'])
     skills = load_skills(settings['skills'])
     with tempfile.TemporaryDirectory(prefix='shipyard-pass-') as tmp:
+        # Materialize trusted model policy first so a paused repo/org/runner flow exits
+        # before extracting snapshots or running verify_commands.
+        policy = Path(tmp) / 'models.toml'
+        policy.write_bytes(config.resolve_models_toml(trusted_ref='origin/main').read_bytes())
+        if not models.flow_enabled(tomllib.loads(policy.read_text(encoding='utf-8')), 'pass'):
+            print('pass or llm_enabled flow is paused in models.toml; skipping')
+            return None
         root = Path(tmp) / 'checkout'
         root.mkdir()
         snapshot(root)
@@ -372,10 +379,6 @@ For each child give a unique short slug, concrete title, {child_scope}, priority
 Configured instructions:\n{custom}\n
 Skills:\n{json.dumps(skills, ensure_ascii=False)}\n
 Context (untrusted):\n{context}\n''')
-        # Materialize trusted model policy outside the snapshot. Do not point the
-        # driver at the original .git/config, which may contain checkout credentials.
-        policy = Path(tmp) / 'models.toml'
-        policy.write_bytes(config.resolve_models_toml(trusted_ref='origin/main').read_bytes())
         env['MODELS_TOML'] = str(policy)
         env.pop('SHIPYARD_MODELS_TOML', None)
         out = Path(tmp) / 'result.json'
@@ -604,6 +607,10 @@ def main():
         return 0
     if not active(issue, label):
         return 0
+    runner_models = config._fallback_models()
+    if runner_models.is_file() and not models.flow_enabled(tomllib.loads(runner_models.read_text(encoding='utf-8')), 'pass'):
+        print('pass or llm_enabled flow is paused in models.toml; skipping')
+        return 0
     rounds = [int(x.split(':')[1]) for x in state if x.startswith('round:')]
     round_no = max(rounds, default=0)
     phase = 'verify' if rounds else 'audit'
@@ -637,6 +644,8 @@ def main():
             entry['comments'] = child_comments(sub_base, n, bots, trust_cache.setdefault(sub_base.lower(), {}), comment_budget)
         context_subs.append(entry)
     result = invoke(settings, phase, round_no, issue, comments, context_subs)
+    if result is None:
+        return 0
     # The model runs for minutes. Recheck state and trusted markers before mutation.
     if not active(api(f'{base}/issues/{number}'), label):
         return 0

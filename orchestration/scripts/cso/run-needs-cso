@@ -16,6 +16,7 @@ from urllib.parse import quote
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
 import config
 import gh_tokens
+import models
 import prompts
 
 REPO = os.environ.get('REPO', '')
@@ -41,6 +42,28 @@ def pages(path):
 
 def git(*args):
     return subprocess.check_output(['git', *args], text=True, stderr=subprocess.DEVNULL).strip()
+
+
+def main_models_config():
+    repo_cfg = None
+    try:
+        proc = subprocess.Popen(
+            ['git', 'show', '--no-ext-diff', '--no-textconv', '--end-of-options', 'main:.github/shipyard/models.toml'],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        )
+        raw, _ = proc.communicate(timeout=15)
+        if proc.returncode == 0:
+            repo_cfg = tomllib.loads(raw)
+    except (OSError, subprocess.SubprocessError):
+        repo_cfg = None
+    fallback = config._fallback_models()
+    base = tomllib.loads(fallback.read_text(encoding='utf-8')) if fallback.is_file() else {}
+    if repo_cfg is None:
+        return base
+    config._reject_downstream_key_files(repo_cfg)
+    if repo_cfg.get('inherit_runner', config._default_inherit_runner(repo_cfg)) and base:
+        return config._merge_models(base, repo_cfg)
+    return repo_cfg
 
 
 def main_config():
@@ -175,6 +198,9 @@ def main():
         trusted.add('github-actions[bot]')
         if not actor or (actor not in trusted and api(f'repos/{REPO}/collaborators/{quote(actor, safe="")}/permission').get('permission') not in ('admin', 'maintain', 'write')):
             raise ValueError('public repository trigger requires write access')
+    if not models.flow_enabled(main_models_config(), 'needs_cso'):
+        print('needs_cso or llm_enabled flow is paused in models.toml; skipping')
+        return 0
     if ISSUE in ('', '0') and os.environ.get('EVENT_NAME', 'issues') == 'workflow_dispatch':
         pending = pages(f'repos/{REPO}/issues?state=open&labels=needs%3Acso&per_page=100')
         if any('pull_request' not in item and 'status:ignore' not in {x['name'] for x in item.get('labels', [])} for item in pending):

@@ -21,6 +21,7 @@ PI_JSON = os.path.join(os.environ.get("ORG_TOOLS", os.path.join(ROOT, ".github")
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "lib"))
 import config as shipyard_config
+import models as shipyard_models
 import prompts
 import gh_tokens
 from forge_links import issue_numbers
@@ -244,6 +245,10 @@ def validate_verdict(data):
 
 
 def main():
+    models_cfg = shipyard_config.load_models_config()
+    if not shipyard_models.flow_enabled(models_cfg, "pr_audit"):
+        print("pr_audit or llm_enabled flow is paused in models.toml; skipping")
+        return
     out_dir = tempfile.mkdtemp(prefix="pr-audit-", dir=os.environ.get("RUNNER_TEMP", "/tmp"))
     sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     cutoff = time.time() - WINDOW_H * 3600

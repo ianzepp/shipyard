@@ -8,7 +8,7 @@ then runs the configured driver with a scrubbed environment and read-only tools.
 Retries on 429/1302 throttling with backoff (30s, 60s, 120s) and once on invalid JSON;
 a gtimeout kill (exit 124/137/143) is never retried, so the caller can still report failure.
 """
-import fcntl, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, time
+import fcntl, json, math, os, re, shutil, signal, socket, stat, subprocess, sys, tempfile, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
@@ -61,6 +61,132 @@ def record_usage(rec):
             f.flush()
     except OSError:
         pass
+
+
+def _safe_stamp_part(text):
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", str(text or "")).strip("_") or "unknown"
+
+
+def cooldown_dir_path():
+    return shipyard_config.resolve_cooldown_dir()
+
+
+def _cooldown_files(candidate, cdir):
+    gw = _safe_stamp_part(candidate.provider)
+    mod = _safe_stamp_part(candidate.model)
+    return (cdir / f"gw-{gw}.json", cdir / f"mod-{gw}--{mod}.json")
+
+
+def cooldown_remaining_s(candidate, cdir=None, now=None):
+    if candidate.provider_cfg.hold_min == 0:
+        return 0.0
+    cdir = cooldown_dir_path() if cdir is None else cdir
+    if cdir is None or cdir.is_symlink():
+        return 0.0
+    now = time.time() if now is None else now
+    best = 0.0
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    for path in _cooldown_files(candidate, cdir):
+        try:
+            fd = os.open(path, flags)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    continue
+                with os.fdopen(fd, "rb") as f:
+                    fd = -1
+                    raw = f.read(4096).decode("utf-8", errors="replace")
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+            data = json.loads(raw)
+            until = float(data.get("until", 0))
+            if not math.isfinite(until):
+                continue
+        except (OSError, ValueError, TypeError, AttributeError):
+            continue
+        rem = until - now
+        if rem > best:
+            best = rem
+    return best
+
+
+def cooldown_ttl_s(candidate, combined_err=""):
+    hold_min = candidate.provider_cfg.hold_min
+    if hold_min is not None:
+        if not math.isfinite(hold_min) or hold_min <= 0:
+            return 0
+        base = int(round(hold_min * 60))
+        if base <= 0:
+            return 0
+    else:
+        base = 300
+    if re.search(r"per[- ]day|daily|insufficient\s+credits", combined_err, re.I):
+        return max(base, 1800)
+    if re.search(r"per[- ]min", combined_err, re.I):
+        return min(base, 90)
+    return base
+
+
+def record_cooldown(candidate, combined_err="", cdir=None, now=None):
+    cdir = cooldown_dir_path() if cdir is None else cdir
+    if cdir is None or cdir.is_symlink():
+        return 0, False
+    ttl = cooldown_ttl_s(candidate, combined_err)
+    if ttl <= 0:
+        return 0, False
+    now = time.time() if now is None else now
+    gw_path, mod_path = _cooldown_files(candidate, cdir)
+    is_gw_wide = bool(
+        candidate.provider_cfg.shared_quota
+        or re.search(r"insufficient\s+credits", combined_err, re.I)
+    )
+    target = gw_path if is_gw_wide else mod_path
+    payload = json.dumps({
+        "until": round(now + ttl, 1),
+        "ttl_s": ttl,
+        "gateway": candidate.provider,
+        "model": candidate.model,
+        "scope": "gateway" if is_gw_wide else "model",
+    }) + "\n"
+    try:
+        cdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if cdir.is_symlink():
+            return 0, False
+        fd, tmp = tempfile.mkstemp(prefix=".cd-", dir=cdir)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(payload)
+            os.replace(tmp, target)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+    except OSError:
+        return 0, False
+    return ttl, is_gw_wide
+
+
+def filter_cooled_candidates(candidates, cdir=None, now=None):
+    """Skip cooled candidates when at least one non-cooled fallback exists."""
+    if len(candidates) <= 1:
+        return list(candidates), []
+    cdir = cooldown_dir_path() if cdir is None else cdir
+    if cdir is None:
+        return list(candidates), []
+    now = time.time() if now is None else now
+    ready = []
+    cooled = []
+    for c in candidates:
+        rem = cooldown_remaining_s(c, cdir=cdir, now=now)
+        if rem > 0:
+            cooled.append((rem, c))
+        else:
+            ready.append(c)
+    if ready:
+        return ready, [(c, int(rem)) for rem, c in cooled]
+    # Safety valve: if every candidate is cooled, try them ordered by soonest expiry.
+    cooled.sort(key=lambda item: item[0])
+    return [c for _, c in cooled], []
 
 
 parse_pi_json_stream = drivers.parse_pi_json_stream
@@ -141,9 +267,14 @@ def main():
         if len(pos) < 3:
             sys.exit(__doc__)
         prompt_file, schema_file, out_file = pos[0], pos[1], pos[2]
-        schema_text = open(schema_file, encoding="utf-8", errors="replace").read().strip()
+        with open(schema_file, encoding="utf-8", errors="replace") as sf:
+            schema_text = sf.read().strip()
 
-    base_prompt = open(prompt_file, encoding="utf-8", errors="replace").read()
+    with open(prompt_file, encoding="utf-8", errors="replace") as pf:
+        base_prompt = pf.read()
+    candidates, skipped_cooled = filter_cooled_candidates(candidates)
+    for sc, rem_s in skipped_cooled:
+        print(f"pi-json: skipping {sc.route}/{sc.model} (cooldown {rem_s}s remaining)", file=sys.stderr)
     backoffs = [30, 60, 120]
     last_rc = 1
     run_start = time.time()
@@ -152,11 +283,15 @@ def main():
     final_provider = final_model = final_thinking = ""
     run_succeeded = False
 
+    cooled_gateways_this_run = set()
     try:
         for idx, candidate in enumerate(candidates):
             model = candidate.route + "/" + candidate.model
             thinking, budget_s = candidate.reasoning, candidate.budget_s
             has_fallback = idx + 1 < len(candidates)
+            if candidate.provider in cooled_gateways_this_run and has_fallback:
+                print(f"pi-json: skipping {model} (gateway {candidate.provider!r} cooled earlier in this run)", file=sys.stderr)
+                continue
             final_provider = model.split("/", 1)[0] if "/" in model else ""
             final_model = model.split("/", 1)[1] if "/" in model else model
             final_thinking = thinking or ""
@@ -238,9 +373,14 @@ def main():
                         print(f"pi-json: {model} was killed at its budget; not retrying", file=sys.stderr)
                         sys.stderr.write((r.stderr or stream_err)[-2000:])
                         sys.exit(last_rc)
-                    if is_usage_limit and has_fallback:
-                        print(f"pi-json: {model} hit usage limit; falling back to next candidate", file=sys.stderr)
-                        break
+                    if is_usage_limit:
+                        ttl, is_gw_wide = record_cooldown(candidate, combined)
+                        if is_gw_wide and ttl > 0:
+                            cooled_gateways_this_run.add(candidate.provider)
+                        if has_fallback:
+                            cd_note = f", cooldown {ttl}s" if ttl else ""
+                            print(f"pi-json: {model} hit usage limit{cd_note}; falling back to next candidate", file=sys.stderr)
+                            break
                     if attempt < len(backoffs) and not launch_error and r.returncode not in (126, 127) and not is_usage_limit and (is_throttle or attempt == 0):
                         wait = backoffs[attempt]
                         if can_sleep_before_attempt(deadline, wait):
