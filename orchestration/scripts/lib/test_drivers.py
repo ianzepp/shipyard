@@ -153,12 +153,29 @@ sys.exit(int(os.environ.get('STUB_RC', '0')))
         self.assertEqual(res.returncode, 0)
         data = json.loads(self.capture.read_text())
         prov = data['models']['providers']['route']
-        self.assertEqual(prov['apiKey'], 'SHIPYARD_PROVIDER_API_KEY')
+        self.assertEqual(prov['apiKey'], '${SHIPYARD_PROVIDER_API_KEY}')
         self.assertEqual(prov['compat'], {'thinkingFormat': 'deepseek'})
         self.assertEqual(prov['models'][0]['contextWindow'], 128000)
         self.assertEqual(prov['models'][0]['maxTokens'], 16384)
         self.assertTrue(prov['models'][0]['reasoning'])
         self.assertNotIn('super-secret-proxy-token', json.dumps(data['models']))
+        # Gateway with only compat/context_window/max_tokens/reasoning/thinking_level_map still generates dynamic pi models.json.
+        meta_only = self.candidate(
+            'pi',
+            compat={'thinkingFormat': 'deepseek'},
+            context_window=64000,
+            max_tokens=8192,
+            reasoning=True,
+            thinking_level_map={'low': 'low', 'high': 'high'},
+        )
+        res2 = drivers.run(meta_only, str(self.prompt), trusted=True)
+        self.assertEqual(res2.returncode, 0)
+        data2 = json.loads(self.capture.read_text())
+        prov2 = data2['models']['providers']['route']
+        self.assertEqual(prov2['compat'], {'thinkingFormat': 'deepseek'})
+        self.assertEqual(prov2['models'][0]['contextWindow'], 64000)
+        self.assertEqual(prov2['models'][0]['maxTokens'], 8192)
+        self.assertEqual(prov2['models'][0]['thinkingLevelMap'], {'low': 'low', 'high': 'high'})
 
     def test_plain_json_with_type_is_a_reply(self):
         c = self.candidate('command', command=[str(self.stub)])

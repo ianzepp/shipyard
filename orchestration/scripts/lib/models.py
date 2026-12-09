@@ -373,10 +373,33 @@ def legacy_to_unified(
             if prov and prov not in gws and prov not in known_base:
                 gws[prov] = {}
         if route and route != prov and route not in gws:
-            # Inherit provider's settings (including hub enabled=false / caps) so custom route
-            # can never bypass hub provider controls.
-            src = gws.get(prov) or known_base.get(prov) or {}
-            gws[route] = dict(src)
+            # Combine hub base provider settings with any repo provider settings while
+            # enforcing hub enabled=false, slots cap, hold_min floor, and credential lock.
+            base_src = known_base.get(prov) or {}
+            repo_src = gws.get(prov) or {}
+            combined = {**base_src, **repo_src}
+            if base_src.get("enabled") is False:
+                combined["enabled"] = False
+            b_slots, r_slots = base_src.get("slots"), repo_src.get("slots")
+            if type(b_slots) is int and b_slots > 0:
+                combined["slots"] = min(b_slots, r_slots) if (type(r_slots) is int and r_slots > 0) else b_slots
+            b_hold, r_hold = base_src.get("hold_min"), repo_src.get("hold_min")
+            if isinstance(b_hold, (int, float)) and not isinstance(b_hold, bool):
+                if isinstance(r_hold, (int, float)) and not isinstance(r_hold, bool):
+                    combined["hold_min"] = max(b_hold, r_hold)
+                else:
+                    combined["hold_min"] = b_hold
+            if base_src.get("api_key_file") or base_src.get("api_key_env"):
+                for locked in ("base_url", "base_url_env", "api_key_file", "api_key_env", "driver", "command"):
+                    if locked in base_src:
+                        combined[locked] = base_src[locked]
+                    else:
+                        combined.pop(locked, None)
+            if as_repo_overlay:
+                # Downstream overlay cannot propagate hub api_key_file as a downstream key;
+                # keep route disabled/bounded if hub disabled it, or inherit via non-file fields.
+                combined.pop("api_key_file", None)
+            gws[route] = combined
 
     slots: dict[str, list[str]] = {}
     budgets: dict[str, int] = {}

@@ -450,6 +450,9 @@ model = "org-only"
             locked_cfg = config.load_models_config(root)
             self.assertEqual(locked_cfg['gateways']['zai']['base_url'], 'http://hub.local:18180/zai/v1')
             repo.write_text('''inherit_runner = true
+[providers.codex]
+enabled = true
+slots = 99
 [[models]]
 tier = "t1"
 order = 1
@@ -464,6 +467,7 @@ model = "glm-5.4"
 ''')
             bypass_cfg = config.load_models_config(root)
             self.assertFalse(bypass_cfg['gateways']['codex-bypass']['enabled'])
+            self.assertEqual(bypass_cfg['gateways']['codex-bypass']['slots'], 20)
             self.assertEqual([(c.provider, c.model) for c in models_mod.resolve_candidates(bypass_cfg, tier='t1')],
                              [('zai', 'glm-5.4')])
 

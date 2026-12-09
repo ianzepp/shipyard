@@ -58,8 +58,8 @@ def run(candidate, prompt_file, *, mode='role', role='', schema_file='', trusted
     if cfg.api_key_file and not trusted:
         raise ValueError('api_key_file requires trusted configuration')
     env = models.build_provider_env(cfg)
-    api_key_env_name = cfg.api_key_env
-    if cfg.api_key_file and not api_key_env_name:
+    api_key_spec = cfg.api_key_env
+    if cfg.api_key_file and not api_key_spec:
         key_path = Path(cfg.api_key_file).expanduser()
         try:
             key_val = key_path.read_text(encoding='utf-8').strip()
@@ -67,14 +67,15 @@ def run(candidate, prompt_file, *, mode='role', role='', schema_file='', trusted
             raise ValueError(f'unreadable api_key_file for provider {cfg.name}') from None
         if not key_val:
             raise ValueError(f'empty api_key_file for provider {cfg.name}')
-        api_key_env_name = 'SHIPYARD_PROVIDER_API_KEY'
-        env[api_key_env_name] = key_val
+        env['SHIPYARD_PROVIDER_API_KEY'] = key_val
+        api_key_spec = '${SHIPYARD_PROVIDER_API_KEY}'
     env.update(SHIPYARD_MODE=mode, SHIPYARD_ROLE=role, SHIPYARD_MODEL=candidate.model,
                SHIPYARD_REASONING=candidate.reasoning, SHIPYARD_PROMPT_FILE=prompt_file,
                SHIPYARD_SCHEMA_FILE=schema_file, SHIPYARD_READ_ONLY='1' if mode == 'role' else '0')
     prompt = Path(prompt_file).read_text(encoding='utf-8')
     needs_dynamic_pi = cfg.driver == 'pi' and bool(
         cfg.base_url or cfg.base_url_env or cfg.api or cfg.api_key_env or cfg.api_key_file
+        or cfg.compat or cfg.context_window or cfg.max_tokens or cfg.reasoning or cfg.thinking_level_map
     )
     with tempfile.TemporaryDirectory(prefix='shipyard-pi-') if needs_dynamic_pi else _null_dir() as directory:
         if directory:
@@ -92,7 +93,7 @@ def run(candidate, prompt_file, *, mode='role', role='', schema_file='', trusted
             url = cfg.base_url or (env.get(cfg.base_url_env) if cfg.base_url_env else None)
             if url: provider['baseUrl'] = url
             if cfg.api: provider['api'] = cfg.api
-            if api_key_env_name: provider['apiKey'] = api_key_env_name
+            if api_key_spec: provider['apiKey'] = api_key_spec
             if cfg.compat: provider['compat'] = cfg.compat
             path = Path(directory) / 'models.json'
             path.write_text(json.dumps({'providers': {candidate.route: provider}}), encoding='utf-8')
