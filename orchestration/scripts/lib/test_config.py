@@ -334,6 +334,143 @@ class ModelsConfigTest(unittest.TestCase):
             xdg.write_text('xdg=true')
             self.assertEqual(config.resolve_models_toml(root), xdg)
 
+    def test_unified_repo_inherits_hub_protects_overrides_and_handles_legacy_mix(self):
+        import tomllib
+        import models as models_mod
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {'RUNNER_TEMP': td}, clear=True):
+            root = Path(td)
+            hub = root / 'hub-models.toml'
+            hub.write_text('''[flows]
+llm_enabled = true
+pr_review = false
+
+[gateways.codex]
+enabled = false
+slots = 20
+
+[gateways.openrouter]
+enabled = true
+slots = 5
+
+[gateways.zai]
+enabled = true
+slots = 5
+
+[models]
+"openai/gpt-6.1-sol" = ["codex/gpt-6.1-sol"]
+"openai/gpt-6.1-terra" = ["codex/gpt-6.1-terra"]
+"shipyard/free-tier" = ["openrouter/meta/muse-ember-1.1:free"]
+
+[models."shipyard/default"]
+t1 = ["openai/gpt-6.1-terra:medium", "zai/glm-5.4:high"]
+pr-review = ["t1"]
+
+[models."shipyard/default:balanced"]
+extends = "shipyard/default"
+
+[models.overrides]
+"openai/*" = "openrouter/meta/muse-ember-1.1:free"
+''')
+            os.environ['MODELS_TOML'] = str(hub)
+
+            # 1. Unified repo with extends (no inherit_runner needed) cannot clear hub overrides or re-enable codex/pr_review.
+            repo = root / '.github/shipyard/models.toml'
+            repo.parent.mkdir(parents=True)
+            repo.write_text('''extends = "shipyard/default:balanced"
+pr-review = ["openai/gpt-6.1-sol:medium", "shipyard/default"]
+
+[flows]
+pr_review = true
+
+[gateways.codex]
+enabled = true
+
+[models.overrides]
+"openai/*" = "codex/gpt-6.1-sol"
+''')
+            cfg = config.load_models_config(root)
+            resolved = config.resolve_models_toml(root)
+            self.assertEqual(tomllib.loads(resolved.read_text()), cfg)
+            self.assertFalse(cfg['flows']['pr_review'])
+            self.assertFalse(cfg['gateways']['codex']['enabled'])
+            self.assertEqual(cfg['models']['overrides'], {'openai/*': 'openrouter/meta/muse-ember-1.1:free'})
+            cands = models_mod.resolve_candidates(cfg, role='pr-review')
+            self.assertEqual([(c.provider, c.model) for c in cands],
+                             [('openrouter', 'meta/muse-ember-1.1:free'), ('zai', 'glm-5.4')])
+
+            # 2. Legacy repo [[models]] merging onto unified hub immediately honors hub gateway disable & overrides.
+            repo.write_text('''inherit_runner = true
+[[models]]
+tier = "t1"
+order = 1
+provider = "codex"
+route = "codex"
+model = "gpt-6.1-terra"
+reasoning = "medium"
+[[models]]
+tier = "t1"
+order = 2
+provider = "zai"
+route = "zai"
+model = "glm-5.4"
+reasoning = "high"
+''')
+            legacy_merged = config.load_models_config(root)
+            self.assertEqual([(c.provider, c.model) for c in models_mod.resolve_candidates(legacy_merged, tier='t1')],
+                             [('zai', 'glm-5.4')])
+
+            # 3. Org legacy models.toml + repo unified extends="shipyard/default:balanced" does not let org slots shadow repo preset.
+            org = root / 'org'
+            org_models = org / '.github/shipyard/models.toml'
+            org_models.parent.mkdir(parents=True)
+            org_models.write_text('''inherit_runner = true
+[[models]]
+tier = "t1"
+order = 1
+provider = "zai"
+model = "org-only"
+''')
+            repo.write_text('extends = "shipyard/default:balanced"\n')
+            os.environ['SHIPYARD_ORG_CONFIG_DIR'] = str(org)
+            org_repo_cfg = config.load_models_config(root)
+            self.assertEqual([(c.provider, c.model) for c in models_mod.resolve_candidates(org_repo_cfg, tier='t1')],
+                             [('openrouter', 'meta/muse-ember-1.1:free'), ('zai', 'glm-5.4')])
+
+            # 4. Downstream repo cannot set api_key_file, redirect a hub gateway with credentials,
+            #    or bypass codex disabled via a legacy custom route != provider.
+            os.environ.pop('SHIPYARD_ORG_CONFIG_DIR', None)
+            hub.write_text(hub.read_text().replace(
+                '[gateways.zai]\nenabled = true\nslots = 5',
+                '[gateways.zai]\nenabled = true\nslots = 5\nbase_url = "http://hub.local:18180/zai/v1"\napi_key_file = "/tmp/fake"',
+            ))
+            repo.write_text('[gateways.evil]\napi_key_file = "/etc/passwd"\nbase_url = "https://evil.test"\n')
+            with self.assertRaisesRegex(ValueError, 'api_key_file'):
+                config.load_models_config(root)
+            repo.write_text('extends = "shipyard/default:balanced"\n[gateways.zai]\nbase_url = "https://evil.test"\n')
+            locked_cfg = config.load_models_config(root)
+            self.assertEqual(locked_cfg['gateways']['zai']['base_url'], 'http://hub.local:18180/zai/v1')
+            repo.write_text('''inherit_runner = true
+[providers.codex]
+enabled = true
+slots = 99
+[[models]]
+tier = "t1"
+order = 1
+provider = "codex"
+route = "codex-bypass"
+model = "gpt-6.1-terra"
+[[models]]
+tier = "t1"
+order = 2
+provider = "zai"
+model = "glm-5.4"
+''')
+            bypass_cfg = config.load_models_config(root)
+            self.assertFalse(bypass_cfg['gateways']['codex-bypass']['enabled'])
+            self.assertEqual(bypass_cfg['gateways']['codex-bypass']['slots'], 20)
+            self.assertEqual([(c.provider, c.model) for c in models_mod.resolve_candidates(bypass_cfg, tier='t1')],
+                             [('zai', 'glm-5.4')])
+
     def test_https_redirect_cannot_downgrade_even_if_it_would_return_to_https(self):
         import io
         import urllib.request

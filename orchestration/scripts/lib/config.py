@@ -364,55 +364,213 @@ def _fallback_models() -> Path:
     return xdg / "shipyard/models.toml"
 
 
-def _validate_models(cfg: dict) -> dict:
+def _models_mod():
     try:
-        from .models import _providers, llm_enabled
+        from . import models as mod
     except ImportError:
-        from models import _providers, llm_enabled
-    _providers(cfg)
-    llm_enabled(cfg)
-    return cfg
+        import models as mod
+    return mod
+
+
+def _validate_models(cfg: dict) -> dict:
+    return _models_mod().validate_models_config(cfg)
+
+
+def _merge_gateway_tables(base_raw: dict, override_raw: dict) -> dict:
+    """Merge gateway/provider tables while enforcing monotonic hub bounds and credential isolation."""
+    if not isinstance(base_raw, dict) or not isinstance(override_raw, dict):
+        raise ValueError("providers must be a table")
+    merged: dict[str, dict] = {}
+    for name, val in base_raw.items():
+        if not isinstance(val, dict):
+            raise ValueError(f"provider {name} must be a table")
+        merged[name] = dict(val)
+    for name, prov in override_raw.items():
+        if not isinstance(prov, dict):
+            raise ValueError(f"provider {name} must be a table")
+        if "api_key_file" in prov:
+            raise ValueError(f"provider {name}: downstream config cannot set api_key_file")
+        if "slots" in prov and (type(prov["slots"]) is not int or prov["slots"] <= 0):
+            raise ValueError(f"provider {name}: slots must be a positive integer")
+        if "hold_min" in prov and (
+            isinstance(prov["hold_min"], bool)
+            or not isinstance(prov["hold_min"], (int, float))
+            or prov["hold_min"] < 0
+        ):
+            raise ValueError(f"provider {name}: hold_min must be a non-negative number")
+        base_prov = merged.get(name, {})
+        combined = {**base_prov, **prov}
+        # If the runner/hub gateway holds credentials (api_key_file/api_key_env), downstream
+        # repo/org configs cannot redirect base_url/driver/command/credentials.
+        if base_prov.get("api_key_file") or base_prov.get("api_key_env"):
+            for locked in ("base_url", "base_url_env", "api_key_file", "api_key_env", "driver", "command"):
+                if locked in base_prov:
+                    combined[locked] = base_prov[locked]
+                else:
+                    combined.pop(locked, None)
+        if base_prov.get("enabled") is False:
+            combined["enabled"] = False
+        b_slots, o_slots = base_prov.get("slots"), prov.get("slots")
+        if type(b_slots) is int and b_slots > 0:
+            combined["slots"] = min(b_slots, o_slots) if (type(o_slots) is int and o_slots > 0) else b_slots
+        b_hold, o_hold = base_prov.get("hold_min"), prov.get("hold_min")
+        if isinstance(b_hold, (int, float)) and not isinstance(b_hold, bool):
+            if isinstance(o_hold, (int, float)) and not isinstance(o_hold, bool):
+                combined["hold_min"] = max(b_hold, o_hold)
+            else:
+                combined["hold_min"] = b_hold
+        merged[name] = combined
+    return merged
 
 
 def _merge_models(merged: dict, cfg: dict) -> dict:
-    merged = dict(merged)
-    for key, value in cfg.items():
-        if key == "providers":
-            if not isinstance(value, dict) or not isinstance(merged.get(key, {}), dict):
-                raise ValueError("providers must be a table")
-            providers = dict(merged.get(key, {}))
-            for name, provider in value.items():
-                if not isinstance(provider, dict) or not isinstance(providers.get(name, {}), dict):
-                    raise ValueError(f"provider {name} must be a table")
-                base_prov = providers.get(name, {})
-                merged_prov = {**base_prov, **provider}
-                if base_prov.get("enabled") is False:
-                    merged_prov["enabled"] = False
-                providers[name] = merged_prov
-            merged[key] = providers
-        elif key == "flows":
-            if not isinstance(value, dict) or not isinstance(merged.get(key, {}), dict):
-                raise ValueError("flows must be a table")
-            base_flows = merged.get(key, {})
-            merged_flows = {**base_flows, **value}
-            if base_flows.get("llm_enabled") is False:
-                merged_flows["llm_enabled"] = False
-            merged[key] = merged_flows
-        elif key in ("models", "roles"):
-            identity = "tier" if key == "models" else "name"
-            replaced = {row.get(identity) for row in value}
-            merged[key] = [row for row in merged.get(key, []) if row.get(identity) not in replaced] + value
-        else:
-            merged[key] = value
-    return merged
+    mod = _models_mod()
+    base_unified = mod.is_unified_models_config(merged)
+    over_unified = mod.is_unified_models_config(cfg)
+
+    if not base_unified and not over_unified:
+        # Pure legacy merge path (preserved verbatim for backwards compatibility).
+        merged = dict(merged)
+        for key, value in cfg.items():
+            if key == "providers":
+                if not isinstance(value, dict) or not isinstance(merged.get(key, {}), dict):
+                    raise ValueError("providers must be a table")
+                merged[key] = _merge_gateway_tables(merged.get(key, {}), value)
+            elif key == "flows":
+                if not isinstance(value, dict) or not isinstance(merged.get(key, {}), dict):
+                    raise ValueError("flows must be a table")
+                base_flows = merged.get(key, {})
+                merged_flows = {**base_flows, **value}
+                for fk, fv in base_flows.items():
+                    if fv is False:
+                        merged_flows[fk] = False
+                merged[key] = merged_flows
+            elif key in ("models", "roles"):
+                identity = "tier" if key == "models" else "name"
+                replaced = {row.get(identity) for row in value}
+                merged[key] = [row for row in merged.get(key, []) if row.get(identity) not in replaced] + value
+            else:
+                merged[key] = value
+        return merged
+
+    # Unified merge path (auto-normalizing either side if legacy/unified are mixed).
+    base = dict(merged) if base_unified else mod.legacy_to_unified(merged, as_repo_overlay=False)
+    base_gws = mod._merged_raw_gateways(base)
+    over = dict(cfg) if over_unified else mod.legacy_to_unified(cfg, as_repo_overlay=True, base_gateways=base_gws)
+
+    result = dict(base)
+
+    # Combine providers & gateways enforcing hub kill-switches and slot/hold bounds across both.
+    over_gws = mod._merged_raw_gateways(over)
+    if base_gws or over_gws:
+        result["gateways"] = _merge_gateway_tables(base_gws, over_gws)
+        result.pop("providers", None)
+
+    # Monotonic flows (any False in base stays False).
+    if "flows" in over:
+        if not isinstance(over["flows"], dict) or not isinstance(result.get("flows", {}), dict):
+            raise ValueError("flows must be a table")
+        base_flows = result.get("flows", {})
+        merged_flows = {**base_flows, **over["flows"]}
+        for fk, fv in base_flows.items():
+            if fv is False:
+                merged_flows[fk] = False
+        result["flows"] = merged_flows
+
+    # Merge unified [models] table while keeping hub [models.overrides] immutable downstream.
+    base_models = dict(result.get("models") or {}) if isinstance(result.get("models"), dict) else {}
+    over_models = over.get("models")
+    if over_models is not None:
+        if not isinstance(over_models, dict):
+            raise ValueError("models must be a table")
+        hub_overrides = base_models.get("overrides")
+        for mk, mv in over_models.items():
+            if mk == "overrides":
+                # Downstream org/repo files cannot override or clear hub [models.overrides].
+                continue
+            base_models[mk] = mv
+        if hub_overrides is not None:
+            base_models["overrides"] = hub_overrides
+    if base_models:
+        result["models"] = base_models
+
+    # Merge extends and active slot overrides (validate before modifying).
+    base_slots = mod._extract_slot_overrides(result)
+    over_slots = mod._extract_slot_overrides(over)
+    prev_extends = result.get("extends") or (
+        "shipyard/default" if isinstance(base_models.get("shipyard/default"), dict) else None
+    )
+    new_extends = over.get("extends")
+    if new_extends is not None:
+        result["extends"] = new_extends
+
+    # Strip raw top-level slot lists / tiers / roles from result and consolidate into `slots`.
+    for k in list(result.keys()):
+        if k in ("slots", "tiers", "roles") or (
+            k not in mod._RESERVED_TOP_KEYS and isinstance(result[k], list) and all(isinstance(x, str) for x in result[k])
+        ):
+            result.pop(k, None)
+    # If downstream switches `extends` to a genuinely different preset, drop earlier layer's
+    # slot overrides so an org's legacy/different-preset slots cannot shadow the repo's preset.
+    switched_preset = new_extends is not None and new_extends != prev_extends
+    merged_slots = dict(over_slots) if switched_preset else {**base_slots, **over_slots}
+    if merged_slots:
+        result["slots"] = merged_slots
+
+    # Merge budgets, limits (hub upper bound), and aliases.
+    if "budgets" in over:
+        if not isinstance(over["budgets"], dict):
+            raise ValueError("budgets must be a table")
+        result["budgets"] = {**(result.get("budgets") or {}), **over["budgets"]}
+    if "limits" in over:
+        if not isinstance(over["limits"], dict):
+            raise ValueError("limits must be a table")
+        base_limits = dict(result.get("limits") or {})
+        for lk, lv in over["limits"].items():
+            if type(lv) is not int or lv <= 0:
+                raise ValueError(f"limits.{lk} must be a positive integer")
+            prev = base_limits.get(lk)
+            base_limits[lk] = min(prev, lv) if type(prev) is int else lv
+        result["limits"] = base_limits
+    if "aliases" in over:
+        if not isinstance(over["aliases"], dict):
+            raise ValueError("aliases must be a table")
+        result["aliases"] = {**(result.get("aliases") or {}), **over["aliases"]}
+
+    # Preserve non-slot scalar metadata keys (e.g. inherit_runner).
+    for key, value in over.items():
+        if key in ("providers", "gateways", "flows", "models", "extends", "slots", "tiers", "roles", "budgets", "limits", "aliases"):
+            continue
+        if isinstance(value, list) and all(isinstance(x, str) for x in value):
+            continue
+        result[key] = value
+    return result
+
+
+def _default_inherit_runner(cfg: dict) -> bool:
+    """Unified repo configs without their own gateways inherit runner config by default."""
+    if "extends" in cfg:
+        return True
+    mod = _models_mod()
+    return mod.is_unified_models_config(cfg) and not cfg.get("gateways") and not cfg.get("providers")
+
+
+def _reject_downstream_key_files(cfg: dict) -> None:
+    for section in ("providers", "gateways"):
+        table = cfg.get(section)
+        if isinstance(table, dict):
+            for name, prov in table.items():
+                if isinstance(prov, dict) and "api_key_file" in prov:
+                    raise ValueError(f"provider {name}: downstream config cannot set api_key_file")
 
 
 def _load_repo_models(repo: Path) -> tuple[dict, bool]:
     with repo.open("rb") as f:
         cfg = tomllib.load(f)
+    _reject_downstream_key_files(cfg)
     if "inherit_runner" in cfg and not isinstance(cfg["inherit_runner"], bool):
         raise ValueError("inherit_runner must be a boolean")
-    if not cfg.get("inherit_runner", False):
+    if not cfg.get("inherit_runner", _default_inherit_runner(cfg)):
         return _validate_models(cfg), False
     fallback = _fallback_models()
     if not fallback.is_file():
@@ -452,6 +610,7 @@ def _org_models(root: Path | None, trusted_ref: str | None) -> Path | None:
 def _merged_org_models(org: Path, repo: Path | None) -> dict:
     with org.open("rb") as f:
         org_cfg = tomllib.load(f)
+    _reject_downstream_key_files(org_cfg)
     if "inherit_runner" in org_cfg and not isinstance(org_cfg["inherit_runner"], bool):
         raise ValueError("inherit_runner must be a boolean")
     cfg = org_cfg
@@ -463,6 +622,7 @@ def _merged_org_models(org: Path, repo: Path | None) -> dict:
     if repo is not None:
         with repo.open("rb") as f:
             override = tomllib.load(f)
+        _reject_downstream_key_files(override)
         if "inherit_runner" in override and not isinstance(override["inherit_runner"], bool):
             raise ValueError("inherit_runner must be a boolean")
         cfg = _merge_models(cfg, override)

@@ -15,6 +15,35 @@ if [ ! -x "$SHIPYARD_CLI" ]; then
 fi
 export SHIPYARD_CLI
 HERE=${REVIEW_TOOLS:-$TOOLS/review}   # main's copy in CI (see the workflow)
+
+# Honor trusted hub/repo pause switches (flows.llm_enabled / flows.pr_review) before
+# fetching diffs or calling the LLM so disabling LLMs never deadlocks required CI checks.
+# Always load from a trusted ref (defaulting to origin/main) because PR checkouts contain
+# untrusted PR HEAD regardless of the GitHub Actions trigger event.
+TRUSTED_REF="${SHIPYARD_TRUSTED_REF:-origin/main}"
+PAUSE_REASON=$(python3 - "$TOOLS/lib" "$TRUSTED_REF" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import drivers, models
+
+cfg = drivers.load_config(trusted_ref=sys.argv[2])
+if not models.llm_enabled(cfg):
+    print("flows.llm_enabled is false in models.toml")
+elif not models.flow_enabled(cfg, "pr_review"):
+    print("flows.pr_review is false in models.toml")
+PY
+)
+PAUSE_RC=$?
+if [ $PAUSE_RC -ne 0 ]; then
+  echo "::error title=LLM review config error::Failed to load trusted models.toml (exited $PAUSE_RC)."
+  exit 2
+fi
+if [ -n "$PAUSE_REASON" ]; then
+  echo "::warning title=PR review paused::$PAUSE_REASON; bypassing LLM review."
+  echo "**PR review paused** ($PAUSE_REASON). Check bypassed so merges are not deadlocked." >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+  exit 0
+fi
+
 OUT=$RUNNER_TEMP/review-$PR
 mkdir -p "$OUT" "$WORK/.review"
 trap 'rm -rf "$WORK/.review"' EXIT
@@ -441,7 +470,7 @@ EOF
 # GH_TOKEN is stripped inside pi-json; throttling is retried with backoff.
 PI_JSON="$HERE/pi-json"
 [ -x "$PI_JSON" ] || PI_JSON="$TOOLS/agent/pi-json"
-python3 "$PI_JSON" --max-seconds 1440 --role pr-review "$OUT/prompt.md" "$HERE/schema.json" "$OUT/claude.json" 2> "$OUT/claude.err"
+python3 "$PI_JSON" --trusted-ref "$TRUSTED_REF" --max-seconds 1440 --role pr-review "$OUT/prompt.md" "$HERE/schema.json" "$OUT/claude.json" 2> "$OUT/claude.err"
 RC=$?
 rm -rf "$WORK/.review"
 if [ $RC -ne 0 ]; then

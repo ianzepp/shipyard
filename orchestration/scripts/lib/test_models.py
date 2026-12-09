@@ -3,11 +3,16 @@ import unittest
 from models import (
     ProviderConfig,
     build_provider_env,
+    candidate_max_slots,
     configured_tiers,
+    explain_candidates,
+    flow_enabled,
     llm_enabled,
+    materialize_legacy_view,
     model_alias,
     model_selector_map,
     parse_llm_env,
+    parse_model_spec,
     resolve_candidates,
     resolve_model_selector,
 )
@@ -180,9 +185,200 @@ class ModelsTest(unittest.TestCase):
         self.assertTrue(cfg.enabled)
         self.assertFalse(ProviderConfig('p', enabled=False).enabled)
         for kwargs in ({'command': 'oops'}, {'usage_limit': ['ok', 1]}, {'extra_args': 5},
-                       {'api_key_env': 'bad value'}, {'env_from': {'OUT': ''}}, {'enabled': 'false'}):
+                       {'api_key_env': 'bad value'}, {'env_from': {'OUT': ''}}, {'enabled': 'false'},
+                       {'api_key_file': ''}, {'context_window': 0}, {'max_tokens': True},
+                       {'compat': 'nope'}, {'reasoning': 'yes'}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 ProviderConfig('p', **kwargs)
+
+    def test_parse_model_spec_handles_free_balanced_and_reasoning(self):
+        tbl = {'shipyard/default:balanced': {'extends': 'shipyard/default'}}
+        self.assertEqual(parse_model_spec('openrouter/meta/muse-ember-1.1:free', tbl),
+                         ('openrouter/meta/muse-ember-1.1:free', None))
+        self.assertEqual(parse_model_spec('openrouter/meta/muse-ember-1.1:free:medium', tbl),
+                         ('openrouter/meta/muse-ember-1.1:free', 'medium'))
+        self.assertEqual(parse_model_spec('openai/gpt-6.1-sol:high', tbl),
+                         ('openai/gpt-6.1-sol', 'high'))
+        self.assertEqual(parse_model_spec('openai/gpt-6.1-sol:none', tbl),
+                         ('openai/gpt-6.1-sol', ''))
+        self.assertEqual(parse_model_spec('shipyard/default:balanced', tbl),
+                         ('shipyard/default:balanced', None))
+
+    def test_unified_presets_pools_overrides_and_gateway_disable(self):
+        cfg = {
+            'gateways': {
+                'codex': {'enabled': True, 'slots': 20},
+                'zai': {'enabled': True, 'slots': 5},
+                'openrouter': {'enabled': True, 'slots': 5},
+                'pepper': {'enabled': True, 'slots': 8},
+            },
+            'budgets': {'t0': 40, 't1': 30, 'pr-review': 25, 'default': 20},
+            'limits': {'t0:codex/gpt-6.2-sol': 2},
+            'aliases': {'sol': 'codex/gpt-6.2-sol', 'terra': 'codex/gpt-6.1-terra'},
+            'models': {
+                'openai/gpt-6.2-sol': ['codex/gpt-6.2-sol'],
+                'openai/gpt-6.1-sol': ['codex/gpt-6.1-sol'],
+                'openai/gpt-6.1-terra': ['codex/gpt-6.1-terra'],
+                'shipyard/free-tier': ['openrouter/meta/muse-ember-1.1:free', 'pepper/qwen4-35b-a3b:low'],
+                'shipyard/default': {
+                    't0': ['openai/gpt-6.2-sol:medium', 'zai/glm-5.4:max'],
+                    't1': ['openai/gpt-6.1-terra:medium', 'zai/glm-5.4:high'],
+                    'pr-review': ['t1'],
+                },
+                'shipyard/default:balanced': {'extends': 'shipyard/default'},
+                'shipyard/default:light': {
+                    'extends': 'shipyard/default',
+                    't1': ['openai/gpt-6.1-terra:low', 'zai/glm-5.4:high'],
+                },
+            },
+            'extends': 'shipyard/default:balanced',
+            'slots': {
+                'pr-review': ['openai/gpt-6.1-sol:medium', 'shipyard/free-tier', 'shipyard/default'],
+            },
+        }
+        # Repo preference -> free-tier -> shipyard/default's pr-review (which expands t1)
+        cands, trace = explain_candidates(cfg, role='pr-review')
+        self.assertEqual(
+            [(c.provider, c.model, c.reasoning) for c in cands],
+            [
+                ('codex', 'gpt-6.1-sol', 'medium'),
+                ('openrouter', 'meta/muse-ember-1.1:free', ''),
+                ('pepper', 'qwen4-35b-a3b', 'low'),
+                ('codex', 'gpt-6.1-terra', 'medium'),
+                ('zai', 'glm-5.4', 'high'),
+            ],
+        )
+        self.assertEqual(cands[0].budget_s, 1500)
+        self.assertTrue(any('preset' in line for line in trace))
+        self.assertEqual(configured_tiers(cfg), ['t0', 't1'])
+        self.assertEqual(candidate_max_slots(cfg, 't0', 'codex', 'gpt-6.2-sol'), 2)
+        self.assertEqual(resolve_candidates(cfg, model_name='sol')[0].model, 'gpt-6.2-sol')
+        self.assertEqual(model_selector_map(cfg)['terra'], ('codex', 'gpt-6.1-terra'))
+
+        # Light preset flows through pr-review = ["t1"]
+        light_cfg = {**cfg, 'extends': 'shipyard/default:light', 'slots': {}}
+        self.assertEqual(
+            [(c.provider, c.model, c.reasoning) for c in resolve_candidates(light_cfg, role='pr-review')],
+            [('codex', 'gpt-6.1-terra', 'low'), ('zai', 'glm-5.4', 'high')],
+        )
+
+        # Disabling codex skips codex models and advances cleanly
+        no_codex = {**cfg, 'gateways': {**cfg['gateways'], 'codex': {'enabled': False, 'slots': 20}}}
+        self.assertEqual(
+            [(c.provider, c.model) for c in resolve_candidates(no_codex, role='pr-review')],
+            [('openrouter', 'meta/muse-ember-1.1:free'), ('pepper', 'qwen4-35b-a3b'), ('zai', 'glm-5.4')],
+        )
+
+        # Hub glob override rewrites openai/* in-place without cycles and deduplicates
+        with_override = {
+            **cfg,
+            'models': {
+                **cfg['models'],
+                'overrides': {'openai/*': 'openrouter/meta/muse-ember-1.1:free'},
+            },
+        }
+        over_cands, over_trace = explain_candidates(with_override, role='pr-review')
+        self.assertEqual(
+            [(c.provider, c.model, c.reasoning) for c in over_cands],
+            [
+                ('openrouter', 'meta/muse-ember-1.1:free', 'medium'),
+                ('openrouter', 'meta/muse-ember-1.1:free', ''),
+                ('pepper', 'qwen4-35b-a3b', 'low'),
+                ('zai', 'glm-5.4', 'high'),
+            ],
+        )
+        self.assertTrue(any('override' in line for line in over_trace))
+
+        # Role-level override replaces the entire role chain
+        role_override = {
+            **cfg,
+            'models': {
+                **cfg['models'],
+                'overrides': {'role:pr-review': {'to': 'shipyard/free-tier'}},
+            },
+        }
+        self.assertEqual(
+            [(c.provider, c.model) for c in resolve_candidates(role_override, role='pr-review')],
+            [('openrouter', 'meta/muse-ember-1.1:free'), ('pepper', 'qwen4-35b-a3b')],
+        )
+
+        # Materialized legacy view reflects overrides and limits
+        view = materialize_legacy_view(with_override)
+        self.assertEqual(view['models'][0]['tier'], 't0')
+        self.assertEqual(view['models'][0]['provider'], 'openrouter')
+        self.assertTrue(flow_enabled({'flows': {'pr_review': True}}, 'pr_review'))
+        self.assertFalse(flow_enabled({'flows': {'pr_review': False}}, 'pr_review'))
+        self.assertFalse(flow_enabled({'flows': {'llm_enabled': False, 'pr_review': True}}, 'pr_review'))
+
+    def test_unified_cycle_detection(self):
+        cyclic_preset = {
+            'models': {
+                'shipyard/a': {'extends': 'shipyard/b'},
+                'shipyard/b': {'extends': 'shipyard/a'},
+            },
+            'extends': 'shipyard/a',
+        }
+        with self.assertRaisesRegex(ValueError, 'cyclic preset'):
+            resolve_candidates(cyclic_preset, tier='t0')
+
+        cyclic_alias = {
+            'gateways': {'g': {'enabled': True}},
+            'models': {
+                'a/x': ['b/y'],
+                'b/y': ['a/x'],
+                'shipyard/default': {'t0': ['a/x']},
+            },
+        }
+        with self.assertRaisesRegex(ValueError, 'cyclic model alias'):
+            resolve_candidates(cyclic_alias, tier='t0')
+
+    def test_cold_review_edge_cases(self):
+        cfg = {
+            'gateways': {
+                'codex': {'enabled': False, 'slots': 20},
+                'openrouter': {'enabled': True, 'slots': 5},
+                'zai': {'enabled': True, 'slots': 5},
+            },
+            'aliases': {'sol': 'codex/gpt-6.2-sol'},
+            'models': {
+                'openai/gpt-6.1-sol': ['codex/gpt-6.1-sol'],
+                'openai/gpt-6.1-sol:medium': ['codex/gpt-6.1-sol:medium'],
+                'shipyard/default': {
+                    't0': ['codex/gpt-6.2-sol:medium', 'zai/glm-5.4:max'],
+                    't1': ['codex/gpt-6.1-terra:medium', 'zai/glm-5.4:high'],
+                    'pr-review': ['t1'],
+                    'fast-review': ['t1:low'],
+                },
+                'overrides': {
+                    'tier:t1': ['openrouter/meta/muse-ember-1.1:free', 't1'],
+                    'openai/gpt-6.1-sol': 'openrouter/meta/muse-ember-1.1:free',
+                    'codex/*': 'zai/glm-5.4:high',
+                },
+            },
+        }
+        # 1. Prepending tier override on referenced slot (pr-review -> t1) does not cycle and applies tier:t1.
+        self.assertEqual(
+            [(c.provider, c.model) for c in resolve_candidates(cfg, role='pr-review')],
+            [('openrouter', 'meta/muse-ember-1.1:free'), ('zai', 'glm-5.4')],
+        )
+        # 2. Caller reasoning suffix (`t1:low`) wins over inner default (`:medium`/`:high`).
+        no_t1_over = {**cfg, 'models': {**cfg['models'], 'overrides': {}}}
+        self.assertEqual(
+            [(c.provider, c.model, c.reasoning) for c in resolve_candidates(no_t1_over, role='fast-review')],
+            [('zai', 'glm-5.4', 'low')],
+        )
+        # 3. Verbatim `<alias>:<reasoning>` key cannot dodge exact override on `<alias>`.
+        with_alias = {**cfg, 'slots': {'pr-review': ['openai/gpt-6.1-sol:medium']}}
+        self.assertEqual(
+            [(c.provider, c.model) for c in resolve_candidates(with_alias, role='pr-review')],
+            [('openrouter', 'meta/muse-ember-1.1:free')],
+        )
+        # 4. Direct gateway/model selector still honors [models.overrides] and rejects empty model.
+        self.assertEqual(resolve_model_selector(cfg, 'codex/gpt-6.1-sol')['provider'], 'zai')
+        self.assertIsNone(resolve_model_selector(cfg, 'codex/'))
+        # 5. include_disabled=True and model_selector_map still see disabled gateway aliases.
+        self.assertIsNotNone(resolve_model_selector(no_t1_over, 'sol', include_disabled=True))
+        self.assertEqual(model_selector_map(no_t1_over)['sol'], ('codex', 'gpt-6.2-sol'))
 
 
 if __name__ == "__main__":
