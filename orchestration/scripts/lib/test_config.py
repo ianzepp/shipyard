@@ -471,7 +471,66 @@ model = "glm-5.4"
             self.assertEqual([(c.provider, c.model) for c in models_mod.resolve_candidates(bypass_cfg, tier='t1')],
                              [('zai', 'glm-5.4')])
 
-            # 5. Repo with `extends = "shipyard/default:balanced"` still loads cleanly for flow checks
+            # 5. Zero-slot gateway disables monotonically across hub/repo layers and legacy custom routes.
+            hub_zero = root / 'hub-zero.toml'
+            hub_zero.write_text('''[gateways.codex]
+slots = 0
+[gateways.zai]
+slots = 5
+[gateways.gemini]
+slots = 10
+[models."shipyard/default"]
+t1 = ["codex/gpt-6.1-terra:medium", "gemini/gemini-4-hydrogen:medium", "zai/glm-5.4:high"]
+pr-review = ["t1"]
+''')
+            os.environ['MODELS_TOML'] = str(hub_zero)
+            # Downstream tries to re-enable codex with enabled=true + slots=99, and disables gemini with slots=0.
+            repo.write_text('''extends = "shipyard/default"
+[gateways.codex]
+enabled = true
+slots = 99
+[gateways.gemini]
+slots = 0
+''')
+            zero_cfg = config.load_models_config(root)
+            self.assertFalse(zero_cfg['gateways']['codex']['enabled'])
+            self.assertEqual(zero_cfg['gateways']['codex']['slots'], 0)
+            self.assertFalse(zero_cfg['gateways']['gemini']['enabled'])
+            self.assertEqual(zero_cfg['gateways']['gemini']['slots'], 0)
+            self.assertEqual([(c.provider, c.model) for c in models_mod.resolve_candidates(zero_cfg, tier='t1')],
+                             [('zai', 'glm-5.4')])
+            self.assertEqual([(c.provider, c.model) for c in models_mod.resolve_candidates(zero_cfg, role='pr-review')],
+                             [('zai', 'glm-5.4')])
+
+            # Legacy custom route cannot bypass hub slots=0 either.
+            repo.write_text('''inherit_runner = true
+[providers.codex]
+enabled = true
+slots = 99
+[[models]]
+tier = "t1"
+order = 1
+provider = "codex"
+route = "codex-bypass"
+model = "gpt-6.1-terra"
+[[models]]
+tier = "t1"
+order = 2
+provider = "zai"
+model = "glm-5.4"
+''')
+            zero_bypass = config.load_models_config(root)
+            self.assertFalse(zero_bypass['gateways']['codex-bypass']['enabled'])
+            self.assertEqual(zero_bypass['gateways']['codex-bypass']['slots'], 0)
+            self.assertEqual([(c.provider, c.model) for c in models_mod.resolve_candidates(zero_bypass, tier='t1')],
+                             [('zai', 'glm-5.4')])
+
+            # Negative slots still fail validation.
+            repo.write_text('extends = "shipyard/default"\n[gateways.zai]\nslots = -1\n')
+            with self.assertRaisesRegex(ValueError, 'non-negative integer'):
+                config.load_models_config(root)
+
+            # 6. Repo with `extends = "shipyard/default:balanced"` still loads cleanly for flow checks
             #    when no runner fallback file is present (e.g. GitHub-hosted CI runners).
             os.environ.pop('MODELS_TOML', None)
             repo.write_text('extends = "shipyard/default:balanced"\n')

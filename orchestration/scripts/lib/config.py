@@ -385,14 +385,19 @@ def _merge_gateway_tables(base_raw: dict, override_raw: dict) -> dict:
     for name, val in base_raw.items():
         if not isinstance(val, dict):
             raise ValueError(f"provider {name} must be a table")
-        merged[name] = dict(val)
+        if "slots" in val and (type(val["slots"]) is not int or val["slots"] < 0):
+            raise ValueError(f"provider {name}: slots must be a non-negative integer")
+        entry = dict(val)
+        if entry.get("slots") == 0:
+            entry["enabled"] = False
+        merged[name] = entry
     for name, prov in override_raw.items():
         if not isinstance(prov, dict):
             raise ValueError(f"provider {name} must be a table")
         if "api_key_file" in prov:
             raise ValueError(f"provider {name}: downstream config cannot set api_key_file")
-        if "slots" in prov and (type(prov["slots"]) is not int or prov["slots"] <= 0):
-            raise ValueError(f"provider {name}: slots must be a positive integer")
+        if "slots" in prov and (type(prov["slots"]) is not int or prov["slots"] < 0):
+            raise ValueError(f"provider {name}: slots must be a non-negative integer")
         if "hold_min" in prov and (
             isinstance(prov["hold_min"], bool)
             or not isinstance(prov["hold_min"], (int, float))
@@ -415,8 +420,10 @@ def _merge_gateway_tables(base_raw: dict, override_raw: dict) -> dict:
         if base_prov.get("shared_quota") is True:
             combined["shared_quota"] = True
         b_slots, o_slots = base_prov.get("slots"), prov.get("slots")
-        if type(b_slots) is int and b_slots > 0:
-            combined["slots"] = min(b_slots, o_slots) if (type(o_slots) is int and o_slots > 0) else b_slots
+        if type(b_slots) is int and b_slots >= 0:
+            combined["slots"] = min(b_slots, o_slots) if (type(o_slots) is int and o_slots >= 0) else b_slots
+        if combined.get("slots") == 0:
+            combined["enabled"] = False
         b_hold, o_hold = base_prov.get("hold_min"), prov.get("hold_min")
         if isinstance(b_hold, (int, float)) and not isinstance(b_hold, bool):
             if isinstance(o_hold, (int, float)) and not isinstance(o_hold, bool):
