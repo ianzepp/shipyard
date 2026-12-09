@@ -121,7 +121,7 @@ class ModelCandidate:
 
 
 def _merged_raw_gateways(cfg: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
-    """Combine `[providers.*]` and `[gateways.*]` tables, enforcing monotonic `enabled = false`."""
+    """Combine `[providers.*]` and `[gateways.*]` tables, enforcing monotonic disable (`enabled = false` or `slots = 0`)."""
     out: dict[str, dict[str, Any]] = {}
     for section in ("providers", "gateways"):
         raw = cfg.get(section)
@@ -132,8 +132,8 @@ def _merged_raw_gateways(cfg: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
         for name, value in raw.items():
             if not isinstance(value, dict):
                 raise ValueError(f"provider {name} must be a table")
-            if "slots" in value and (type(value["slots"]) is not int or value["slots"] <= 0):
-                raise ValueError(f"provider {name}: slots must be a positive integer")
+            if "slots" in value and (type(value["slots"]) is not int or value["slots"] < 0):
+                raise ValueError(f"provider {name}: slots must be a non-negative integer")
             if "hold_min" in value and (
                 isinstance(value["hold_min"], bool)
                 or not isinstance(value["hold_min"], (int, float))
@@ -143,7 +143,10 @@ def _merged_raw_gateways(cfg: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
                 raise ValueError(f"provider {name}: hold_min must be a non-negative finite number")
             prev = out.get(name, {})
             merged = {**prev, **value}
-            if prev.get("enabled") is False or value.get("enabled") is False:
+            p_slots, v_slots = prev.get("slots"), value.get("slots")
+            if type(p_slots) is int and p_slots >= 0:
+                merged["slots"] = min(p_slots, v_slots) if (type(v_slots) is int and v_slots >= 0) else p_slots
+            if prev.get("enabled") is False or value.get("enabled") is False or merged.get("slots") == 0:
                 merged["enabled"] = False
             out[name] = merged
     return out
@@ -358,7 +361,7 @@ def candidate_max_slots(
                 cap = val if cap is None else min(cap, val)
     raw_gw = _merged_raw_gateways(cfg).get(gateway) or {}
     gw_slots = raw_gw.get("slots")
-    if isinstance(gw_slots, int) and not isinstance(gw_slots, bool) and gw_slots > 0:
+    if isinstance(gw_slots, int) and not isinstance(gw_slots, bool) and gw_slots >= 0:
         cap = gw_slots if cap is None else min(cap, gw_slots)
     return cap
 
@@ -397,8 +400,10 @@ def legacy_to_unified(
             if base_src.get("shared_quota") is True:
                 combined["shared_quota"] = True
             b_slots, r_slots = base_src.get("slots"), repo_src.get("slots")
-            if type(b_slots) is int and b_slots > 0:
-                combined["slots"] = min(b_slots, r_slots) if (type(r_slots) is int and r_slots > 0) else b_slots
+            if type(b_slots) is int and b_slots >= 0:
+                combined["slots"] = min(b_slots, r_slots) if (type(r_slots) is int and r_slots >= 0) else b_slots
+            if combined.get("slots") == 0:
+                combined["enabled"] = False
             b_hold, r_hold = base_src.get("hold_min"), repo_src.get("hold_min")
             if isinstance(b_hold, (int, float)) and not isinstance(b_hold, bool):
                 if isinstance(r_hold, (int, float)) and not isinstance(r_hold, bool):

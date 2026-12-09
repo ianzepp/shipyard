@@ -15,6 +15,7 @@ from models import (
     parse_model_spec,
     resolve_candidates,
     resolve_model_selector,
+    validate_models_config,
 )
 
 
@@ -379,6 +380,46 @@ class ModelsTest(unittest.TestCase):
         # 5. include_disabled=True and model_selector_map still see disabled gateway aliases.
         self.assertIsNotNone(resolve_model_selector(no_t1_over, 'sol', include_disabled=True))
         self.assertEqual(model_selector_map(no_t1_over)['sol'], ('codex', 'gpt-6.2-sol'))
+
+    def test_zero_slots_disables_gateway_monotonically(self):
+        cfg = {
+            'gateways': {
+                'codex': {'slots': 0},
+                'zai': {'slots': 4},
+            },
+            'limits': {'t0:codex/gpt-6.2-sol': 2},
+            'models': {
+                'shipyard/default': {
+                    't0': ['codex/gpt-6.2-sol:medium', 'zai/glm-5.4:max'],
+                    'pr-review': ['t0'],
+                },
+            },
+        }
+        validate_models_config(cfg)
+        self.assertEqual([(c.provider, c.model) for c in resolve_candidates(cfg, tier='t0')], [('zai', 'glm-5.4')])
+        self.assertEqual([(c.provider, c.model) for c in resolve_candidates(cfg, role='pr-review')], [('zai', 'glm-5.4')])
+        self.assertEqual(candidate_max_slots(cfg, 't0', 'codex', 'gpt-6.2-sol'), 0)
+
+        view = materialize_legacy_view(cfg)
+        self.assertFalse(view['providers']['codex']['enabled'])
+        self.assertEqual(view['providers']['codex']['slots'], 0)
+        self.assertEqual([(r['provider'], r['model']) for r in view['models']], [('zai', 'glm-5.4')])
+
+        # Explicit enabled=True cannot override slots=0, and [providers] slots=0 stays 0 under [gateways].
+        contradictory = {
+            **cfg,
+            'providers': {'codex': {'slots': 0}},
+            'gateways': {'codex': {'enabled': True, 'slots': 10}, 'zai': {'slots': 4}},
+        }
+        self.assertEqual([(c.provider, c.model) for c in resolve_candidates(contradictory, tier='t0')], [('zai', 'glm-5.4')])
+        self.assertFalse(materialize_legacy_view(contradictory)['providers']['codex']['enabled'])
+        self.assertEqual(materialize_legacy_view(contradictory)['providers']['codex']['slots'], 0)
+
+        # Negative and boolean slots are still rejected.
+        for bad in (-1, False):
+            bad_cfg = {**cfg, 'gateways': {'codex': {'slots': bad}}}
+            with self.assertRaisesRegex(ValueError, 'non-negative integer'):
+                validate_models_config(bad_cfg)
 
 
 if __name__ == "__main__":
