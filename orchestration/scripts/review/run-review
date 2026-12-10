@@ -434,6 +434,10 @@ Classify findings strictly into three severities (omit minor nits, style opinion
       rounds, \`· resumed\` runs, \`Refs\` PRs that spent most of their budget on substantial
       progress, or \`Refs\` PRs whose only remaining items are blocked outside the lane
       (unavailable hardware, another repo, or an operator ruling).
+  - **Actionable blocking findings (strict):** keep every \`blocking\` finding surgical so a fast fix round can apply it in one pass:
+    - always set \`path\` and \`line\` for localized issues and name the symbol/function/block in \`detail\`;
+    - state the concrete failure or broken invariant in one sentence, then the exact fix (and the expected test assertion if a test is missing);
+    - when the fix is localized, include a short \`snippet\` (1–8 lines of raw replacement code, no outer markdown fences); skip large multi-hunk diffs and instead list exact \`file:line\` call sites in \`detail\`.
 - **\`follow-up\`** (does **not** hold the merge — automatically filed as a new unlabeled issue referencing this PR):
   - strictly for concrete deferred bugs or real missing secondary-target/edge-case test coverage worth its own dedicated issue, **not** critical enough to block landing this PR. Never use \`follow-up\` for minor nits, style preferences, or small simplification ideas.
 - **\`suggestion\`** (non-binding — does **not** hold the merge and does **not** file an issue; max 3 per review):

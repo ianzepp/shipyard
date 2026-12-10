@@ -332,6 +332,62 @@ class PostReviewTests(unittest.TestCase):
         self.assertIn("Round 1", payload["history"])
         self.assertEqual(len(perm_calls), 1)
 
+    def test_blocking_finding_renders_snippet_in_body_and_inline(self):
+        sha = "d" * 40
+        payload = {
+            "structured_output": {
+                "summary": "Missing include_disabled breaks unified lookup.",
+                "findings": [
+                    {
+                        "severity": "blocking",
+                        "path": "scripts/claimed/run-status-claimed.py",
+                        "line": 184,
+                        "title": "Materialize unified models.toml before iterating",
+                        "detail": "In `active_runs_in_repo`, iterating unified `cfg['models']` yields string keys and raises `AttributeError`. Materialize via `materialize_legacy_view` and add a unified TOML test.",
+                        "snippet": "```python\nraw = tomllib.loads(MODELS_TOML.read_text())\ncfg = models.materialize_legacy_view(raw, include_disabled=True)\n```",
+                    }
+                ],
+            },
+            "model": "gemini/gemini-4-hydrogen",
+            "thinking": "low",
+        }
+        posted = []
+
+        def fake_run(cmd, input=None, **kwargs):
+            posted.append(json.loads(input))
+            return result(0, stdout="{}")
+
+        with tempfile.TemporaryDirectory() as td:
+            ans = Path(td) / "ans.json"
+            verdict = Path(td) / "verdict"
+            ans.write_text(json.dumps(payload))
+            env = {
+                **os.environ,
+                "REPO": "owner/repo",
+                "PR_HEAD_SHA": sha,
+                "RUN_URL": "https://example.test/run/1",
+                "VERDICT_FILE": str(verdict),
+            }
+            with mock.patch.dict(os.environ, env, clear=True), \
+                 mock.patch.object(sys, "argv", ["post-review", str(ans), "77"]), \
+                 mock.patch.object(post.subprocess, "run", side_effect=fake_run):
+                self.assertEqual(post.main(), 0)
+
+        self.assertEqual(len(posted), 1)
+        review_body = posted[0]["body"]
+        self.assertIn("  ```python\n  raw = tomllib.loads(MODELS_TOML.read_text())\n  cfg = models.materialize_legacy_view(raw, include_disabled=True)\n  ```", review_body)
+        # Outer fences stripped cleanly (no double fencing).
+        self.assertNotIn("```python\n```python", review_body)
+        # Inline comment also carries the fenced code block.
+        inline_body = posted[0]["comments"][0]["body"]
+        self.assertIn("```python\nraw = tomllib.loads(MODELS_TOML.read_text())", inline_body)
+        # review-history still parses the concise single-line summary cleanly.
+        rendered = history._render_filtered(
+            [{"id": 1, "commit_id": sha, "body": review_body}],
+            [],
+        )
+        self.assertIn("- **Blocking**: **Materialize unified models.toml before iterating**", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()

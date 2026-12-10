@@ -47,7 +47,54 @@ def valid(data):
     if not isinstance(findings, list):
         return False
     return all(isinstance(f, dict) and f.get("severity") in SEVERITIES
-               and isinstance(f.get("title"), str) for f in findings)
+               and isinstance(f.get("title"), str)
+               and (f.get("snippet") is None or isinstance(f.get("snippet"), str)) for f in findings)
+
+
+_EXT_LANG = {
+    ".rs": "rust",
+    ".py": "python",
+    ".ts": "ts",
+    ".tsx": "tsx",
+    ".js": "js",
+    ".go": "go",
+    ".swift": "swift",
+    ".c": "c",
+    ".h": "c",
+    ".fab": "faber",
+    ".sh": "sh",
+    ".yml": "yaml",
+    ".yaml": "yaml",
+    ".toml": "toml",
+    ".json": "json",
+}
+
+
+def fmt_snippet(f, indent=""):
+    raw_snip = (f.get("snippet") or "").strip("\n")
+    if not raw_snip.strip():
+        return ""
+    snip_lines = raw_snip.splitlines()
+    lang = ""
+    if snip_lines and snip_lines[0].lstrip().startswith("```"):
+        fence_lang = snip_lines[0].lstrip()[3:].strip()
+        if fence_lang and fence_lang.replace("-", "").replace("_", "").isalnum():
+            lang = fence_lang
+        snip_lines = snip_lines[1:]
+        if snip_lines and snip_lines[-1].strip() == "```":
+            snip_lines = snip_lines[:-1]
+    if not lang:
+        path = (f.get("path") or "").strip()
+        ext = os.path.splitext(path)[1].lower()
+        lang = _EXT_LANG.get(ext, "")
+    body_text = "\n".join(snip_lines[:20]).rstrip()
+    if not body_text.strip():
+        return ""
+    if len(body_text) > 1500:
+        body_text = body_text[:1500].rstrip()
+    fence = "````" if "```" in body_text else "```"
+    block = [f"{indent}{fence}{lang}", *(f"{indent}{ln}" for ln in body_text.splitlines()), f"{indent}{fence}"]
+    return "\n".join(block)
 
 
 def gh_api(path, payload, token=None):
@@ -178,7 +225,9 @@ def main():
         print(data["summary"].strip())
     else:
         def text(f):
-            return f"**Blocking**: **{f['title']}**\n\n{f.get('detail', '')}"
+            snip = fmt_snippet(f)
+            base = f"**Blocking**: **{f['title']}**\n\n{f.get('detail', '')}"
+            return f"{base}\n\n{snip}" if snip else base
 
         inline = [f for f in findings if f.get("path") and isinstance(f.get("line"), int) and f["line"] > 0]
         comments = [{"path": f["path"], "line": f["line"], "side": "RIGHT", "body": text(f)} for f in inline]
@@ -196,7 +245,9 @@ def main():
             loc = f"`{f['path']}:{f['line']}`" if f.get("path") and f.get("line") else (f"`{f['path']}`" if f.get("path") else "")
             detail = (f.get("detail") or "").strip().replace("\n\n", " — ").replace("\n", " ")
             item = f"**Blocking**: **{f['title']}**" + (f" — {detail}" if detail else "")
-            return f"- {item}" + (f" ({loc})" if loc else "")
+            head = f"- {item}" + (f" ({loc})" if loc else "")
+            snip = fmt_snippet(f, indent="  ")
+            return f"{head}\n{snip}" if snip else head
 
         def body(extra):
             listed = "\n".join(fmt_finding(f) for f in extra)

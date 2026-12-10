@@ -13,9 +13,10 @@
         "properties": {
           "severity": {"type": "string", "enum": ["blocking", "follow-up", "suggestion"]},
           "path": {"type": "string", "description": "Repository-relative file path, or empty for the change as a whole."},
-          "line": {"type": "integer", "description": "A line in the new version of the file that the change touches, if the finding has one."},
+          "line": {"type": "integer", "description": "Exact line in the new version of the file (always set for localized blocking findings)."},
           "title": {"type": "string", "description": "One line."},
-          "detail": {"type": "string", "description": "One or two lines: what is wrong (or unnecessarily complex) and the concrete fix or simplification."}
+          "detail": {"type": "string", "description": "Concise (1-2 lines): name the symbol/block, state the failure or broken invariant in one sentence, the concrete fix (or call-site file:line list if multi-file), and any expected test case."},
+          "snippet": {"type": "string", "description": "Optional short replacement code snippet (1-8 lines, raw code without outer markdown fences) when the fix is localized."}
         }
       }
     }
