@@ -567,6 +567,20 @@ class ModelsTest(unittest.TestCase):
         self.assertEqual([(c.provider, c.model, c.reasoning, c.budget_s) for c in c2], [('gemini', 'gemini-4-hydrogen', 'low', 1200)])
         self.assertEqual([(c.provider, c.model, c.reasoning, c.budget_s) for c in c3], [('gemini', 'gemini-4-hydrogen', 'medium', 1500)])
 
+        # Preset-referenced slot (e.g. repo overlay `status:triage = ["shipyard/default"]`) resolves identically via short and label names.
+        preset_ref_cfg = {
+            **cfg,
+            'slots': {'status:triage': ['shipyard/default']},
+        }
+        self.assertEqual(
+            [(c.provider, c.model, c.reasoning) for c in resolve_candidates(preset_ref_cfg, role='triage')],
+            [(c.provider, c.model, c.reasoning) for c in resolve_candidates(preset_ref_cfg, role='status:triage')],
+        )
+        self.assertEqual(
+            [(c.provider, c.model, c.reasoning) for c in resolve_candidates(preset_ref_cfg, role='triage')],
+            [('gemini', 'gemini-4-hydrogen', 'low')],
+        )
+
         # run-driver resolves implement-r* role names directly via role= lookup.
         from pathlib import Path as _Path
         from unittest import mock as _mock

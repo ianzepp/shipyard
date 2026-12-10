@@ -641,6 +641,8 @@ def _expand_unified(
     effective_slot = slot_name
     if matched_slot is not None:
         pat, initial_specs = matched_slot
+        if pat in override_keys:
+            effective_slot = pat.split(":", 1)[1]
         trace.append(f"override {override_keys[0]} matched {pat!r} -> {initial_specs}")
         init_applied = frozenset({pat})
         # Start with empty slot stack so `"role:pr-review" = ["openrouter/free", "pr-review"]`
@@ -707,21 +709,22 @@ def _expand_unified(
                 )
                 continue
 
-            # 1. Preset reference (table in [models]) -> look up current_slot in that preset
+            # 1. Preset reference (table in [models]) -> look up current_slot (or its label/short alias) in that preset
             entry = models_table.get(name) if name != "overrides" else None
             if isinstance(entry, dict):
-                marker = ("preset", f"{name}#{current_slot}")
-                if marker in stack:
-                    raise ValueError(f"cyclic preset reference {name!r} for slot {current_slot!r}")
                 preset_slots = _resolve_preset_slots(models_table, name)
-                if current_slot not in preset_slots:
+                preset_slot = next((n for n in _role_lookup_names(current_slot) if n in preset_slots), None)
+                if preset_slot is None:
                     trace.append(f"preset {name!r} has no slot {current_slot!r}; skipping")
                     continue
-                target_specs = preset_slots[current_slot]
-                trace.append(f"preset {name!r}[{current_slot}] -> {target_specs}")
+                marker = ("preset", f"{name}#{preset_slot}")
+                if marker in stack:
+                    raise ValueError(f"cyclic preset reference {name!r} for slot {preset_slot!r}")
+                target_specs = preset_slots[preset_slot]
+                trace.append(f"preset {name!r}[{preset_slot}] -> {target_specs}")
                 expand(
                     target_specs,
-                    current_slot=current_slot,
+                    current_slot=preset_slot,
                     inherited_reasoning=eff_reasoning,
                     stack=stack | {marker},
                     applied=applied,
@@ -812,7 +815,7 @@ def _expand_unified(
 
     expand(
         initial_specs,
-        current_slot=slot_name,
+        current_slot=effective_slot,
         inherited_reasoning=None,
         stack=init_stack,
         applied=init_applied,
