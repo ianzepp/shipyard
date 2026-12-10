@@ -179,14 +179,25 @@ def has_open_pr() -> bool:
     return False
 
 
+def _load_models_view() -> tuple[dict, dict]:
+    """Load raw models.toml and its legacy-compatible `{providers, models, roles, flows}` view."""
+    raw = tomllib.loads(MODELS_TOML.read_text()) if MODELS_TOML.exists() else {}
+    view = models.materialize_legacy_view(raw, include_disabled=True) if raw else {}
+    return raw, view
+
+
 def active_runs_in_repo() -> tuple[set[int], dict[str, int], dict[tuple[str, str, str], int]]:
     """Return (active_issue_nums_in_agent_yml, provider_busy, tier_model_busy) for this repo."""
-    cfg = tomllib.loads(MODELS_TOML.read_text()) if MODELS_TOML.exists() else {}
+    raw_cfg, cfg = _load_models_view()
     provs = cfg.get("providers", {})
     tier_primary: dict[str, tuple[str, str]] = {}
     for m in sorted(cfg.get("models", []), key=lambda x: x.get("order", 99)):
         if m.get("enabled", True) and provs.get(m["provider"], {}).get("enabled", True) and m.get("tier") and m["tier"] not in tier_primary:
             tier_primary[m["tier"]] = (m["provider"], m["model"])
+    role_primary: dict[str, tuple[str, str]] = {}
+    for r in sorted(cfg.get("roles", []), key=lambda x: x.get("order", 99)):
+        if r.get("enabled", True) and provs.get(r["provider"], {}).get("enabled", True) and r.get("name") and r["name"] not in role_primary:
+            role_primary[r["name"]] = (r["provider"], r["model"])
     agent_to_pm = models.model_selector_map(cfg)
     model_tiers = {(m["provider"], m["model"]): m["tier"] for m in cfg.get("models", [])
                    if m.get("provider") and m.get("model") and m.get("tier")}
@@ -215,10 +226,20 @@ def active_runs_in_repo() -> tuple[set[int], dict[str, int], dict[tuple[str, str
             if not m_ag:
                 continue
             ag = m_ag.group(1)
-            if ag in tier_primary:
-                p, mod = tier_primary[ag]
+            m_rnd = re.search(r"\bround\s+(\d+)", title)
+            rnd = int(m_rnd.group(1)) if m_rnd else 1
+            if ag in role_primary:
+                p, mod = role_primary[ag]
                 prov_busy[p] = prov_busy.get(p, 0) + 1
-                tm_busy[(ag, p, mod)] = tm_busy.get((ag, p, mod), 0) + 1
+            elif ag in tier_primary or re.fullmatch(r"t\d+", ag):
+                r_role = models.implement_round_role(raw_cfg, ag, round_num=rnd, mode="implement") if rnd == 1 else None
+                if r_role and r_role in role_primary:
+                    p, mod = role_primary[r_role]
+                    prov_busy[p] = prov_busy.get(p, 0) + 1
+                elif ag in tier_primary:
+                    p, mod = tier_primary[ag]
+                    prov_busy[p] = prov_busy.get(p, 0) + 1
+                    tm_busy[(ag, p, mod)] = tm_busy.get((ag, p, mod), 0) + 1
             elif ag in agent_to_pm:
                 p, mod = agent_to_pm[ag]
                 prov_busy[p] = prov_busy.get(p, 0) + 1
@@ -293,8 +314,29 @@ def select_agent_arg(cfg: dict, tier: str, prov_busy: dict[str, int], tm_busy: d
     return tier
 
 
+def select_role_agent_arg(cfg: dict, role_name: str, prov_busy: dict[str, int]) -> str:
+    provs = cfg.get("providers", {})
+    det_rows = sorted(
+        (r for r in cfg.get("roles", [])
+         if r.get("name") == role_name and r.get("enabled", True)
+         and provs.get(r["provider"], {}).get("enabled", True)),
+        key=lambda r: r.get("order", 99),
+    )
+    if not det_rows:
+        return role_name
+    primary_pm = (det_rows[0]["provider"], det_rows[0]["model"])
+    for r in det_rows:
+        p, mod = r["provider"], r["model"]
+        pcfg = provs.get(p, {})
+        pcap = int(pcfg.get("slots", 4))
+        if prov_busy.get(p, 0) >= pcap:
+            continue
+        return role_name if (p, mod) == primary_pm else (models.model_alias(r, cfg) or role_name)
+    return role_name
+
+
 def main() -> int:
-    cfg = tomllib.loads(MODELS_TOML.read_text()) if MODELS_TOML.exists() else {}
+    raw_cfg, cfg = _load_models_view()
     flows = cfg.get("flows", {})
 
     repo_info = gh_json("api", f"repos/{REPO}") or {}
@@ -364,8 +406,15 @@ def main() -> int:
         print(f"{tier} flow is paused in models.toml; releasing status:claimed")
         delete_label(LABEL)
         return 0
-    # Honor the concrete agent:* or explicit agent:t* label stamped by status-pick so run-name matches actual provider.
-    agent_arg = concrete if concrete else (explicit_tier if explicit_tier else select_agent_arg(cfg, tier, prov_busy, tm_busy))
+    # Honor an explicit concrete model label; otherwise use a configured round-1 role (e.g.
+    # implement-r1 / implement-r1-heavy) when present, falling back to tier selection.
+    r1_role = models.implement_round_role(raw_cfg, tier, round_num=1, mode="implement")
+    if concrete:
+        agent_arg = concrete
+    elif r1_role:
+        agent_arg = select_role_agent_arg(cfg, r1_role, prov_busy)
+    else:
+        agent_arg = explicit_tier if explicit_tier else select_agent_arg(cfg, tier, prov_busy, tm_busy)
     print(f"status-claimed: starting round 1 for {REPO}#{ISSUE} (tier={tier}, agent={agent_arg}, script={AGENT_SCRIPT})")
 
     # Copy run-agent aside before execution so branch checkouts inside run-agent never mutate it.

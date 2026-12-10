@@ -815,6 +815,72 @@ def configured_tiers(cfg: Mapping[str, Any]) -> list[str]:
     })
 
 
+def configured_roles(cfg: Mapping[str, Any]) -> list[str]:
+    """Return every non-tier role with non-empty candidates (works for unified and legacy views)."""
+    if is_unified_models_config(cfg):
+        if cfg.get("extends") is not None and not _models_table(cfg):
+            slots = _extract_slot_overrides(cfg)
+        else:
+            slots = _active_slots(cfg)
+        found = {k for k, v in slots.items() if v and not _TIER_RE.match(k)}
+        for pat, val in _overrides_table(cfg).items():
+            if val and pat.startswith("role:") and not any(c in pat for c in "*?["):
+                rname = pat.split(":", 1)[1].strip()
+                if rname and not _TIER_RE.match(rname):
+                    found.add(rname)
+        return sorted(found)
+    return sorted({
+        row["name"]
+        for row in cfg.get("roles", [])
+        if isinstance(row, dict) and isinstance(row.get("name"), str) and row["name"] and not _TIER_RE.match(row["name"])
+    })
+
+
+def implement_round_role(
+    cfg: Mapping[str, Any],
+    tier: str | None = None,
+    *,
+    round_num: int = 1,
+    mode: str = "implement",
+) -> str | None:
+    """Return the configured per-round implementer role for `(tier, round_num, mode)`, or `None`.
+
+    Lookup order (first role present in `configured_roles(cfg)` wins):
+      - `mode == "merge"`: `implement-merge` -> `implement-r2`
+      - `round_num >= 3`:  `implement-r3-<tier>` -> `implement-r3`
+      - `round_num == 2`:  `implement-r2-<tier>` -> `implement-r2`
+      - `round_num <= 1`:  `implement-r1-<tier>` -> (`implement-r1-heavy` if tier in t0/t1) -> `implement-r1`
+
+    Returns `None` when no matching per-round implementer role is defined so existing
+    tier-based configs remain 100% backwards-compatible.
+    """
+    roles = set(configured_roles(cfg))
+    if not roles:
+        return None
+    t = str(tier or "").strip()
+    candidates: list[str] = []
+    if mode == "merge":
+        candidates.extend(["implement-merge", "implement-r2"])
+    elif round_num >= 3:
+        if t:
+            candidates.append(f"implement-r3-{t}")
+        candidates.append("implement-r3")
+    elif round_num == 2:
+        if t:
+            candidates.append(f"implement-r2-{t}")
+        candidates.append("implement-r2")
+    else:
+        if t:
+            candidates.append(f"implement-r1-{t}")
+        if t in ("t0", "t1"):
+            candidates.append("implement-r1-heavy")
+        candidates.append("implement-r1")
+    for name in candidates:
+        if name in roles:
+            return name
+    return None
+
+
 def materialize_legacy_view(cfg: Mapping[str, Any], *, include_disabled: bool = False) -> dict[str, Any]:
     """Project a unified config into the legacy `{providers, models, roles, flows}` view.
 
@@ -868,7 +934,7 @@ def materialize_legacy_view(cfg: Mapping[str, Any], *, include_disabled: bool = 
         except ValueError:
             continue
         for idx, c in enumerate(cands, start=1):
-            role_rows.append({
+            rrow: dict[str, Any] = {
                 "name": slot,
                 "order": idx,
                 "provider": c.provider,
@@ -877,7 +943,11 @@ def materialize_legacy_view(cfg: Mapping[str, Any], *, include_disabled: bool = 
                 "reasoning": c.reasoning,
                 "budget_min": max(1, c.budget_s // 60),
                 "enabled": c.provider_cfg.enabled,
-            })
+            }
+            al = reverse_alias.get(f"{c.provider}/{c.model}")
+            if al:
+                rrow["alias"] = al
+            role_rows.append(rrow)
 
     out: dict[str, Any] = {
         "providers": raw_gws,
@@ -965,7 +1035,7 @@ def resolve_model_selector(
         return None
 
     provs = _merged_raw_gateways(cfg)
-    rows = []
+    tier_rows = []
     for r in cfg.get("models", []):
         if not isinstance(r, dict) or not r.get("provider") or not r.get("model"):
             continue
@@ -975,8 +1045,21 @@ def resolve_model_selector(
             pcfg = provs.get(r["provider"])
             if isinstance(pcfg, dict) and not pcfg.get("enabled", True):
                 continue
-        rows.append(r)
-    rows.sort(key=lambda r: (0 if (tier and r.get("tier") == tier) else 1, r.get("order", 99), str(r.get("tier") or "")))
+        tier_rows.append(r)
+    tier_rows.sort(key=lambda r: (0 if (tier and r.get("tier") == tier) else 1, r.get("order", 99), str(r.get("tier") or "")))
+    role_rows = []
+    for r in cfg.get("roles", []):
+        if not isinstance(r, dict) or not r.get("provider") or not r.get("model"):
+            continue
+        if not include_disabled:
+            if not r.get("enabled", True):
+                continue
+            pcfg = provs.get(r["provider"])
+            if isinstance(pcfg, dict) and not pcfg.get("enabled", True):
+                continue
+        role_rows.append(r)
+    role_rows.sort(key=lambda r: (0 if str(r.get("name") or "").startswith("implement-") else 1, r.get("order", 99), str(r.get("name") or "")))
+    rows = tier_rows + role_rows
     if "/" in sel:
         prov, mod = sel.split("/", 1)
         for r in rows:
@@ -1008,7 +1091,9 @@ def model_selector_map(cfg: dict) -> dict[str, tuple[str, str]]:
 
     rows = [r for r in cfg.get("models", []) if isinstance(r, dict) and r.get("provider") and r.get("model")]
     rows.sort(key=lambda r: (not _row_enabled(r), r.get("order", 99), str(r.get("tier") or "")))
-    for r in rows:
+    role_rows = [r for r in cfg.get("roles", []) if isinstance(r, dict) and r.get("provider") and r.get("model")]
+    role_rows.sort(key=lambda r: (not _row_enabled(r), 0 if str(r.get("name") or "").startswith("implement-") else 1, r.get("order", 99), str(r.get("name") or "")))
+    for r in rows + role_rows:
         pm = (str(r["provider"]), str(r["model"]))
         out.setdefault(f"{pm[0]}/{pm[1]}", pm)
         out.setdefault(pm[1], pm)

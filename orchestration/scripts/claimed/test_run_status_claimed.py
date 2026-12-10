@@ -249,6 +249,63 @@ class DiscoveryLifecycleTests(unittest.TestCase):
                 delete.assert_called_once_with('status:claimed')
                 run.assert_not_called()
 
+    def test_unified_models_toml_routes_round1_to_implement_r1_roles(self):
+        unified_toml = """
+[flows]
+llm_enabled = true
+status_pick = true
+t1 = true
+t2 = true
+
+[gateways.zai]
+enabled = true
+slots = 4
+base_url = "http://hub.local:18180/zai/v1"
+api_key_file = "~/.vivi/proxy-token"
+
+[gateways.gemini]
+enabled = true
+slots = 15
+base_url = "http://hub.local:18180/gemini/v1"
+api_key_file = "~/.vivi/proxy-token"
+
+[models."shipyard/default"]
+t1 = ["gemini/gemini-4-hydrogen:medium"]
+t2 = ["gemini/gemini-4-hydrogen:low"]
+implement-r1 = ["zai/glm-5.4:low"]
+implement-r1-heavy = ["zai/glm-5.4:medium"]
+implement-r2 = ["gemini/gemini-4-hydrogen:low"]
+implement-r3 = ["gemini/gemini-4-hydrogen:medium"]
+"""
+        with tempfile.TemporaryDirectory() as td, \
+             mock.patch.dict(os.environ, {'REPO': 'example/app', 'ISSUE': '42', 'GH_TOKEN': 'token', 'SHIPYARD_ORG_CONFIG_DIR': td}):
+            loader = importlib.machinery.SourceFileLoader('claimed_round1_test', str(HERE / 'run-status-claimed'))
+            spec = importlib.util.spec_from_loader(loader.name, loader)
+            claimed = importlib.util.module_from_spec(spec)
+            loader.exec_module(claimed)
+
+            models_path = Path(td) / 'models.toml'
+            models_path.write_text(unified_toml)
+            agent = Path(td) / 'run-agent'
+            agent.write_text('#!/bin/sh\nexit 0\n')
+
+            for labels, want_agent in (
+                ([{'name': 'status:claimed'}, {'name': 'agent:t2'}], 'implement-r1'),
+                ([{'name': 'status:claimed'}, {'name': 'agent:t1'}], 'implement-r1-heavy'),
+            ):
+                issue = {'number': 42, 'state': 'open', 'labels': labels, 'assignees': []}
+                with mock.patch.dict(os.environ, {'GH_TOKEN': 'token', 'RUNNER_TEMP': td}, clear=True), \
+                     mock.patch.object(claimed, 'MODELS_TOML', models_path), \
+                     mock.patch.object(claimed, 'AGENT_SCRIPT', agent), \
+                     mock.patch.object(claimed, 'gh_json', side_effect=[{'private': True}, issue, issue]), \
+                     mock.patch.object(claimed, 'has_open_pr', return_value=False), \
+                     mock.patch.object(claimed, 'active_runs_in_repo', return_value=(set(), {}, {})), \
+                     mock.patch.object(claimed.discovery, 'is_discovery', return_value=False), \
+                     mock.patch.object(claimed, 'maybe_route_rejection', return_value=False), \
+                     mock.patch.object(claimed.subprocess, 'run', return_value=mock.Mock(returncode=0)) as run:
+                    self.assertEqual(claimed.main(), 0)
+                    self.assertEqual(run.call_args.kwargs['env']['AGENT'], want_agent)
+
 
 if __name__ == '__main__':
     unittest.main()
