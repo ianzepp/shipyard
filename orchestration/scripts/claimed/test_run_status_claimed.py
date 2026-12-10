@@ -306,6 +306,13 @@ implement-r3 = ["gemini/gemini-4-hydrogen:medium"]
                     self.assertEqual(claimed.main(), 0)
                     self.assertEqual(run.call_args.kwargs['env']['AGENT'], want_agent)
 
+            # Legacy tier-only [[roles]] rows (no provider/model) must not raise KeyError.
+            legacy_tier_role = '[[roles]]\nname = "review"\ntier = "t2"\n[[models]]\ntier = "t2"\nprovider = "p"\nmodel = "m"\n'
+            models_path.write_text(legacy_tier_role)
+            with mock.patch.object(claimed, 'MODELS_TOML', models_path), \
+                 mock.patch.object(claimed, 'gh_json', return_value={'workflow_runs': []}):
+                self.assertEqual(claimed.active_runs_in_repo(), (set(), {}, {}))
+
 
 if __name__ == '__main__':
     unittest.main()

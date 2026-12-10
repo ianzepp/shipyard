@@ -492,6 +492,10 @@ class ModelsTest(unittest.TestCase):
         self.assertIsNotNone(resolve_model_selector(light_cfg, 'glm-5.4'))
         self.assertEqual(model_selector_map(light_cfg).get('glm-5.4'), ('zai', 'glm-5.4'))
 
+        # Standalone repo overlay (`extends` without `[models]` presets) materializes without crashing.
+        standalone = {'extends': 'shipyard/default:balanced', 'flows': {'status_pick': True}}
+        self.assertEqual(materialize_legacy_view(standalone, include_disabled=True), {'providers': {}, 'models': [], 'roles': [], 'flows': {'status_pick': True}})
+
         # run-driver resolves implement-r* role names directly via role= lookup.
         from pathlib import Path as _Path
         from unittest import mock as _mock

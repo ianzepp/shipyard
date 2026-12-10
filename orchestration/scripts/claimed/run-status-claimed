@@ -196,8 +196,10 @@ def active_runs_in_repo() -> tuple[set[int], dict[str, int], dict[tuple[str, str
             tier_primary[m["tier"]] = (m["provider"], m["model"])
     role_primary: dict[str, tuple[str, str]] = {}
     for r in sorted(cfg.get("roles", []), key=lambda x: x.get("order", 99)):
-        if r.get("enabled", True) and provs.get(r["provider"], {}).get("enabled", True) and r.get("name") and r["name"] not in role_primary:
-            role_primary[r["name"]] = (r["provider"], r["model"])
+        prov = r.get("provider")
+        mod = r.get("model")
+        if r.get("enabled", True) and prov and mod and provs.get(prov, {}).get("enabled", True) and r.get("name") and r["name"] not in role_primary:
+            role_primary[r["name"]] = (prov, mod)
     agent_to_pm = models.model_selector_map(cfg)
     model_tiers = {(m["provider"], m["model"]): m["tier"] for m in cfg.get("models", [])
                    if m.get("provider") and m.get("model") and m.get("tier")}
@@ -319,6 +321,7 @@ def select_role_agent_arg(cfg: dict, role_name: str, prov_busy: dict[str, int]) 
     det_rows = sorted(
         (r for r in cfg.get("roles", [])
          if r.get("name") == role_name and r.get("enabled", True)
+         and r.get("provider") and r.get("model")
          and provs.get(r["provider"], {}).get("enabled", True)),
         key=lambda r: r.get("order", 99),
     )

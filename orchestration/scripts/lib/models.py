@@ -892,6 +892,11 @@ def materialize_legacy_view(cfg: Mapping[str, Any], *, include_disabled: bool = 
         return dict(cfg)
 
     raw_gws = _merged_raw_gateways(cfg)
+    if cfg.get("extends") is not None and not _models_table(cfg):
+        out_overlay: dict[str, Any] = {"providers": raw_gws, "models": [], "roles": []}
+        if "flows" in cfg:
+            out_overlay["flows"] = dict(cfg["flows"])
+        return out_overlay
     active_slots = _active_slots(cfg)
     alias_cfg = cfg.get("aliases") if isinstance(cfg.get("aliases"), dict) else {}
     reverse_alias: dict[str, str] = {}
