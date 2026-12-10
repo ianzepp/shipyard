@@ -421,6 +421,99 @@ class ModelsTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'non-negative integer'):
                 validate_models_config(bad_cfg)
 
+    def test_implement_round_role_and_run_driver_role_resolution(self):
+        from models import configured_roles, implement_round_role
+        import importlib.machinery
+        import importlib.util
+
+        cfg = {
+            'gateways': {
+                'zai': {'enabled': True, 'slots': 4, 'base_url': 'http://h/zai/v1', 'api_key_env': 'K'},
+                'gemini': {'enabled': True, 'slots': 15, 'base_url': 'http://h/gemini/v1', 'api_key_env': 'K'},
+            },
+            'budgets': {
+                'implement-r1': 30,
+                'implement-r1-heavy': 35,
+                'implement-r2': 20,
+                'implement-r3': 25,
+            },
+            'models': {
+                'shipyard/default': {
+                    't0': ['gemini/gemini-4-hydrogen:high', 'zai/glm-5.4:medium'],
+                    't1': ['gemini/gemini-4-hydrogen:medium'],
+                    't2': ['gemini/gemini-4-hydrogen:low'],
+                    'implement-r1': ['zai/glm-5.4:low'],
+                    'implement-r1-heavy': ['zai/glm-5.4:medium'],
+                    'implement-r2': ['gemini/gemini-4-hydrogen:low'],
+                    'implement-r3': ['gemini/gemini-4-hydrogen:medium'],
+                },
+            },
+        }
+        validate_models_config(cfg)
+        self.assertIn('implement-r1', configured_roles(cfg))
+        self.assertEqual(implement_round_role(cfg, 't2', round_num=1, mode='implement'), 'implement-r1')
+        self.assertEqual(implement_round_role(cfg, 't3', round_num=1, mode='part'), 'implement-r1')
+        self.assertEqual(implement_round_role(cfg, 't1', round_num=1, mode='implement'), 'implement-r1-heavy')
+        self.assertEqual(implement_round_role(cfg, 't0', round_num=1, mode='implement'), 'implement-r1-heavy')
+        self.assertEqual(implement_round_role(cfg, 't2', round_num=2, mode='fix'), 'implement-r2')
+        self.assertEqual(implement_round_role(cfg, 't1', round_num=1, mode='merge'), 'implement-r2')
+        self.assertEqual(implement_round_role(cfg, 't2', round_num=3, mode='fix'), 'implement-r3')
+
+        # Legacy/materialized view resolves identically.
+        view = materialize_legacy_view(cfg, include_disabled=True)
+        self.assertEqual(implement_round_role(view, 't2', round_num=1), 'implement-r1')
+        self.assertEqual(implement_round_role(view, 't1', round_num=1), 'implement-r1-heavy')
+        self.assertEqual(implement_round_role(view, 't2', round_num=2, mode='fix'), 'implement-r2')
+        self.assertEqual(implement_round_role(view, 't2', round_num=3, mode='fix'), 'implement-r3')
+
+        # Without implement-r* roles configured, returns None (backwards-compatible).
+        plain_cfg = {
+            'gateways': cfg['gateways'],
+            'models': {'shipyard/default': {'t2': ['gemini/gemini-4-hydrogen:low'], 'triage': ['t2']}},
+        }
+        self.assertIsNone(implement_round_role(plain_cfg, 't2', round_num=1))
+        self.assertIsNone(implement_round_role(plain_cfg, 't2', round_num=2, mode='fix'))
+
+        # Empty [slots] override must not be treated as a configured role.
+        empty_slot_cfg = {**plain_cfg, 'slots': {'implement-r1': []}}
+        self.assertIsNone(implement_round_role(empty_slot_cfg, 't2', round_num=1))
+
+        # Concrete selector resolves role-only models (e.g. glm-5.4 on :light preset where t0 has no GLM).
+        light_cfg = {
+            'gateways': cfg['gateways'],
+            'models': {
+                'shipyard/default': {
+                    't0': ['gemini/gemini-4-hydrogen:high'],
+                    'implement-r1': ['zai/glm-5.4:low'],
+                },
+            },
+        }
+        from models import resolve_model_selector, model_selector_map
+        self.assertIsNotNone(resolve_model_selector(light_cfg, 'glm-5.4'))
+        self.assertEqual(model_selector_map(light_cfg).get('glm-5.4'), ('zai', 'glm-5.4'))
+
+        # Standalone repo overlay (`extends` without `[models]` presets) materializes without crashing.
+        standalone = {'extends': 'shipyard/default:balanced', 'flows': {'status_pick': True}}
+        self.assertEqual(materialize_legacy_view(standalone, include_disabled=True), {'providers': {}, 'models': [], 'roles': [], 'flows': {'status_pick': True}})
+
+        # run-driver resolves implement-r* role names directly via role= lookup.
+        from pathlib import Path as _Path
+        from unittest import mock as _mock
+        rd_path = _Path(__file__).resolve().parents[1] / 'agent' / 'run-driver'
+        loader = importlib.machinery.SourceFileLoader('run_driver_mod', str(rd_path))
+        spec = importlib.util.spec_from_loader('run_driver_mod', loader)
+        rd = importlib.util.module_from_spec(spec)
+        loader.exec_module(rd)
+        with _mock.patch.object(rd.drivers, 'load_config', return_value=cfg):
+            r1_cands, _ = rd.resolve('implement-r1')
+            r1h_cands, _ = rd.resolve('implement-r1-heavy')
+            r2_cands, _ = rd.resolve('implement-r2')
+            r3_cands, _ = rd.resolve('implement-r3')
+        self.assertEqual([(c.provider, c.model, c.reasoning, c.budget_s) for c in r1_cands], [('zai', 'glm-5.4', 'low', 1800)])
+        self.assertEqual([(c.provider, c.model, c.reasoning, c.budget_s) for c in r1h_cands], [('zai', 'glm-5.4', 'medium', 2100)])
+        self.assertEqual([(c.provider, c.model, c.reasoning, c.budget_s) for c in r2_cands], [('gemini', 'gemini-4-hydrogen', 'low', 1200)])
+        self.assertEqual([(c.provider, c.model, c.reasoning, c.budget_s) for c in r3_cands], [('gemini', 'gemini-4-hydrogen', 'medium', 1500)])
+
 
 if __name__ == "__main__":
     unittest.main()
