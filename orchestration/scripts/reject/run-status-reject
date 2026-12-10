@@ -430,7 +430,7 @@ Be terse, factual, and grounded in exact file paths and SHAs.
 
         llm_env = gh_tokens.scrub_env()
         proc = subprocess.run(
-            ["python3", str(pi_json), "--max-seconds", "1500", "--role", "cto", str(prompt_path), str(schema_path), str(out_path)],
+            ["python3", str(pi_json), "--max-seconds", "1500", "--role", "status:reject", str(prompt_path), str(schema_path), str(out_path)],
             capture_output=True, text=True, env=llm_env,
         )
         if proc.stderr:

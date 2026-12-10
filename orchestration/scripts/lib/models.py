@@ -572,6 +572,53 @@ def validate_models_config(cfg: Mapping[str, Any]) -> dict[str, Any]:
     return dict(cfg)
 
 
+_ROLE_LABEL_ALIASES: dict[str, tuple[str, ...]] = {
+    # Short role name -> label-aligned key(s)
+    "triage": ("status:triage",),
+    "plan": ("status:plan",),
+    "reject": ("status:reject", "needs:cto", "cto"),
+    "cto": ("needs:cto",),
+    "ceo": ("needs:ceo",),
+    "judge": ("needs:judge",),
+    "mentat": ("needs:mentat",),
+    "compact": ("needs:compact",),
+    "corpus": ("needs:corpus",),
+    "cso": ("needs:cso",),
+    "auditor": ("needs:auditor",),
+    "stuck": ("status:stuck",),
+    "implement-r1": ("round:1",),
+    "implement-r1-heavy": ("round:1:heavy", "round:1"),
+    "implement-r2": ("round:2",),
+    "implement-r3": ("round:3",),
+    # Reverse (label-aligned key -> legacy short name) for repos still using short names
+    "status:triage": ("triage",),
+    "status:plan": ("plan",),
+    "status:reject": ("reject", "needs:cto", "cto"),
+    "needs:cto": ("cto",),
+    "needs:ceo": ("ceo",),
+    "needs:judge": ("judge",),
+    "needs:mentat": ("mentat",),
+    "needs:compact": ("compact",),
+    "needs:corpus": ("corpus",),
+    "needs:cso": ("cso",),
+    "needs:auditor": ("auditor",),
+    "status:stuck": ("stuck",),
+    "round:1": ("implement-r1",),
+    "round:1:heavy": ("implement-r1-heavy", "round:1", "implement-r1"),
+    "round:2": ("implement-r2",),
+    "round:3": ("implement-r3",),
+}
+
+
+def _role_lookup_names(name: str) -> tuple[str, ...]:
+    """Return `(name, *label_or_short_aliases)` in deterministic lookup order."""
+    seen: list[str] = [name]
+    for al in _ROLE_LABEL_ALIASES.get(name, ()):
+        if al not in seen:
+            seen.append(al)
+    return tuple(seen)
+
+
 def _expand_unified(
     cfg: Mapping[str, Any],
     *,
@@ -588,24 +635,30 @@ def _expand_unified(
     kind = "role" if role else "tier"
     trace: list[str] = []
 
-    slot_override_key = f"{kind}:{slot_name}"
-    matched_slot = _match_override(overrides, (slot_override_key,), frozenset(), slot_mode=True)
+    lookup_names = _role_lookup_names(slot_name) if role else (slot_name,)
+    override_keys = tuple(f"{kind}:{n}" for n in lookup_names)
+    matched_slot = _match_override(overrides, override_keys, frozenset(), slot_mode=True)
+    effective_slot = slot_name
     if matched_slot is not None:
         pat, initial_specs = matched_slot
-        trace.append(f"override {slot_override_key} matched {pat!r} -> {initial_specs}")
+        if pat in override_keys:
+            effective_slot = pat.split(":", 1)[1]
+        trace.append(f"override {override_keys[0]} matched {pat!r} -> {initial_specs}")
         init_applied = frozenset({pat})
         # Start with empty slot stack so `"role:pr-review" = ["openrouter/free", "pr-review"]`
         # can prepend to the underlying slot cleanly without triggering a false cycle.
         init_stack: frozenset[tuple[str, str]] = frozenset()
     else:
-        if slot_name not in active_slots:
+        resolved_key = next((n for n in lookup_names if n in active_slots), None)
+        if resolved_key is None:
             if role:
                 raise ValueError(f"no enabled role {role!r}")
             raise ValueError(f"no enabled model for tier {tier!r}")
-        initial_specs = active_slots[slot_name]
-        trace.append(f"slot {slot_override_key} -> {initial_specs}")
+        effective_slot = resolved_key
+        initial_specs = active_slots[effective_slot]
+        trace.append(f"slot {kind}:{effective_slot} -> {initial_specs}")
         init_applied = frozenset()
-        init_stack = frozenset({("slot", slot_name)})
+        init_stack = frozenset({("slot", effective_slot)})
 
     referenced_slots: list[str] = []
     emitted: list[ModelCandidate] = []
@@ -656,21 +709,22 @@ def _expand_unified(
                 )
                 continue
 
-            # 1. Preset reference (table in [models]) -> look up current_slot in that preset
+            # 1. Preset reference (table in [models]) -> look up current_slot (or its label/short alias) in that preset
             entry = models_table.get(name) if name != "overrides" else None
             if isinstance(entry, dict):
-                marker = ("preset", f"{name}#{current_slot}")
-                if marker in stack:
-                    raise ValueError(f"cyclic preset reference {name!r} for slot {current_slot!r}")
                 preset_slots = _resolve_preset_slots(models_table, name)
-                if current_slot not in preset_slots:
+                preset_slot = next((n for n in _role_lookup_names(current_slot) if n in preset_slots), None)
+                if preset_slot is None:
                     trace.append(f"preset {name!r} has no slot {current_slot!r}; skipping")
                     continue
-                target_specs = preset_slots[current_slot]
-                trace.append(f"preset {name!r}[{current_slot}] -> {target_specs}")
+                marker = ("preset", f"{name}#{preset_slot}")
+                if marker in stack:
+                    raise ValueError(f"cyclic preset reference {name!r} for slot {preset_slot!r}")
+                target_specs = preset_slots[preset_slot]
+                trace.append(f"preset {name!r}[{preset_slot}] -> {target_specs}")
                 expand(
                     target_specs,
-                    current_slot=current_slot,
+                    current_slot=preset_slot,
                     inherited_reasoning=eff_reasoning,
                     stack=stack | {marker},
                     applied=applied,
@@ -761,7 +815,7 @@ def _expand_unified(
 
     expand(
         initial_specs,
-        current_slot=slot_name,
+        current_slot=effective_slot,
         inherited_reasoning=None,
         stack=init_stack,
         applied=init_applied,
@@ -773,31 +827,35 @@ def _expand_unified(
             raise ValueError(f"no enabled role {role!r}")
         raise ValueError(f"no enabled model for tier {tier!r}")
 
-    budget_s = _slot_budget_s(cfg, slot_name, referenced_slots, 25 if role else 30)
+    budget_fallbacks = ([effective_slot] if effective_slot != slot_name else []) + list(lookup_names[1:]) + referenced_slots
+    budget_s = _slot_budget_s(cfg, slot_name, budget_fallbacks, 25 if role else 30)
     for cand in emitted:
         cand.budget_s = budget_s
     return emitted, trace
 
 
 def has_enabled_role(cfg: Mapping[str, Any], name: str) -> bool:
-    """Return True when `name` is configured as an enabled role in legacy or unified config."""
+    """Return True when `name` (or its label/short alias) is configured as an enabled role."""
     if not isinstance(cfg, Mapping) or not name:
         return False
+    names = _role_lookup_names(name)
     if is_unified_models_config(cfg):
-        if f"role:{name}" in _overrides_table(cfg):
+        ov = _overrides_table(cfg)
+        if any(f"role:{n}" in ov for n in names):
             return True
         if cfg.get("extends") is not None and not _models_table(cfg):
             slots = _extract_slot_overrides(cfg)
         else:
             slots = _active_slots(cfg)
-        if name in slots and bool(slots[name]):
+        if any(n in slots and bool(slots[n]) for n in names):
             return True
         enabled_roles = cfg.get("enabled_roles")
-        return isinstance(enabled_roles, list) and name in enabled_roles
+        return isinstance(enabled_roles, list) and any(n in enabled_roles for n in names)
     roles = cfg.get("roles")
     if not isinstance(roles, list):
         return False
-    return any(isinstance(r, dict) and r.get("name") == name and r.get("enabled", True) for r in roles)
+    name_set = set(names)
+    return any(isinstance(r, dict) and r.get("name") in name_set and r.get("enabled", True) for r in roles)
 
 
 def configured_tiers(cfg: Mapping[str, Any]) -> list[str]:
@@ -845,12 +903,8 @@ def implement_round_role(
 ) -> str | None:
     """Return the configured per-round implementer role for `(tier, round_num, mode)`, or `None`.
 
-    Lookup order (first role present in `configured_roles(cfg)` wins):
-      - `mode == "merge"`: `implement-merge` -> `implement-r2`
-      - `round_num >= 3`:  `implement-r3-<tier>` -> `implement-r3`
-      - `round_num == 2`:  `implement-r2-<tier>` -> `implement-r2`
-      - `round_num <= 1`:  `implement-r1-<tier>` -> (`implement-r1-heavy` if tier in t0/t1) -> `implement-r1`
-
+    Prefers label-aligned `round:*` keys (`round:1`, `round:1:heavy`, `round:2`, `round:3`,
+    `round:merge`) with backwards-compatible fallback to `implement-r*` keys.
     Returns `None` when no matching per-round implementer role is defined so existing
     tier-based configs remain 100% backwards-compatible.
     """
@@ -860,21 +914,21 @@ def implement_round_role(
     t = str(tier or "").strip()
     candidates: list[str] = []
     if mode == "merge":
-        candidates.extend(["implement-merge", "implement-r2"])
+        candidates.extend(["round:merge", "round:2", "implement-merge", "implement-r2"])
     elif round_num >= 3:
         if t:
-            candidates.append(f"implement-r3-{t}")
-        candidates.append("implement-r3")
+            candidates.extend([f"round:3:{t}", f"implement-r3-{t}"])
+        candidates.extend(["round:3", "implement-r3"])
     elif round_num == 2:
         if t:
-            candidates.append(f"implement-r2-{t}")
-        candidates.append("implement-r2")
+            candidates.extend([f"round:2:{t}", f"implement-r2-{t}"])
+        candidates.extend(["round:2", "implement-r2"])
     else:
         if t:
-            candidates.append(f"implement-r1-{t}")
+            candidates.extend([f"round:1:{t}", f"implement-r1-{t}"])
         if t in ("t0", "t1"):
-            candidates.append("implement-r1-heavy")
-        candidates.append("implement-r1")
+            candidates.extend(["round:1:heavy", "implement-r1-heavy"])
+        candidates.extend(["round:1", "implement-r1"])
     for name in candidates:
         if name in roles:
             return name
@@ -1063,7 +1117,7 @@ def resolve_model_selector(
             if isinstance(pcfg, dict) and not pcfg.get("enabled", True):
                 continue
         role_rows.append(r)
-    role_rows.sort(key=lambda r: (0 if str(r.get("name") or "").startswith("implement-") else 1, r.get("order", 99), str(r.get("name") or "")))
+    role_rows.sort(key=lambda r: (0 if str(r.get("name") or "").startswith(("round:", "implement-")) else 1, r.get("order", 99), str(r.get("name") or "")))
     rows = tier_rows + role_rows
     if "/" in sel:
         prov, mod = sel.split("/", 1)
@@ -1097,7 +1151,7 @@ def model_selector_map(cfg: dict) -> dict[str, tuple[str, str]]:
     rows = [r for r in cfg.get("models", []) if isinstance(r, dict) and r.get("provider") and r.get("model")]
     rows.sort(key=lambda r: (not _row_enabled(r), r.get("order", 99), str(r.get("tier") or "")))
     role_rows = [r for r in cfg.get("roles", []) if isinstance(r, dict) and r.get("provider") and r.get("model")]
-    role_rows.sort(key=lambda r: (not _row_enabled(r), 0 if str(r.get("name") or "").startswith("implement-") else 1, r.get("order", 99), str(r.get("name") or "")))
+    role_rows.sort(key=lambda r: (not _row_enabled(r), 0 if str(r.get("name") or "").startswith(("round:", "implement-")) else 1, r.get("order", 99), str(r.get("name") or "")))
     for r in rows + role_rows:
         pm = (str(r["provider"]), str(r["model"]))
         out.setdefault(f"{pm[0]}/{pm[1]}", pm)
@@ -1212,7 +1266,11 @@ def _resolve_legacy_candidates(
         )
 
     if role:
-        selected = rows("roles", "name", role)
+        selected = []
+        for candidate_role in _role_lookup_names(role):
+            selected = rows("roles", "name", candidate_role)
+            if selected:
+                break
         if not selected:
             raise ValueError(f"no enabled role {role!r}")
         result = []
