@@ -99,19 +99,26 @@ TITLE=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['title']
 BODY=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['body'] or '')" "$OUT/pr.json")
 # Timeline links include issues connected in the UI, not just references in the PR body.
 "$SHIPYARD_CLI" api --paginate --slurp "repos/$REPO/issues/$PR/timeline?per_page=100" > "$OUT/timeline.json" || { echo "cannot read PR timeline" >&2; exit 2; }
-ISSUES=$(python3 - "$OUT/pr.json" "$OUT/timeline.json" "$REPO" "$TOOLS/lib" <<'PYISSUES'
+ISSUES=$(python3 - "$OUT/pr.json" "$OUT/timeline.json" "$REPO" "$TOOLS/lib" <<'PYISSUES' 2>"$OUT/issues.err"
 import json, sys
 sys.path.insert(0, sys.argv[4])
-from forge_links import issue_numbers
+from forge_links import filter_existing_issues, issue_numbers
 pr = json.load(open(sys.argv[1]))
 pages = json.load(open(sys.argv[2]))
-print(" ".join(map(str, issue_numbers(pr, [event for page in pages for event in page], sys.argv[3]))))
+candidates = issue_numbers(pr, [event for page in pages for event in page], sys.argv[3])
+existing, missing = filter_existing_issues(sys.argv[3], candidates)
+for n in missing:
+    print(f"ignoring non-existent issue reference #{n} (HTTP 404/410)", file=sys.stderr)
+print(" ".join(map(str, existing)))
 PYISSUES
-) || exit 2
-# A progress pull request says "Refs #n" (it does not close the issue): judge it against that issue too.
-for n in $(printf '%s\n' "$BODY" | grep -oE '[Rr]efs #[0-9]+' | grep -oE '[0-9]+' | sort -u); do
-  case " $ISSUES " in *" $n "*) ;; *) ISSUES="$ISSUES $n" ;; esac
-done
+)
+RC_ISSUES=$?
+[ -s "$OUT/issues.err" ] && cat "$OUT/issues.err" >&2
+if [ "$RC_ISSUES" -ne 0 ]; then
+  echo "::error title=PR review did not run::could not verify linked issues (infrastructure, not a verdict). Re-run the job."
+  echo "**PR review did not run**: could not verify linked issues: $(tail -c 300 "$OUT/issues.err"). This is infrastructure, not a finding; re-run the job." >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+  exit 2
+fi
 # The whole issue, body and every comment, as the agent was given it (read via $TOOLS, outside PR checkout).
 ISSUE_TEXT=""
 for n in $ISSUES; do
