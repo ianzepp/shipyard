@@ -26,10 +26,30 @@ def parser():
     p.add_argument("--input")
     p.add_argument("--paginate", action="store_true")
     p.add_argument("--slurp", action="store_true")
+    p.add_argument("--allow-escape-sequences", action="store_true")
+    p.add_argument("-i", "--include", action="store_true")
+    p.add_argument("--silent", action="store_true")
     p.add_argument("-H", "--header", action="append", default=[])
     p.add_argument("-q", "--jq")
     p.add_argument("endpoint")
     return p
+
+
+def api_timeout():
+    raw = (os.environ.get("SHIPYARD_API_TIMEOUT") or "").strip()
+    if not raw:
+        return 90.0
+    val = float(raw)
+    if val <= 0:
+        raise ValueError("SHIPYARD_API_TIMEOUT must be positive")
+    return val
+
+
+def set_header(headers, name, value):
+    low = name.lower()
+    for existing in [k for k in headers if k.lower() == low]:
+        del headers[existing]
+    headers[name] = value
 
 
 def read_file(name):
@@ -108,7 +128,7 @@ def main(argv):
             body = json.dumps(data).encode()
         if args.input is not None:
             body = read_file(args.input).encode()
-        headers = {"Accept": "application/vnd.github+json"}
+        headers = {"Accept": "application/vnd.github+json", "User-Agent": "shipyard-cli"}
         if token:
             headers["Authorization"] = "Bearer " + token
         if body is not None:
@@ -117,22 +137,38 @@ def main(argv):
             name, sep, value = header.partition(":")
             if not sep or not name.strip():
                 raise ValueError("headers must be in 'Name: Value' form")
-            headers[name.strip()] = value.strip()
-            if name.strip().lower() == "authorization":
-                secrets.append(value.strip())
-                secrets.extend(value.strip().split())
+            clean_name = name.strip()
+            clean_value = value.strip()
+            set_header(headers, clean_name, clean_value)
+            if clean_name.lower() == "authorization":
+                secrets.append(clean_value)
+                secrets.extend(clean_value.split())
+        timeout = api_timeout()
         origin = urllib.parse.urlsplit(url)
         opener = urllib.request.build_opener(SameOriginRedirect())
         pages = []
         while url:
             req = urllib.request.Request(url, data=body, headers=headers, method=method)
-            with opener.open(req) as response:
-                raw = response.read().decode("utf-8")
+            with opener.open(req, timeout=timeout) as response:
+                raw_bytes = response.read()
+                status = response.status
+                reason = response.reason or ""
+                resp_headers = list(response.headers.items())
                 link = response.headers.get("Link", "")
             if args.paginate or args.slurp or args.jq:
-                pages.append(json.loads(raw))
+                raw = raw_bytes.decode("utf-8")
+                if raw.strip():
+                    pages.append(json.loads(raw))
             else:
-                sys.stdout.write(raw)
+                if not args.silent:
+                    if args.include:
+                        head = f"HTTP/1.1 {status} {reason}".rstrip() + "\r\n"
+                        for k, v in resp_headers:
+                            head += f"{k}: {v}\r\n"
+                        head += "\r\n"
+                        sys.stdout.buffer.write(head.encode("utf-8"))
+                    sys.stdout.buffer.write(raw_bytes)
+                    sys.stdout.buffer.flush()
                 return 0
             url = None
             if args.paginate:
@@ -144,6 +180,10 @@ def main(argv):
                         if (target.scheme, target.netloc) != (origin.scheme, origin.netloc):
                             raise ValueError("pagination link points to a different origin")
                         break
+        if args.silent:
+            return 0
+        if not pages and not args.slurp:
+            return 0
         if args.slurp:
             output = pages
         elif len(pages) > 1 and all(isinstance(p, list) for p in pages):
@@ -164,7 +204,11 @@ def main(argv):
         return 0
     except urllib.error.HTTPError as exc:
         snippet = safe(exc.read().decode("utf-8", "replace"))[:1024]
-        print(f"HTTP {exc.code}: {snippet}", file=sys.stderr)
+        retry_after = exc.headers.get("Retry-After") if exc.headers else None
+        suffix = ""
+        if retry_after and "retry-after" not in snippet.lower():
+            suffix = f" (Retry-After: {safe(str(retry_after).strip())})"
+        print(f"HTTP {exc.code}: {snippet}{suffix}", file=sys.stderr)
     except (OSError, ValueError, urllib.error.URLError) as exc:
         print(safe(f"shipyard api: {exc}"), file=sys.stderr)
     return 1

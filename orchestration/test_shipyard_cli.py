@@ -38,6 +38,28 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Location', 'http://localhost:%d/thing' % self.server.server_port)
             self.end_headers()
             return
+        if path.path == '/raw-log':
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/plain')
+            self.end_headers()
+            self.wfile.write(b'\x1b[31mERROR\x1b[0m\nline 2\n')
+            return
+        if path.path == '/binary':
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/octet-stream')
+            self.end_headers()
+            self.wfile.write(b'\x89PNG\r\n\x1a\n\xff\x00\xfe')
+            return
+        if path.path == '/no-content':
+            self.send_response(204)
+            self.end_headers()
+            return
+        if path.path == '/rate-limit':
+            self.send_response(429)
+            self.send_header('Retry-After', '120')
+            self.end_headers()
+            self.wfile.write(b'{"message":"secondary rate limit"}')
+            return
         if path.path.startswith('/error/'):
             code = int(path.path.rsplit('/', 1)[1])
             self.send_response(code)
@@ -109,6 +131,8 @@ class ShipyardTest(unittest.TestCase):
         self.assertEqual(mixed['body'], {'vals': [1, '2', 3]})
         self.assertEqual(obj['body'], {'labels': ['a', 'b'], 'name': '123', 'issue_id': 123,
                                        'enabled': True, 'no': False, 'nil': None})
+        self.assertEqual(self.result('thing', '-H', 'accept: application/octet-stream')['accept'],
+                         'application/octet-stream')
         for flag in (('-X', 'PATCH'), ('--method=DELETE',)):
             self.assertEqual(self.result('thing', *flag)['method'], flag[-1].split('=')[-1])
         obj = self.result('thing?existing=1', '-X', 'GET', '-f', 'q=a & b', '-f', 'labels[]=x', '-f', 'labels[]=y')
@@ -146,6 +170,48 @@ class ShipyardTest(unittest.TestCase):
             self.assertIn(f'HTTP {code}:', p.stderr)
             self.assertNotIn('forge-secret', p.stderr + p.stdout)
             self.assertNotIn('write-secret', p.stderr + p.stdout)
+
+    def test_hub_compat_flags_binary_no_content_and_retry_after(self):
+        # --allow-escape-sequences preserves ANSI escape codes verbatim
+        p = self.cli('--allow-escape-sequences', 'raw-log')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout, '\x1b[31mERROR\x1b[0m\nline 2\n')
+
+        # Raw non-UTF-8 binary payload (e.g. release asset download)
+        environ = dict(os.environ, SHIPYARD_API_URL=self.url, GH_TOKEN='write-secret')
+        environ.pop('SHIPYARD_API_TOKEN', None)
+        pb = subprocess.run([str(HERE / 'shipyard'), 'api', '-H', 'Accept: application/octet-stream', 'binary'],
+                            capture_output=True, env=environ)
+        self.assertEqual(pb.returncode, 0, pb.stderr)
+        self.assertEqual(pb.stdout, b'\x89PNG\r\n\x1a\n\xff\x00\xfe')
+
+        # HTTP 204 No Content works plain and with --paginate / -q
+        p204 = self.cli('-X', 'POST', 'no-content')
+        self.assertEqual((p204.returncode, p204.stdout), (0, ''), p204.stderr)
+        p204_pag = self.cli('--paginate', 'no-content')
+        self.assertEqual((p204_pag.returncode, p204_pag.stdout), (0, ''), p204_pag.stderr)
+
+        # --include prints status line and headers before body
+        pinc = self.cli('-i', 'raw-log')
+        self.assertEqual(pinc.returncode, 0, pinc.stderr)
+        self.assertTrue(pinc.stdout.startswith('HTTP/1.1 200 '))
+        self.assertIn('Content-Type: text/plain\n', pinc.stdout)
+        self.assertIn('\n\n\x1b[31mERROR\x1b[0m\nline 2\n', pinc.stdout)
+
+        # --silent suppresses stdout
+        psil = self.cli('--silent', 'thing')
+        self.assertEqual((psil.returncode, psil.stdout), (0, ''), psil.stderr)
+
+        # Retry-After header is surfaced on stderr for rate-limit parsers (e.g. hub gh_auth)
+        prl = self.cli('rate-limit')
+        self.assertNotEqual(prl.returncode, 0)
+        self.assertIn('HTTP 429:', prl.stderr)
+        self.assertIn('Retry-After: 120', prl.stderr)
+
+        # Invalid SHIPYARD_API_TIMEOUT fails cleanly
+        pbad = self.cli('thing', env={'SHIPYARD_API_TIMEOUT': '0'})
+        self.assertNotEqual(pbad.returncode, 0)
+        self.assertIn('SHIPYARD_API_TIMEOUT', pbad.stderr)
 
     def test_cross_origin_links_and_redirects_do_not_leak_auth(self):
         for path, flags in (('external-link', ('--paginate',)), ('external-redirect', ())):
@@ -201,7 +267,7 @@ class ShipyardTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tools = Path(tmp) / "scripts"
             tools.mkdir()
-            cli = Path(tmp) / "shipyard"
+            cli = (Path(tmp) / "shipyard").resolve()
             cli.write_text("#!/bin/sh\nexit 0\n")
             cli.chmod(0o755)
             with mock.patch.dict(os.environ, {"ORG_TOOLS": str(tools), "SHIPYARD_API_URL": self.url}, clear=True):
