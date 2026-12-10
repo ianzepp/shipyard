@@ -399,26 +399,32 @@ def main() -> int:
         delete_label(LABEL)
         return 1
 
-    tiers = models.configured_tiers(cfg) or list(DEFAULT_TIERS)
+    cfg_tiers = models.configured_tiers(cfg)
+    tiers = cfg_tiers or list(DEFAULT_TIERS)
     concrete = explicit_concrete_agent(cfg, existing, tiers)
     explicit_tier = next((t for t in tiers if f"agent:{t}" in existing), None)
     # Prefer explicit tier label over concrete_tier so multi-tier shared fallback models
     # (e.g. glm-5.4 in both t0 and t1) stay in the issue's actual tier for flow checks.
     tier = explicit_tier or (concrete_tier(cfg, concrete) if concrete else None) or issue_tier(existing, tiers)
-    if not flows.get(tier, True):
+    is_heavy = bool(
+        existing
+        & {"release-blocker", "priority:p0", "priority:p1", "remediate:p0", "remediate:p1", "rsi", "split", GATE_RULED_LABEL, "agent:t0", "agent:t1"}
+    )
+    r1_role = models.implement_round_role(raw_cfg, tier if cfg_tiers else None, round_num=1, mode="implement", heavy=is_heavy)
+    if (cfg_tiers or not r1_role) and not flows.get(tier, True):
         print(f"{tier} flow is paused in models.toml; releasing status:claimed")
         delete_label(LABEL)
         return 0
     # Honor an explicit concrete model label; otherwise use a configured round-1 role (e.g.
-    # implement-r1 / implement-r1-heavy) when present, falling back to tier selection.
-    r1_role = models.implement_round_role(raw_cfg, tier, round_num=1, mode="implement")
+    # round:1 / round:1:heavy) when present, falling back to tier selection.
     if concrete:
         agent_arg = concrete
     elif r1_role:
         agent_arg = select_role_agent_arg(cfg, r1_role, prov_busy)
     else:
         agent_arg = explicit_tier if explicit_tier else select_agent_arg(cfg, tier, prov_busy, tm_busy)
-    print(f"status-claimed: starting round 1 for {REPO}#{ISSUE} (tier={tier}, agent={agent_arg}, script={AGENT_SCRIPT})")
+    slot_desc = r1_role if (not cfg_tiers and r1_role) else tier
+    print(f"status-claimed: starting round 1 for {REPO}#{ISSUE} (tier={slot_desc}, agent={agent_arg}, script={AGENT_SCRIPT})")
 
     # Copy run-agent aside before execution so branch checkouts inside run-agent never mutate it.
     runner_temp = Path(os.environ.get("RUNNER_TEMP") or tempfile.gettempdir())

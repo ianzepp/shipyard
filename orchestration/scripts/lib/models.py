@@ -900,8 +900,9 @@ def implement_round_role(
     *,
     round_num: int = 1,
     mode: str = "implement",
+    heavy: bool = False,
 ) -> str | None:
-    """Return the configured per-round implementer role for `(tier, round_num, mode)`, or `None`.
+    """Return the configured per-round implementer role for `(tier/heavy, round_num, mode)`, or `None`.
 
     Prefers label-aligned `round:*` keys (`round:1`, `round:1:heavy`, `round:2`, `round:3`,
     `round:merge`) with backwards-compatible fallback to `implement-r*` keys.
@@ -926,7 +927,7 @@ def implement_round_role(
     else:
         if t:
             candidates.extend([f"round:1:{t}", f"implement-r1-{t}"])
-        if t in ("t0", "t1"):
+        if heavy or t in ("t0", "t1"):
             candidates.extend(["round:1:heavy", "implement-r1-heavy"])
         candidates.extend(["round:1", "implement-r1"])
     for name in candidates:
