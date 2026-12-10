@@ -313,6 +313,40 @@ implement-r3 = ["gemini/gemini-4-hydrogen:medium"]
                  mock.patch.object(claimed, 'gh_json', return_value={'workflow_runs': []}):
                 self.assertEqual(claimed.active_runs_in_repo(), (set(), {}, {}))
 
+            # Tier-free models.toml (no t0..t3 anywhere): status_pick alone gates Round 1, and priority:p1 selects round:1:heavy.
+            tier_free_toml = """
+[flows]
+llm_enabled = true
+status_pick = true
+
+[gateways.zai]
+enabled = true
+slots = 4
+base_url = "http://hub.local:18180/zai/v1"
+api_key_file = "~/.vivi/proxy-token"
+
+[models."shipyard/default"]
+"round:1" = ["zai/glm-5.4:low"]
+"round:1:heavy" = ["zai/glm-5.4:medium"]
+"""
+            models_path.write_text(tier_free_toml)
+            for labels, want_agent in (
+                ([{'name': 'status:claimed'}], 'round:1'),
+                ([{'name': 'status:claimed'}, {'name': 'priority:p1'}], 'round:1:heavy'),
+            ):
+                issue = {'number': 43, 'state': 'open', 'labels': labels, 'assignees': []}
+                with mock.patch.dict(os.environ, {'GH_TOKEN': 'token', 'RUNNER_TEMP': td}, clear=True), \
+                     mock.patch.object(claimed, 'MODELS_TOML', models_path), \
+                     mock.patch.object(claimed, 'AGENT_SCRIPT', agent), \
+                     mock.patch.object(claimed, 'gh_json', side_effect=[{'private': True}, issue, issue]), \
+                     mock.patch.object(claimed, 'has_open_pr', return_value=False), \
+                     mock.patch.object(claimed, 'active_runs_in_repo', return_value=(set(), {}, {})), \
+                     mock.patch.object(claimed.discovery, 'is_discovery', return_value=False), \
+                     mock.patch.object(claimed, 'maybe_route_rejection', return_value=False), \
+                     mock.patch.object(claimed.subprocess, 'run', return_value=mock.Mock(returncode=0)) as run:
+                    self.assertEqual(claimed.main(), 0)
+                    self.assertEqual(run.call_args.kwargs['env']['AGENT'], want_agent)
+
 
 if __name__ == '__main__':
     unittest.main()
