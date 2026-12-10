@@ -224,7 +224,7 @@ def active_runs_in_repo() -> tuple[set[int], dict[str, int], dict[tuple[str, str
             m_num = re.search(r"#(\d+)", title)
             if m_num and path.endswith("/agent.yml"):
                 agent_yml_issues.add(int(m_num.group(1)))
-            m_ag = re.search(r"agent:([a-z0-9._/-]+)", title)
+            m_ag = re.search(r"agent:([a-z0-9.:_/-]+)", title)
             if not m_ag:
                 continue
             ag = m_ag.group(1)

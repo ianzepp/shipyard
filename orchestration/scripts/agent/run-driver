@@ -29,7 +29,7 @@ def resolve(lane):
     cfg = drivers.load_config(trusted_ref=ref)
     if lane in models.configured_tiers(cfg):
         kw = {'tier': lane}
-    elif lane in models.configured_roles(cfg):
+    elif lane in models.configured_roles(cfg) or models.has_enabled_role(cfg, lane):
         kw = {'role': lane}
     else:
         kw = {'legacy_name': lane}

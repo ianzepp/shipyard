@@ -496,6 +496,77 @@ class ModelsTest(unittest.TestCase):
         standalone = {'extends': 'shipyard/default:balanced', 'flows': {'status_pick': True}}
         self.assertEqual(materialize_legacy_view(standalone, include_disabled=True), {'providers': {}, 'models': [], 'roles': [], 'flows': {'status_pick': True}})
 
+    def test_label_aligned_role_and_round_keys(self):
+        from models import has_enabled_role, implement_round_role
+
+        cfg = {
+            'gateways': {
+                'zai': {'enabled': True, 'slots': 4, 'base_url': 'http://h/zai/v1', 'api_key_env': 'K'},
+                'gemini': {'enabled': True, 'slots': 15, 'base_url': 'http://h/gemini/v1', 'api_key_env': 'K'},
+            },
+            'budgets': {
+                'round:1': 30,
+                'round:1:heavy': 35,
+                'round:2': 20,
+                'round:3': 25,
+                'status:triage': 25,
+                'needs:cto': 20,
+            },
+            'models': {
+                'shipyard/default': {
+                    'round:1': ['zai/glm-5.4:low'],
+                    'round:1:heavy': ['zai/glm-5.4:medium'],
+                    'round:2': ['gemini/gemini-4-hydrogen:low'],
+                    'round:3': ['gemini/gemini-4-hydrogen:medium'],
+                    'status:triage': ['gemini/gemini-4-hydrogen:low'],
+                    'status:plan': ['gemini/gemini-4-hydrogen:low'],
+                    'status:reject': ['gemini/gemini-4-hydrogen:medium'],
+                    'needs:cto': ['gemini/gemini-4-hydrogen:medium', 'zai/glm-5.4:medium'],
+                    'needs:ceo': ['gemini/gemini-4-hydrogen:medium', 'zai/glm-5.4:medium'],
+                    'needs:corpus': ['gemini/gemini-4-hydrogen:low'],
+                },
+            },
+        }
+        validate_models_config(cfg)
+        self.assertEqual(implement_round_role(cfg, 't2', round_num=1), 'round:1')
+        self.assertEqual(implement_round_role(cfg, 't1', round_num=1), 'round:1:heavy')
+        self.assertEqual(implement_round_role(cfg, 't2', round_num=2, mode='fix'), 'round:2')
+        self.assertEqual(implement_round_role(cfg, 't2', round_num=1, mode='merge'), 'round:2')
+        self.assertEqual(implement_round_role(cfg, 't2', round_num=3, mode='fix'), 'round:3')
+
+        # Both label-aligned and legacy short role names resolve identically.
+        for short_name, label_name in (
+            ('triage', 'status:triage'),
+            ('plan', 'status:plan'),
+            ('reject', 'status:reject'),
+            ('cto', 'needs:cto'),
+            ('ceo', 'needs:ceo'),
+            ('corpus', 'needs:corpus'),
+        ):
+            self.assertTrue(has_enabled_role(cfg, short_name))
+            self.assertTrue(has_enabled_role(cfg, label_name))
+            self.assertEqual(
+                [(c.provider, c.model, c.reasoning, c.budget_s) for c in resolve_candidates(cfg, role=short_name)],
+                [(c.provider, c.model, c.reasoning, c.budget_s) for c in resolve_candidates(cfg, role=label_name)],
+            )
+
+        # run-driver resolves round:* keys cleanly.
+        import importlib.machinery, importlib.util
+        from pathlib import Path as _Path
+        from unittest import mock as _mock
+        rd_path = _Path(__file__).resolve().parents[1] / 'agent' / 'run-driver'
+        loader = importlib.machinery.SourceFileLoader('run_driver_label_mod', str(rd_path))
+        spec = importlib.util.spec_from_loader('run_driver_label_mod', loader)
+        rd = importlib.util.module_from_spec(spec)
+        loader.exec_module(rd)
+        with _mock.patch.object(rd.drivers, 'load_config', return_value=cfg):
+            c1, _ = rd.resolve('round:1')
+            c2, _ = rd.resolve('round:2')
+            c3, _ = rd.resolve('round:3')
+        self.assertEqual([(c.provider, c.model, c.reasoning, c.budget_s) for c in c1], [('zai', 'glm-5.4', 'low', 1800)])
+        self.assertEqual([(c.provider, c.model, c.reasoning, c.budget_s) for c in c2], [('gemini', 'gemini-4-hydrogen', 'low', 1200)])
+        self.assertEqual([(c.provider, c.model, c.reasoning, c.budget_s) for c in c3], [('gemini', 'gemini-4-hydrogen', 'medium', 1500)])
+
         # run-driver resolves implement-r* role names directly via role= lookup.
         from pathlib import Path as _Path
         from unittest import mock as _mock
