@@ -69,6 +69,7 @@ class PlanDiscoveryTests(unittest.TestCase):
                     self.assertEqual(len(prompts_seen), 1)
                     prompt = prompts_seen[0]
                     self.assertEqual("**Discovery mode:**" in prompt, mode != "ordinary")
+                    self.assertIn("35B–70B", prompt)
                     if mode != "ordinary":
                         self.assertIn("reproducible measurements", prompt)
                         self.assertIn("never PRs or committed code", prompt)

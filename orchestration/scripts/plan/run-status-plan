@@ -287,6 +287,7 @@ the original description.
 
 **Rules:**
 - **CTO rulings (`_CTO:` / `<!-- cto-opinion -->`) are binding technical authority.** Never override or reopen a settled CTO decision.
+- **Worker-scope calibration (35B–70B budget):** Keep **Clarifications & Boundaries** and **Done when** scoped so a **35B–70B model** can finish cleanly in a single PR (one subsystem/layer boundary and one coherent test matrix). Trim adjacent nice-to-haves into explicit out-of-scope boundaries; if the issue bundles multiple independent subsystems (for example, a pure-library addition plus an unrelated multi-backend runtime/ABI change), note under **Open Questions** that it should be split before implementation.
 - {plan_rule}
 - Only include verifiable, in-lane executable code/test acceptance criteria in Done when. Never require prohibited product builds, external-toolchain or equipped-CI execution receipts, artifact uploads, commenting/reporting on other issues, or `.github/workflows/*` edits (implementer agents have no GitHub credentials and the GitHub App token lacks `workflows` permission). Never scope or "authorize" `.github/workflows/*` edits for an agent PR; if workflow changes or human-only verification are needed, list them under Open Questions.{addendum_line}{discovery_note}
 - Output pure Markdown only (no preamble, no closing remarks, no `<!-- plan -->` wrapper — the wrapper is added automatically). Keep it under ~200 words.

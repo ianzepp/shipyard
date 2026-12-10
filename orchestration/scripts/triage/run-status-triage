@@ -464,7 +464,7 @@ answer terse (air traffic control, not a book): fields and one-line bullets, no 
 3. Does it require an operator design/spec gate (`language_change`, only when the repo uses an
    operator design gate; otherwise `false`)?
 4. Is it clear WHAT is wanted? 5. Is it clear HOW to build it, without a design pass?
-6. Is the remaining work one agent job (informational only — `plan` no longer splits issues)?
+6. Is the remaining work one agent job — calibrated to a **35B–70B worker pass** (one subsystem/layer boundary and one coherent test matrix, not multiple independent modules or a pure-library ask bundled with a multi-backend runtime/ABI change; informational only — `plan` no longer splits issues)?
 7. Must other open issues land first? (an ordering, by number; not a mere relation)
 8. Is there a decision only the operator can make before anything else happens (a ruling, a
    policy trade-off, a baseline to choose)? Write it as a question with the options and your
