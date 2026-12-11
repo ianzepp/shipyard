@@ -24,7 +24,7 @@ class DriversTest(unittest.TestCase):
 import json, os, sys
 from pathlib import Path
 p = os.environ.get('PI_CODING_AGENT_DIR')
-data = {'argv': sys.argv[1:], 'stdin': sys.stdin.read(), 'token': os.environ.get('GH_TOKEN'), 'mapped': os.environ.get('MAPPED'), 'api_key': os.environ.get('API_KEY'), 'dir': p, 'shipyard': {k:v for k,v in os.environ.items() if k.startswith('SHIPYARD_')}}
+data = {'argv': sys.argv[1:], 'stdin': sys.stdin.read(), 'token': os.environ.get('GH_TOKEN'), 'mapped': os.environ.get('MAPPED'), 'api_key': os.environ.get('API_KEY'), 'claude_oauth': os.environ.get('CLAUDE_CODE_OAUTH_TOKEN'), 'anthropic_key': os.environ.get('ANTHROPIC_API_KEY'), 'dir': p, 'shipyard': {k:v for k,v in os.environ.items() if k.startswith('SHIPYARD_')}}
 if p:
  data['models'] = json.loads((Path(p)/'models.json').read_text())
  data['mode'] = (Path(p)/'models.json').stat().st_mode & 0o777
@@ -176,6 +176,48 @@ sys.exit(int(os.environ.get('STUB_RC', '0')))
         self.assertEqual(prov2['models'][0]['contextWindow'], 64000)
         self.assertEqual(prov2['models'][0]['maxTokens'], 8192)
         self.assertEqual(prov2['models'][0]['thinkingLevelMap'], {'low': 'low', 'high': 'high'})
+
+    def test_claude_driver_api_key_file_and_env_target(self):
+        key_file = self.root / 'headless-token.key'
+        key_file.write_text('oauth-token-from-file\n')
+        ok_out = json.dumps({'type': 'result', 'result': 'ok', 'usage': {}})
+        # api_key_file without api_key_env is authoritative for CLAUDE_CODE_OAUTH_TOKEN (even over empty/ambient env) and forwards --effort.
+        c_default = self.candidate('claude', api_key_file=str(key_file))
+        for ambient in ({}, {'CLAUDE_CODE_OAUTH_TOKEN': ''}, {'CLAUDE_CODE_OAUTH_TOKEN': 'ambient-token'}):
+            with patch.dict(os.environ, {**ambient, 'STUB_OUTPUT': ok_out}):
+                res = drivers.run(c_default, str(self.prompt), trusted=True)
+            self.assertEqual(res.returncode, 0)
+            captured = json.loads(self.capture.read_text())
+            self.assertEqual(captured['claude_oauth'], 'oauth-token-from-file')
+            self.assertEqual(captured['argv'][captured['argv'].index('--effort') + 1], 'high')
+        # Explicit api_key_env + api_key_file populates that env var when unset/empty, and prefers non-empty env when set.
+        c_custom = self.candidate('claude', api_key_env='ANTHROPIC_API_KEY', api_key_file=str(key_file))
+        with patch.dict(os.environ, {'ANTHROPIC_API_KEY': '', 'STUB_OUTPUT': ok_out}):
+            res2 = drivers.run(c_custom, str(self.prompt), trusted=True)
+        self.assertEqual(res2.returncode, 0)
+        self.assertEqual(json.loads(self.capture.read_text())['anthropic_key'], 'oauth-token-from-file')
+        with patch.dict(os.environ, {'ANTHROPIC_API_KEY': 'from-env', 'STUB_OUTPUT': ok_out}):
+            res3 = drivers.run(c_custom, str(self.prompt), trusted=True)
+        self.assertEqual(res3.returncode, 0)
+        self.assertEqual(json.loads(self.capture.read_text())['anthropic_key'], 'from-env')
+        # pi with both api_key_env and api_key_file populates api_key_env without leaking secret into models.json.
+        c_pi = self.candidate('pi', base_url='http://hub.local:18180/x/v1', api='openai-completions',
+                              api_key_env='ANTHROPIC_API_KEY', api_key_file=str(key_file))
+        with patch.dict(os.environ, {'STUB_OUTPUT': ok_out}):
+            res_pi = drivers.run(c_pi, str(self.prompt), trusted=True)
+        self.assertEqual(res_pi.returncode, 0)
+        cap_pi = json.loads(self.capture.read_text())
+        self.assertEqual(cap_pi['anthropic_key'], 'oauth-token-from-file')
+        self.assertEqual(cap_pi['models']['providers']['route']['apiKey'], 'ANTHROPIC_API_KEY')
+        self.assertNotIn('oauth-token-from-file', json.dumps(cap_pi['models']))
+        # Scrubbed env names fail fast even if api_key_file does not exist.
+        for bad_env in ('GH_TOKEN', 'GIT_CONFIG_KEY_0'):
+            c_scrub = self.candidate('claude', api_key_env=bad_env, api_key_file=str(self.root / 'missing.key'))
+            with self.assertRaisesRegex(ValueError, 'forbidden api_key_env'):
+                drivers.run(c_scrub, str(self.prompt), trusted=True)
+        # Untrusted context still rejects api_key_file.
+        with self.assertRaisesRegex(ValueError, 'api_key_file requires trusted'):
+            drivers.run(c_default, str(self.prompt), trusted=False)
 
     def test_plain_json_with_type_is_a_reply(self):
         c = self.candidate('command', command=[str(self.stub)])

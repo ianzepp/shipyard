@@ -48,6 +48,9 @@ def load_config(trusted_ref=None):
             org.unlink(missing_ok=True)
 
 
+_CLAUDE_EFFORTS = frozenset({'low', 'medium', 'high', 'max'})
+
+
 def run(candidate, prompt_file, *, mode='role', role='', schema_file='', trusted=True,
         timeout_prefix=(), event_sink=None):
     cfg = candidate.provider_cfg
@@ -57,9 +60,11 @@ def run(candidate, prompt_file, *, mode='role', role='', schema_file='', trusted
         raise ValueError('command driver requires trusted configuration')
     if cfg.api_key_file and not trusted:
         raise ValueError('api_key_file requires trusted configuration')
+    if cfg.api_key_env and models._is_scrubbed_env(cfg.api_key_env):
+        raise ValueError(f'forbidden api_key_env for provider {cfg.name}')
     env = models.build_provider_env(cfg)
     api_key_spec = cfg.api_key_env
-    if cfg.api_key_file and not api_key_spec:
+    if cfg.api_key_file and not (cfg.api_key_env and env.get(cfg.api_key_env)):
         key_path = Path(cfg.api_key_file).expanduser()
         try:
             key_val = key_path.read_text(encoding='utf-8').strip()
@@ -67,8 +72,13 @@ def run(candidate, prompt_file, *, mode='role', role='', schema_file='', trusted
             raise ValueError(f'unreadable api_key_file for provider {cfg.name}') from None
         if not key_val:
             raise ValueError(f'empty api_key_file for provider {cfg.name}')
-        env['SHIPYARD_PROVIDER_API_KEY'] = key_val
-        api_key_spec = '${SHIPYARD_PROVIDER_API_KEY}'
+        if cfg.api_key_env:
+            env[cfg.api_key_env] = key_val
+        elif cfg.driver == 'claude':
+            env['CLAUDE_CODE_OAUTH_TOKEN'] = key_val
+        else:
+            env['SHIPYARD_PROVIDER_API_KEY'] = key_val
+            api_key_spec = '${SHIPYARD_PROVIDER_API_KEY}'
     env.update(SHIPYARD_MODE=mode, SHIPYARD_ROLE=role, SHIPYARD_MODEL=candidate.model,
                SHIPYARD_REASONING=candidate.reasoning, SHIPYARD_PROMPT_FILE=prompt_file,
                SHIPYARD_SCHEMA_FILE=schema_file, SHIPYARD_READ_ONLY='1' if mode == 'role' else '0')
@@ -109,6 +119,9 @@ def run(candidate, prompt_file, *, mode='role', role='', schema_file='', trusted
             argv += cfg.extra_args + ['@' + prompt_file]
         elif cfg.driver == 'claude':
             argv = ['claude', '-p', '--output-format', 'stream-json', '--verbose', '--model', candidate.model]
+            effort = cfg.thinking_level_map.get(candidate.reasoning, candidate.reasoning) if candidate.reasoning else ''
+            if effort in _CLAUDE_EFFORTS:
+                argv += ['--effort', effort]
             argv += ['--allowedTools', 'Read,Grep,Glob,LS'] if mode == 'role' else ['--dangerously-skip-permissions']
             argv += cfg.extra_args
         elif cfg.driver == 'codex':

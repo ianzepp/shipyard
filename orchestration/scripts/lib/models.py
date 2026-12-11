@@ -1354,21 +1354,30 @@ _SCRUB = {
 }
 
 
+def _is_scrubbed_env(name: str) -> bool:
+    return name in _SCRUB or name.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
+
+
 def build_provider_env(
     provider_cfg: ProviderConfig,
     base_env: Mapping[str, str] | None = None,
     llm_env_raw: str | None = None,
 ) -> dict[str, str]:
     base = dict(os.environ if base_env is None else base_env)
-    sources = {**base, **parse_llm_env(base.get("SHIPYARD_LLM_ENV", "") if llm_env_raw is None else llm_env_raw)}
-    env = {k: v for k, v in base.items() if k not in _SCRUB and not k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))}
+    llm_env = parse_llm_env(base.get("SHIPYARD_LLM_ENV", "") if llm_env_raw is None else llm_env_raw)
+    sources = {**base, **llm_env}
+    env = {k: v for k, v in base.items() if not _is_scrubbed_env(k)}
     mappings = dict(provider_cfg.env_from)
-    for source in (provider_cfg.api_key_env, provider_cfg.base_url_env):
-        if source:
-            mappings[source] = source
+    if provider_cfg.api_key_env:
+        if not provider_cfg.api_key_file or sources.get(provider_cfg.api_key_env):
+            mappings[provider_cfg.api_key_env] = provider_cfg.api_key_env
+        elif provider_cfg.api_key_env in llm_env:
+            env.pop(provider_cfg.api_key_env, None)
+    if provider_cfg.base_url_env:
+        mappings[provider_cfg.base_url_env] = provider_cfg.base_url_env
     for target, source in mappings.items():
         if not sources.get(source):
             raise ValueError(f"missing provider environment variable {source}")
         env[target] = sources[source]
     env.update(provider_cfg.env)
-    return {k: v for k, v in env.items() if k not in _SCRUB and not k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))}
+    return {k: v for k, v in env.items() if not _is_scrubbed_env(k)}
