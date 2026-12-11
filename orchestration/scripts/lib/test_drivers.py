@@ -24,7 +24,7 @@ class DriversTest(unittest.TestCase):
 import json, os, sys
 from pathlib import Path
 p = os.environ.get('PI_CODING_AGENT_DIR')
-data = {'argv': sys.argv[1:], 'stdin': sys.stdin.read(), 'token': os.environ.get('GH_TOKEN'), 'mapped': os.environ.get('MAPPED'), 'api_key': os.environ.get('API_KEY'), 'claude_oauth': os.environ.get('CLAUDE_CODE_OAUTH_TOKEN'), 'anthropic_key': os.environ.get('ANTHROPIC_API_KEY'), 'dir': p, 'shipyard': {k:v for k,v in os.environ.items() if k.startswith('SHIPYARD_')}}
+data = {'argv': sys.argv[1:], 'stdin': sys.stdin.read(), 'token': os.environ.get('GH_TOKEN'), 'mapped': os.environ.get('MAPPED'), 'api_key': os.environ.get('API_KEY'), 'claude_oauth': os.environ.get('CLAUDE_CODE_OAUTH_TOKEN'), 'anthropic_key': os.environ.get('ANTHROPIC_API_KEY'), 'xai_key': os.environ.get('XAI_API_KEY'), 'dir': p, 'shipyard': {k:v for k,v in os.environ.items() if k.startswith('SHIPYARD_')}}
 if p:
  data['models'] = json.loads((Path(p)/'models.json').read_text())
  data['mode'] = (Path(p)/'models.json').stat().st_mode & 0o777
@@ -34,7 +34,7 @@ print(os.environ.get('STUB_OUTPUT', 'hello'))
 sys.exit(int(os.environ.get('STUB_RC', '0')))
 ''')
         self.stub.chmod(0o755)
-        for name in ('pi', 'claude', 'codex'):
+        for name in ('pi', 'claude', 'codex', 'grok'):
             (self.root / name).symlink_to(self.stub)
         self.env = patch.dict(os.environ, {'PATH': str(self.root) + os.pathsep + os.environ['PATH'], 'CAPTURE': str(self.capture), 'GH_TOKEN': 'secret', 'SHIPYARD_LLM_ENV': '{"KEY":"mapped-secret","API_KEY":"api-secret"}'}, clear=True)
         self.env.start()
@@ -99,6 +99,7 @@ sys.exit(int(os.environ.get('STUB_RC', '0')))
         events = {
             'claude': [{'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'name': 'Read', 'input': {'path': 'a'}}]}}, {'type': 'result', 'result': 'answer', 'usage': {'input_tokens': 3, 'output_tokens': 2}}],
             'codex': [{'type': 'item.completed', 'item': {'type': 'command_execution', 'command': 'ls'}}, {'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'answer'}}, {'type': 'turn.completed', 'usage': {'input_tokens': 3, 'output_tokens': 2}}],
+            'grok': [{'type': 'system', 'subtype': 'init'}, {'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': 'Let me inspect.'}]}}, {'type': 'tool_call', 'subtype': 'started', 'tool_call': {'readToolCall': {'args': {'path': 'a'}}}}, {'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': 'answer'}]}}, {'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'Let me inspect.answer', 'usage': {'inputTokens': 3, 'outputTokens': 2, 'cacheReadTokens': 1, 'reasoningTokens': 4}}],
             'command': [{'type': 'tool_execution_start', 'toolName': 'read', 'args': {}}, {'type': 'message_end', 'message': {'role': 'assistant', 'usage': {'input': 3, 'output': 2}}}, {'type': 'agent_end', 'messages': [{'role': 'assistant', 'content': [{'type': 'text', 'text': 'answer'}]}]}],
         }
         for driver, stream in events.items():
@@ -129,6 +130,14 @@ sys.exit(int(os.environ.get('STUB_RC', '0')))
                     self.assertEqual((provider, model), ('example', 'model'))
                 if driver == 'claude': self.assertIn('--allowedTools', data['argv'])
                 if driver == 'codex': self.assertIn('read-only', data['argv'])
+                if driver == 'grok':
+                    self.assertIn('--tools', data['argv'])
+                    self.assertIn('MCPTool(*)', data['argv'])
+                    self.assertIn('--no-subagents', data['argv'])
+                    self.assertIn('--disable-web-search', data['argv'])
+                    self.assertEqual(data['argv'][data['argv'].index('--reasoning-effort') + 1], 'high')
+                    self.assertEqual(usage['cache_read'], 1)
+                    self.assertEqual(usage['reasoning'], 4)
         with self.assertRaisesRegex(ValueError, 'trusted'):
             drivers.run(self.candidate('command', command=[str(self.stub)]), str(self.prompt), trusted=False)
 
@@ -230,6 +239,7 @@ sys.exit(int(os.environ.get('STUB_RC', '0')))
         streams = {
             'claude': {'type': 'result', 'is_error': True, 'result': 'quota error'},
             'codex': {'type': 'turn.failed', 'error': {'message': 'quota error'}},
+            'grok': {'type': 'result', 'is_error': True, 'result': 'quota error'},
         }
         for name, event in streams.items():
             with self.subTest(driver=name), patch.dict(os.environ, {'STUB_OUTPUT': json.dumps(event)}):
@@ -240,9 +250,62 @@ sys.exit(int(os.environ.get('STUB_RC', '0')))
                 self.assertEqual(model, 'model')
 
     def test_implementer_flags_and_plain_command(self):
-        for name, flag in [('claude', '--dangerously-skip-permissions'), ('codex', '--full-auto')]:
+        for name, flag in [('claude', '--dangerously-skip-permissions'), ('codex', '--full-auto'), ('grok', '--always-approve')]:
             drivers.run(self.candidate(name), str(self.prompt), mode='implement')
             self.assertIn(flag, json.loads(self.capture.read_text())['argv'])
+        # grok api_key_file populates XAI_API_KEY when api_key_env is omitted.
+        key_file = self.root / 'xai.key'
+        key_file.write_text('xai-secret-key\n')
+        ok_out = json.dumps({'type': 'result', 'is_error': False, 'result': 'ok', 'usage': {}})
+        with patch.dict(os.environ, {'STUB_OUTPUT': ok_out}):
+            res = drivers.run(self.candidate('grok', api_key_file=str(key_file)), str(self.prompt), mode='implement', trusted=True)
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(json.loads(self.capture.read_text())['xai_key'], 'xai-secret-key')
+
+    def test_grok_function_tool_errors_init_only_and_thinking_map(self):
+        stream = '\n'.join([
+            json.dumps({'type': 'system', 'subtype': 'init'}),
+            json.dumps({'type': 'tool_call', 'subtype': 'started', 'tool_call': {'function': {'name': 'search_replace', 'arguments': '{"path":"src/a.rs"}'}}}),
+            json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': 'part1 '}, {'type': 'text', 'text': 'part2'}]}}),
+            json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': '   \n'}]}}),
+            json.dumps({'type': 'result', 'is_error': False, 'result': 'concat', 'usage': {'input_tokens': None, 'inputTokens': 9, 'outputTokens': 4}}),
+        ])
+        seen = []
+        c = self.candidate('grok', thinking_level_map={'high': 'deep'})
+        with patch.dict(os.environ, {'STUB_OUTPUT': stream}):
+            drivers.run(c, str(self.prompt), mode='role', event_sink=seen.append)
+        argv = json.loads(self.capture.read_text())['argv']
+        self.assertEqual(argv[argv.index('--reasoning-effort') + 1], 'deep')
+        tool_events = [json.loads(x) for x in seen if '"tool_execution_start"' in x]
+        self.assertEqual(tool_events[0]['toolName'], 'edit')
+        self.assertEqual(tool_events[0]['args'], {'path': 'src/a.rs'})
+        reply, usage, _, _, err = drivers.parse_pi_json_stream(''.join(seen))
+        self.assertEqual(reply, 'part1 part2')
+        self.assertEqual((usage['input'], usage['output']), (9, 4))
+        self.assertFalse(err)
+
+        # thinking_level_map mapping to None suppresses --reasoning-effort.
+        c_sup = self.candidate('grok', thinking_level_map={'high': None})
+        with patch.dict(os.environ, {'STUB_OUTPUT': json.dumps({'type': 'result', 'is_error': False, 'result': 'ok', 'usage': {}})}):
+            drivers.run(c_sup, str(self.prompt), mode='role')
+        self.assertNotIn('--reasoning-effort', json.loads(self.capture.read_text())['argv'])
+
+        # is_error with errors list surfaces errors without falling back to stale assistant text.
+        err_stream = '\n'.join([
+            json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': 'prior text'}]}}),
+            json.dumps({'type': 'result', 'is_error': True, 'errors': ['schema retry limit'], 'usage': {}}),
+        ])
+        with patch.dict(os.environ, {'STUB_OUTPUT': err_stream}):
+            res_err = drivers.run(self.candidate('grok'), str(self.prompt), mode='role')
+        _, _, _, _, err_msg = drivers.parse_pi_json_stream(res_err.stdout)
+        self.assertIn('schema retry limit', err_msg)
+
+        # system:init followed by plain stdout noise on non-zero exit does not emit bogus agent_end.
+        crash_stream = json.dumps({'type': 'system', 'subtype': 'init'}) + '\nstray stdout noise'
+        with patch.dict(os.environ, {'STUB_OUTPUT': crash_stream, 'STUB_RC': '1'}):
+            res_crash = drivers.run(self.candidate('grok'), str(self.prompt), mode='role')
+        self.assertEqual(res_crash.returncode, 1)
+        self.assertEqual(res_crash.stdout, '')
         result = drivers.run(self.candidate('command', command=[str(self.stub)]), str(self.prompt), mode='implement')
         self.assertIn('hello', result.stdout)
 

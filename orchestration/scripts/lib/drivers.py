@@ -49,6 +49,31 @@ def load_config(trusted_ref=None):
 
 
 _CLAUDE_EFFORTS = frozenset({'low', 'medium', 'high', 'max'})
+_GROK_EFFORTS = frozenset({'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'})
+_GROK_TOOL_NAMES = {
+    'readToolCall': 'read',
+    'shellToolCall': 'bash',
+    'read_file': 'read',
+    'hashline_read': 'read',
+    'Read': 'read',
+    'search_replace': 'edit',
+    'hashline_edit': 'edit',
+    'StrReplace': 'edit',
+    'EditNotebook': 'edit',
+    'write': 'write',
+    'Write': 'write',
+    'run_terminal_cmd': 'bash',
+    'run_terminal_command': 'bash',
+    'Shell': 'bash',
+    'grep': 'grep',
+    'hashline_grep': 'grep',
+    'Grep': 'grep',
+    'list_dir': 'ls',
+    'LS': 'ls',
+    'glob': 'find',
+    'Glob': 'find',
+}
+_GROK_STREAM_EVENTS = frozenset({'system', 'user', 'thinking', 'retry', 'assistant', 'tool_call', 'result', 'error'})
 
 
 def run(candidate, prompt_file, *, mode='role', role='', schema_file='', trusted=True,
@@ -76,6 +101,8 @@ def run(candidate, prompt_file, *, mode='role', role='', schema_file='', trusted
             env[cfg.api_key_env] = key_val
         elif cfg.driver == 'claude':
             env['CLAUDE_CODE_OAUTH_TOKEN'] = key_val
+        elif cfg.driver == 'grok':
+            env['XAI_API_KEY'] = key_val
         else:
             env['SHIPYARD_PROVIDER_API_KEY'] = key_val
             api_key_spec = '${SHIPYARD_PROVIDER_API_KEY}'
@@ -126,6 +153,21 @@ def run(candidate, prompt_file, *, mode='role', role='', schema_file='', trusted
             argv += cfg.extra_args
         elif cfg.driver == 'codex':
             argv = ['codex', 'exec', '--json'] + (['--sandbox', 'read-only'] if mode == 'role' else ['--full-auto']) + ['--model', candidate.model] + cfg.extra_args
+        elif cfg.driver == 'grok':
+            argv = ['grok', '-p', '--output-format', 'stream-json', '--no-memory', '--model', candidate.model]
+            if candidate.reasoning:
+                if candidate.reasoning in cfg.thinking_level_map:
+                    effort = cfg.thinking_level_map[candidate.reasoning] or ''
+                    if effort:
+                        argv += ['--reasoning-effort', effort]
+                elif candidate.reasoning in _GROK_EFFORTS:
+                    argv += ['--reasoning-effort', candidate.reasoning]
+            if mode == 'role':
+                argv += ['--tools', 'read_file,grep,list_dir,glob', '--deny', 'MCPTool(*)',
+                         '--no-subagents', '--disable-web-search']
+            else:
+                argv += ['--always-approve']
+            argv += cfg.extra_args
         else:
             argv = cfg.command + cfg.extra_args
         with tempfile.TemporaryFile(mode='w+', encoding='utf-8') as errors, tempfile.TemporaryFile(mode='w+', encoding='utf-8') as inp:
@@ -220,13 +262,73 @@ class Normalizer:
                 out.append(self._end())
             elif kind in ('turn.failed', 'error'):
                 out += self._usage({}, None, str(event.get('error') or event.get('message') or 'provider error'))
+        elif self.driver == 'grok':
+            if kind in _GROK_STREAM_EVENTS:
+                self.seen = True
+            if kind == 'assistant':
+                msg = event.get('message') or {}
+                texts = []
+                for part in msg.get('content') or []:
+                    if not isinstance(part, dict):
+                        continue
+                    if part.get('type') == 'text' and isinstance(part.get('text'), str):
+                        texts.append(part['text'])
+                    elif part.get('type') == 'tool_use':
+                        out.append({'type': 'tool_execution_start', 'toolName': part.get('name'), 'args': part.get('input')})
+                joined = ''.join(texts)
+                if joined.strip():
+                    self.text = joined
+            elif kind == 'tool_call' and event.get('subtype') == 'started':
+                tc = event.get('tool_call') or {}
+                if isinstance(tc, dict):
+                    for key, payload in tc.items():
+                        if not isinstance(payload, dict):
+                            continue
+                        if key == 'function':
+                            raw_name = str(payload.get('name') or 'function')
+                            name = _GROK_TOOL_NAMES.get(raw_name, raw_name)
+                            raw_args = payload.get('arguments')
+                            if isinstance(raw_args, str):
+                                try:
+                                    parsed = json.loads(raw_args)
+                                except ValueError:
+                                    parsed = {}
+                                args = parsed if isinstance(parsed, dict) else {}
+                            elif isinstance(raw_args, dict):
+                                args = raw_args
+                            else:
+                                args = {}
+                        else:
+                            name = _GROK_TOOL_NAMES.get(key, key.removesuffix('ToolCall'))
+                            raw_args = payload.get('args')
+                            args = raw_args if isinstance(raw_args, dict) else {}
+                        out.append({'type': 'tool_execution_start', 'toolName': name, 'args': args})
+            elif kind == 'result':
+                usage = event.get('usage') or {}
+                is_error = bool(event.get('is_error'))
+                if is_error:
+                    errs = event.get('errors')
+                    err_list = '; '.join(str(x) for x in errs if x) if isinstance(errs, list) else ''
+                    err = event.get('result') or event.get('error') or err_list or self.text or 'provider error'
+                    out += self._usage(usage, event.get('total_cost_usd'), err)
+                else:
+                    if not self.text.strip():
+                        self.text = event.get('result') or ''
+                    out += self._usage(usage, event.get('total_cost_usd'), None)
+                    out.append(self._end())
+            elif kind == 'error':
+                err = event.get('error') or event.get('message') or 'provider error'
+                out += self._usage({}, None, err)
         return [self.emit(e) for e in out]
 
     def _usage(self, u, cost, error):
-        inp = u.get('input_tokens', 0) or 0
-        output = u.get('output_tokens', 0) or 0
-        usage = {'input': inp, 'output': output, 'cacheRead': u.get('cache_read_input_tokens', u.get('cached_input_tokens', 0)),
-                 'cacheWrite': u.get('cache_creation_input_tokens', 0), 'totalTokens': inp + output, 'cost': {'total': cost or 0}}
+        inp = u.get('input_tokens') or u.get('inputTokens') or 0
+        output = u.get('output_tokens') or u.get('outputTokens') or 0
+        cache_read = u.get('cache_read_input_tokens') or u.get('cached_input_tokens') or u.get('cacheReadTokens') or 0
+        cache_write = u.get('cache_creation_input_tokens') or u.get('cacheWriteTokens') or 0
+        reasoning = u.get('reasoning_tokens') or u.get('reasoningTokens') or 0
+        usage = {'input': inp, 'output': output, 'cacheRead': cache_read, 'cacheWrite': cache_write,
+                 'reasoning': reasoning, 'totalTokens': inp + output, 'cost': {'total': cost or 0}}
         msg = {'role': 'assistant', 'provider': self.candidate.provider, 'model': self.candidate.model, 'usage': usage}
         if error: msg.update(stopReason='error', errorMessage=str(error))
         return [{'type': 'message_end', 'message': msg}]

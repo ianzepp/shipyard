@@ -54,7 +54,7 @@ class ProviderConfig:
     def __post_init__(self):
         if not isinstance(self.name, str) or not self.name:
             raise ValueError("provider name must be a nonempty string")
-        if self.driver not in ("pi", "claude", "codex", "command"):
+        if self.driver not in ("pi", "claude", "codex", "grok", "command"):
             raise ValueError(f"invalid driver for provider {self.name}")
         if not isinstance(self.enabled, bool):
             raise ValueError(f"provider {self.name}: enabled must be a boolean")
