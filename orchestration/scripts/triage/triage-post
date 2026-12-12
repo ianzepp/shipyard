@@ -24,7 +24,11 @@ import signal
 import subprocess
 import sys
 import time
+from pathlib import Path
 from urllib.parse import quote
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+from output_schema import validate_schema
 
 VERDICTS = ("ready", "plan", "judge", "cto", "close-completed", "close-not-planned", "language", "park")
 # The Build faber lane's lean binary on this studio (built from main every 30 min, alternating studios;
@@ -300,33 +304,29 @@ def derive(a, unproven_cases, sha_on_main, ruled=False, has_failed_pr=False, fai
 
 def record(path):
     raw = json.load(open(path))
-    a = raw.get("structured_output")
+    a = raw.get("structured_output") if isinstance(raw, dict) else None
+    # Older saved records predate these fields and allowed null replacements.
+    # Newly generated replies already passed the strict schema in pi-json.
+    if isinstance(a, dict):
+        a.setdefault("cto_close", "none")
+        a.setdefault("failed_pr_route", "none")
+        a.setdefault("agent_tier", "t2")
+        a.setdefault("p0", False)
+        a.setdefault("priority", "p0" if a["p0"] is True else "p2")
+        if a.get("illegal_done_when") is None:
+            a["illegal_done_when"] = []
+        if isinstance(a["illegal_done_when"], list):
+            for item in a["illegal_done_when"]:
+                if isinstance(item, dict) and item.get("replacement") is None:
+                    item["replacement"] = ""
+    schema = json.loads(Path(__file__).with_name("schema.json").read_text())
+    try:
+        validate_schema(a, schema)
+    except ValueError as exc:
+        sys.exit(f"the triage gave no valid answer ({exc})")
+    illegal_raw = a["illegal_done_when"]
+    agent_tier = a["agent_tier"]
     keys = ("asks", "done_evidence", "premise_note", "operator_question", "tree_check", "cross_check")
-    illegal_raw = (a.get("illegal_done_when") if isinstance(a, dict) else None)
-    if illegal_raw is None:
-        illegal_raw = []
-    illegal_ok = (
-        isinstance(illegal_raw, list)
-        and all(
-            isinstance(x, dict)
-            and isinstance(x.get("line"), str)
-            and isinstance(x.get("reason"), str)
-            and (x.get("replacement") is None or isinstance(x.get("replacement"), str))
-            for x in illegal_raw
-        )
-    )
-    agent_tier = str(a.get("agent_tier") or "t2").strip().lower() if isinstance(a, dict) else ""
-    ok = (isinstance(a, dict) and a.get("cto_close", "none") in ("none", "completed", "not_planned")
-          and a.get("failed_pr_route", "none") in ("none", "judge", "cto", "plan", "ready", "park")
-          and a.get("done_on_main") in ("yes", "partly", "no")
-          and a.get("size") in ("s", "m", "l", "xl")
-          and agent_tier in ("t1", "t2", "t3")
-          and all(isinstance(a.get(k), str) for k in keys)
-          and all(isinstance(a.get(k), bool) for k in ("premise_valid", "language_change", "ask_clear", "how_clear", "one_job"))
-          and isinstance(a.get("prerequisites"), list) and all(isinstance(x, int) for x in a["prerequisites"])
-          and illegal_ok)
-    if not ok:
-        sys.exit("the triage gave no valid answer")
     for k in keys + ("scope_note", "refs"):
         if isinstance(a.get(k), str) and len(a[k]) > FIELD_MAX:
             a[k] = a[k][:FIELD_MAX] + " [...]"
