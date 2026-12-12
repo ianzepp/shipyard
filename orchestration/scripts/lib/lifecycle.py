@@ -10,6 +10,12 @@ HOLDS = PROTECTED | {
 }
 
 
+def followup_pr(body):
+    """Return the source PR from the review marker appended after the finding."""
+    matches = re.findall(r"<!--\s*pr-followup\s+pr:([0-9]{1,18})\b", body or "")
+    return int(matches[-1]) if matches else None
+
+
 def names(item):
     return {label['name'] for label in item.get('labels') or []}
 

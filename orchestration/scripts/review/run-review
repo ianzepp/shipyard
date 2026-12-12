@@ -445,7 +445,7 @@ Classify findings strictly into three severities (omit minor nits, style opinion
     - always set \`path\` and \`line\` for localized issues and name the symbol/function/block in \`detail\`;
     - state the concrete failure or broken invariant in one sentence, then the exact fix (and the expected test assertion if a test is missing);
     - when the fix is localized, include a short \`snippet\` (1–8 lines of raw replacement code, no outer markdown fences); skip large multi-hunk diffs and instead list exact \`file:line\` call sites in \`detail\`.
-- **\`follow-up\`** (does **not** hold the merge — automatically filed as a new unlabeled issue referencing this PR):
+- **\`follow-up\`** (does **not** hold the merge — automatically filed with \`status:triage\` and evaluated after this PR closes):
   - strictly for concrete deferred bugs or real missing secondary-target/edge-case test coverage worth its own dedicated issue, **not** critical enough to block landing this PR. Never use \`follow-up\` for minor nits, style preferences, or small simplification ideas.
 - **\`suggestion\`** (non-binding — does **not** hold the merge and does **not** file an issue; max 3 per review):
   - use ONLY when the diff introduces genuinely **excessive complexity or overly defensive code** where a noticeably simpler implementation would keep the codebase healthier long-term: e.g., redundant defensive checks/fallbacks for impossible or already-guaranteed states, single-use wrapper layers or indirection that obscure control flow, duplicated branches that collapse cleanly, or verbose boilerplate with a direct stdlib/existing-helper alternative.

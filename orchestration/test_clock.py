@@ -907,6 +907,25 @@ class StageRecoveryTests(unittest.TestCase):
             clock.recover_stages('o/r', False, {'repo': {'skip_labels': ['custom:hold']}})
         self.assertFalse(any(m == 'POST' for _, m, _ in self.calls))
 
+    def test_review_followup_recovers_after_source_pr_closes(self):
+        self.issues = {1: dict(self.issues[1], body='<!-- pr-followup pr:22 key:abcd123456 -->')}
+        self.runs = [self.run_record(1, 'success', 3900)]
+        source = {'number': 22, 'state': 'open'}
+        original = self.api
+
+        def api(endpoint, *args, **kw):
+            if endpoint == 'repos/o/r/pulls/22':
+                return source
+            return original(endpoint, *args, **kw)
+
+        with patch.object(self, 'api', side_effect=api):
+            self.assertEqual(self.recover(), [])
+            source.update(state='closed', closed_at=timestamp(1800))
+            self.assertEqual(self.recover(), ['1'])
+            self.calls.clear()
+            self.runs.append(self.run_record(1, 'success', 1200))
+            self.assertEqual(self.recover(), [])
+
     def test_open_pr_body_and_connected_event(self):
         self.prs = [{'number': 22, 'body': 'Fixes #1', 'head': {}},
                     {'number': 23, 'body': '', 'head': {}}]

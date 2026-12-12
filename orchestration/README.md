@@ -30,7 +30,7 @@ permission errors. Treat these tokens as secrets. The redirect supports the
 | `shipyard-status-stuck.yml` | `pull_request: [labeled]` (`status:stuck`) / dispatch | Guarded, read-only model diagnosis and one-shot managed PR recovery |
 | `shipyard-status-claimed.yml` | `issues: [labeled]` (`status:claimed`) | Event-driven round-1 implementation on an agent lane |
 | `shipyard-agent.yml` | `workflow_dispatch` | Follow-up implement / fix / merge / part rounds |
-| `shipyard-pr-review.yml` | `pull_request` | Read-only LLM PR review (`blocking` vs `follow-up`) |
+| `shipyard-pr-review.yml` | `pull_request` | Blocking findings hold the PR. Follow-ups create issues labeled `status:triage`. Suggestions stay on the PR. |
 | `shipyard-needs-cso.yml` | `issues: [labeled]` (`needs:cso`) | Security ruling and automated routing |
 | `shipyard-needs-cto.yml` | `issues: [labeled]` (`needs:cto`) | Binding technical ruling + automated routing |
 | `shipyard-needs-judge.yml` | `issues: [labeled]` (`needs:judge`) | Binding review-dispute adjudication on failed PRs |
@@ -41,6 +41,10 @@ permission errors. Treat these tokens as secrets. The redirect supports the
 | `shipyard-needs-ceo.yml` | `issues: [labeled]` (`needs:ceo`) | Repo-wide pipeline health & backlog orchestration pass |
 | `shipyard-pr-audit.yml` | `workflow_dispatch` | Holistic post-merge PR audit against live `main` |
 | `shipyard-pr-reconcile.yml` | `workflow_call` (via `pr-reconcile.yml` caller) | Event-driven reconcile of open managed PRs: squash-merge passing PRs, retry failing checks, bounce at round limits |
+
+### PR review follow-ups
+
+Review follow-ups keep `status:triage` while their source PR is open. After merge or closure, the hub reconciler or standalone Shipyard clock recovers the queued issue on its normal stage recovery sweep. For installations without a recovery sweep, dispatch `status-triage.yml` with the issue number after closure. Review follow-ups do not receive `status:auto` or `status:pick` at creation.
 
 ### Read-only research
 

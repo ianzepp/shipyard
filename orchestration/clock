@@ -294,7 +294,7 @@ def recover_stages(repo, dry, cfg):
         return permissions[login]
 
     def snapshot(issue):
-        keys = ('state', 'labels', 'assignees', 'assignee', 'updated_at', 'user',
+        keys = ('state', 'labels', 'assignees', 'assignee', 'updated_at', 'user', 'body',
                 'author_association', 'sub_issues_summary')
         return (json.dumps({key: issue.get(key) for key in keys}, sort_keys=True),
                 'pull_request' in issue)
@@ -362,7 +362,16 @@ def recover_stages(repo, dry, cfg):
                         or ((head.get('repo') or {}).get('full_name', '').lower() == repo.lower()
                             and match and int(match.group(1)) == number)):
                     return None
-        return dt.datetime.fromisoformat(event['created_at'].replace('Z', '+00:00')), snapshot(issue)
+        applied = dt.datetime.fromisoformat(event['created_at'].replace('Z', '+00:00'))
+        source_pr = lifecycle.followup_pr(issue.get('body')) if label == 'status:triage' else None
+        if source_pr is not None:
+            pr = api(f'{base}/pulls/{source_pr}')
+            if not pr or pr.get('state') != 'closed' or not pr.get('closed_at'):
+                return None
+            # The label event may have completed successfully by deferring. Only
+            # runs started after closure could have evaluated the landed change.
+            applied = max(applied, dt.datetime.fromisoformat(pr['closed_at'].replace('Z', '+00:00')))
+        return applied, snapshot(issue)
 
     remaining = 6
     for label, wf, prefix, skip_pr in STAGES:

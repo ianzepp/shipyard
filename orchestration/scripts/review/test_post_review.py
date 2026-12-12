@@ -187,14 +187,35 @@ class PostReviewTests(unittest.TestCase):
         with mock.patch.object(post.subprocess, "run", return_value=result(stdout="")):
             rc, verdict, calls = self.run_review(
                 {"summary": "Good.", "findings": findings},
-                [result(stdout='{"number": 99}'), result()],
+                [result(stdout='{"number": 99}'), result()], env={"APP_TOKEN": "mock-app"},
             )
         self.assertEqual((rc, verdict), (0, "clear"))
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[0].args[0], "repos/owner/repo/issues")
         self.assertIn("follow-up: Edge case", calls[0].args[1]["title"])
+        self.assertEqual(calls[0].args[1]["labels"], ["status:triage"])
+        self.assertEqual(calls[0].kwargs["token"], "mock-app")
+        self.assertIn("<!-- pr-followup pr:42 key:", calls[0].args[1]["body"])
         self.assertEqual(calls[1].args[0], "repos/owner/repo/pulls/42/reviews")
         self.assertIn("Drop helper", calls[1].args[1]["body"])
+
+    def test_mixed_review_queues_each_distinct_followup_once(self):
+        followup = {"severity": "follow-up", "title": "Edge", "detail": "Check empty input."}
+        findings = [followup, followup, dict(followup, title="Second"),
+                    {"severity": "blocking", "title": "Bug", "detail": "Fix crash."}]
+        data = {"summary": "Fix crash.", "findings": findings}
+        with mock.patch.object(post.subprocess, "run", return_value=result(stdout="")):
+            rc, verdict, calls = self.run_review(data, [result(stdout="{}"), result(stdout="{}"), result()])
+        self.assertEqual((rc, verdict), (0, "blocking"))
+        self.assertEqual(len(calls), 3)
+        for call in calls[:2]:
+            self.assertEqual(call.args[0], "repos/owner/repo/issues")
+            self.assertEqual(call.args[1]["labels"], ["status:triage"])
+        existing = "\n".join(call.args[1]["body"] for call in calls[:2])
+        with mock.patch.object(post.subprocess, "run", return_value=result(stdout=existing)):
+            rc, verdict, repeated = self.run_review(data, [result()])
+        self.assertEqual((rc, verdict), (0, "blocking"))
+        self.assertEqual([c.args[0] for c in repeated], ["repos/owner/repo/pulls/42/reviews"])
 
     def test_review_history_trust_dedup_last_sha_and_api_error(self):
         sha1 = "a" * 40
