@@ -71,6 +71,8 @@ label nor marker as a way to silently retry without human investigation.
 
 ## Shared execution policy
 
+See [installation sessions](fleet/README.md) for opt-in centralized allocation and model routing for Pi implementation jobs.
+
 Fleet adapters and standalone Actions import policy from `orchestration/scripts/lib`.
 Use one writer for each repository and responsibility. During a migration, keep
 the current writer until the replacement can produce the same decisions in a

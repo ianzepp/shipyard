@@ -89,6 +89,8 @@ def run(candidate, prompt_file, *, mode='role', role='', schema_file='', trusted
         raise ValueError(f'forbidden api_key_env for provider {cfg.name}')
     env = models.build_provider_env(cfg)
     api_key_spec = cfg.api_key_env
+    if candidate.route == "shipyard" and cfg.api_key_env == "SHIPYARD_SESSION_TOKEN":
+        api_key_spec = "${SHIPYARD_SESSION_TOKEN}"
     if cfg.api_key_file and not (cfg.api_key_env and env.get(cfg.api_key_env)):
         key_path = Path(cfg.api_key_file).expanduser()
         try:

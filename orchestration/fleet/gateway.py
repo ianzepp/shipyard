@@ -1,0 +1,101 @@
+"""Loopback-only inference endpoint. Management operations stay local."""
+import http.client
+import json
+import os
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import time
+from urllib.parse import urlsplit
+
+from .protocol import upstream, chunks
+
+
+def connect(candidate, suffix, payload, timeout):
+    cfg = candidate.provider_cfg
+    url = urlsplit(cfg.base_url or os.environ[cfg.base_url_env])
+    cls = {"https": http.client.HTTPSConnection, "http": http.client.HTTPConnection}[url.scheme]
+    headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
+    if cfg.api_key_env or cfg.api_key_file:
+        key = os.environ.get(cfg.api_key_env or "")
+        if not key and cfg.api_key_file:
+            key = Path(cfg.api_key_file).expanduser().read_text().strip()
+        if not key:
+            raise ValueError("missing upstream credential")
+        headers["Authorization"] = "Bearer " + key
+    conn = cls(url.hostname, url.port, timeout=timeout)
+    try:
+        conn.request("POST", url.path.rstrip("/") + suffix, json.dumps(payload).encode(), headers)
+        return conn.getresponse()
+    except Exception:
+        conn.close()
+        raise
+
+
+class Handler(BaseHTTPRequestHandler):
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(30)
+
+    def log_message(self, *args):
+        pass  # Only the registry records request metadata.
+
+    def do_POST(self):
+        if self.path != "/v1/chat/completions":
+            return self.send_error(404)
+        auth = self.headers.get("Authorization", "")
+        if not auth.startswith("Bearer "):
+            return self.send_error(401)
+        registry = self.server.registry
+        try:
+            attempt, candidate, expires = registry.begin(auth[7:])
+        except (PermissionError, ValueError, OSError, KeyError):
+            return self.send_error(403)
+        outcome, usage = "invalid", {}
+        streaming = False
+        try:
+            length = int(self.headers["Content-Length"] or 0)
+            if not 0 < length <= 16 * 1024 * 1024:
+                return self.send_error(413)
+            body = json.loads(self.rfile.read(length))
+            suffix, request = upstream(body, candidate)
+            outcome = "upstream_error"
+            remaining = expires - time.time()
+            if remaining <= 0:
+                return self.send_error(403)
+            with connect(candidate, suffix, request, min(remaining, 300)) as response:
+                if response.status != 200:
+                    outcome = f"http_{response.status}"
+                    registry.finish(attempt, outcome, usage, candidate.provider_cfg.hold_min)
+                    attempt = None
+                    return self.send_error(429 if response.status == 429 else 502)
+                if response.headers.get_content_type() != "text/event-stream":
+                    return self.send_error(502)
+                streaming = True
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                for chunk in chunks(response, suffix == "/responses", usage):
+                    if time.time() >= expires:
+                        raise TimeoutError
+                    self.emit(chunk)
+                registry.finish(attempt, "completed", usage)
+                attempt = None
+                self.wfile.write(b"data: [DONE]\n\n")
+        except (OSError, http.client.HTTPException, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+            if streaming:
+                self.emit({"error": {"message": "gateway stream failed"}})
+            else:
+                self.send_error(400 if outcome == "invalid" else 502)
+        finally:
+            if attempt is not None:
+                registry.finish(attempt, outcome, usage)
+
+    def emit(self, data):
+        self.wfile.write(b"data: " + json.dumps(data).encode() + b"\n\n")
+
+
+def server(registry, port):
+    service = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    service.registry = registry
+    return service

@@ -28,6 +28,7 @@ import lifecycle
 import gh_tokens
 import discovery
 import models
+import runner_session
 
 GATE_LABEL, GATE_RULED_LABEL = shipyard_config.gate_labels()
 GATE_LABEL = GATE_LABEL or "language"
@@ -37,11 +38,11 @@ REPO = os.environ["REPO"]
 ISSUE = int(os.environ["ISSUE"])
 ACTOR = os.environ.get("ACTOR", "")
 EVENT_NAME = os.environ.get("EVENT_NAME", "issues")
-RUN_ID = os.environ.get("RUN_ID", "0")
+RUN_ID = os.getenv("RUN_ID") or os.getenv("GITHUB_RUN_ID", "0")
 RUN_URL = os.environ.get("RUN_URL", "")
 ORG_TOOLS = Path(os.environ.get("ORG_TOOLS") or Path(__file__).resolve().parents[1])
 AGENT_SCRIPT = Path(os.environ.get("AGENT_SCRIPT") or (ORG_TOOLS / "agent" / "run-agent"))
-MODELS_TOML = shipyard_config.resolve_models_toml()
+MODELS_TOML = None if runner_session.enabled() else shipyard_config.resolve_models_toml()
 LABEL = "status:claimed"
 TRUSTED_ASSOC = {"OWNER", "MEMBER", "COLLABORATOR"}
 TRUSTED_BOTS = shipyard_config.trusted_bots()
@@ -182,6 +183,8 @@ def has_open_pr() -> bool:
 
 def _load_models_view() -> tuple[dict, dict]:
     """Load raw models.toml and its legacy-compatible `{providers, models, roles, flows}` view."""
+    if MODELS_TOML is None:
+        return {}, {"flows": {"status_reject": runner_session.read_grant().get("status_reject", False)}}
     raw = tomllib.loads(MODELS_TOML.read_text()) if MODELS_TOML.exists() else {}
     view = models.materialize_legacy_view(raw, include_disabled=True) if raw else {}
     return raw, view
@@ -225,6 +228,8 @@ def active_runs_in_repo() -> tuple[set[int], dict[str, int], dict[tuple[str, str
             m_num = re.search(r"#(\d+)", title)
             if m_num and path.endswith("/agent.yml"):
                 agent_yml_issues.add(int(m_num.group(1)))
+            if runner_session.enabled():
+                continue
             m_ag = re.search(r"agent:([a-z0-9.:_/-]+)", title)
             if not m_ag:
                 continue
@@ -404,37 +409,40 @@ def main() -> int:
         delete_label(LABEL)
         return 1
 
-    cfg_tiers = models.configured_tiers(cfg)
-    tiers = cfg_tiers or list(DEFAULT_TIERS)
-    concrete = explicit_concrete_agent(cfg, existing, tiers)
-    explicit_tier = next((t for t in tiers if f"agent:{t}" in existing), None)
-    # Prefer explicit tier label over concrete_tier so multi-tier shared fallback models
-    # (e.g. glm-5.4 in both t0 and t1) stay in the issue's actual tier for flow checks.
-    tier = explicit_tier or (concrete_tier(cfg, concrete) if concrete else None) or issue_tier(existing, tiers)
-    is_heavy = bool(
-        existing
-        & {"release-blocker", "priority:p0", "priority:p1", "remediate:p0", "remediate:p1", "rsi", "split", GATE_RULED_LABEL, "agent:t0", "agent:t1"}
-    )
-    r1_role = models.implement_round_role(raw_cfg, tier if cfg_tiers else None, round_num=1, mode="implement", heavy=is_heavy)
-    if (cfg_tiers or not r1_role) and not flows.get(tier, True):
-        print(f"{tier} flow is paused in models.toml; releasing status:claimed")
-        delete_label(LABEL)
-        return 0
-    # Honor an explicit concrete model label; otherwise use a configured round-1 role (e.g.
-    # round:1 / round:1:heavy) when present, falling back to tier selection.
-    if concrete:
-        agent_arg = concrete
-    elif r1_role:
-        agent_arg = select_role_agent_arg(cfg, r1_role, prov_busy)
+    if runner_session.enabled():
+        agent_arg = slot_desc = "shipyard/default"
     else:
-        agent_arg = explicit_tier if explicit_tier else select_agent_arg(cfg, tier, prov_busy, tm_busy)
+        cfg_tiers = models.configured_tiers(cfg)
+        tiers = cfg_tiers or list(DEFAULT_TIERS)
+        concrete = explicit_concrete_agent(cfg, existing, tiers)
+        explicit_tier = next((t for t in tiers if f"agent:{t}" in existing), None)
+        # Prefer explicit tier label over concrete_tier so multi-tier shared fallback models
+        # (e.g. glm-5.4 in both t0 and t1) stay in the issue's actual tier for flow checks.
+        tier = explicit_tier or (concrete_tier(cfg, concrete) if concrete else None) or issue_tier(existing, tiers)
+        is_heavy = bool(
+            existing
+            & {"release-blocker", "priority:p0", "priority:p1", "remediate:p0", "remediate:p1", "rsi", "split", GATE_RULED_LABEL, "agent:t0", "agent:t1"}
+        )
+        r1_role = models.implement_round_role(raw_cfg, tier if cfg_tiers else None, round_num=1, mode="implement", heavy=is_heavy)
+        if (cfg_tiers or not r1_role) and not flows.get(tier, True):
+            print(f"{tier} flow is paused in models.toml; releasing status:claimed")
+            delete_label(LABEL)
+            return 0
+        # Honor an explicit concrete model label; otherwise use a configured round-1 role (e.g.
+        # round:1 / round:1:heavy) when present, falling back to tier selection.
+        if concrete:
+            agent_arg = concrete
+        elif r1_role:
+            agent_arg = select_role_agent_arg(cfg, r1_role, prov_busy)
+        else:
+            agent_arg = explicit_tier if explicit_tier else select_agent_arg(cfg, tier, prov_busy, tm_busy)
+        slot_desc = r1_role if (not cfg_tiers and r1_role) else tier
     current = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
     if (not lifecycle.stage_open(current, "status:pick") or lifecycle.names(current) != existing
             or current.get("body") != iss.get("body")
             or current.get("issue_dependencies_summary") != iss.get("issue_dependencies_summary")):
         print("issue changed while preparing claim; deferring to recovery")
         return 0
-    slot_desc = r1_role if (not cfg_tiers and r1_role) else tier
     print(f"status-claimed: starting round 1 for {REPO}#{ISSUE} (tier={slot_desc}, agent={agent_arg}, script={AGENT_SCRIPT})")
 
     # Copy run-agent aside before execution so branch checkouts inside run-agent never mutate it.
@@ -446,6 +454,8 @@ def main() -> int:
     gh_token = os.environ["GH_TOKEN"]
     auth = base64.b64encode(f"x-access-token:{gh_token}".encode()).decode()
     env = dict(os.environ)
+    if runner_session.enabled():
+        env.pop("SHIPYARD_LLM_ENV", None)
     env.pop("GH_READ_TOKEN", None)
     env.pop("APP_TOKEN", None)
     env.update({

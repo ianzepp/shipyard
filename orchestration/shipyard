@@ -98,6 +98,13 @@ class SameOriginRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def main(argv):
+    if argv and argv[0] in ("fleet", "receive"):
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "scripts", "lib"))
+        if argv[0] == "receive":
+            from fleet.dispatch import receive
+            return receive(argv[1:])
+        from fleet.cli import main as fleet_main
+        return fleet_main(argv[1:])
     if not argv or argv[0] != "api":
         print("usage: shipyard api [flags] <endpoint>", file=sys.stderr)
         return 2
