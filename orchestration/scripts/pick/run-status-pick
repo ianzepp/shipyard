@@ -136,7 +136,8 @@ def active_prs(prefixes):
 def active_claimed(issues_with_pr):
     count = 0
     for issue in pages(f"repos/{REPO}/issues?state=open&labels={quote(CLAIMED, safe='')}&per_page=100"):
-        if "status:ignore" not in labels(issue) and "pull_request" not in issue and issue.get("number") not in issues_with_pr:
+        # Human takeovers remain read-only, including any stale claim label.
+        if not lifecycle.protected(issue) and "pull_request" not in issue and issue.get("number") not in issues_with_pr:
             count += 1
     return count
 

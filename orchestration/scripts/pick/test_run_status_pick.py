@@ -122,6 +122,15 @@ class StatusPickTest(unittest.TestCase):
         runner.main()
         self.assertEqual(self.claimed_writes(), [(11, ['agent:t2', 'status:claimed'])])
 
+    def test_human_takeovers_release_capacity_without_label_writes(self):
+        self.toml = b'[repo]\nmax_concurrent_prs = 1\n'
+        self.claimed = [issue(4, ['status:claimed'], assignees=[{'login': 'operator'}]),
+                        issue(5, ['status:claimed', 'needs:human']),
+                        issue(6, ['status:claimed', 'needs-human'])]
+        self.pick = [issue(11, ['status:pick'])]
+        runner.main()
+        self.assertEqual(self.claimed_writes(), [(11, ['agent:t2', 'status:claimed'])])
+
     def test_cap_reached_claims_nothing(self):
         self.toml = b'[repo]\nmax_concurrent_prs = 2\n'
         self.prs = [pr(1, 1)]

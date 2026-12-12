@@ -183,6 +183,19 @@ class ReconcileTest(unittest.TestCase):
             self.run_pr()
         self.assertFalse(self.writes('/pulls/9/merge'))
 
+    def test_takeover_during_failed_checks_stops_fix_and_bounce(self):
+        def takeover(*args):
+            self.issue['assignees'] = [{'login': 'operator'}]
+            return {'pr-review': 'failure'}
+        for round_no in (1, 3):
+            with self.subTest(round_no=round_no), mock.patch.object(
+                    runner.Reconciler, 'check_results', side_effect=takeover):
+                self.issue['assignees'] = []
+                self.issue_comments = [self.comment(f'<!-- agent-outcome: pr run:1 --> round {round_no}/3')]
+                self.run_pr()
+                self.assertFalse(self.writes('/pulls/9'))
+                self.assertFalse(self.writes('/actions/workflows/agent.yml/dispatches'))
+
     def test_cycle_after_bounce_has_fresh_round_budget(self):
         self.checks[0]['conclusion'] = 'failure'
         self.issue_comments = [self.comment('<!-- agent-outcome: pr run:1 --> round 3/3'),

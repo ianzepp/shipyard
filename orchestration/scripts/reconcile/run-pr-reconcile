@@ -300,11 +300,21 @@ class Reconciler:
         unnumbered = sum(not re.search(r'\bround\s+\d+\s*/\s*\d+', body) for body in outcome_bodies)
         round_ = max(1, max(numbered, default=0) + unnumbered)
 
+        def unchanged():
+            fresh = api(f'{self.base}/pulls/{number}')
+            current = api(f'{self.base}/issues/{issue}')
+            return (lifecycle.same_revision(pr, fresh, self.repo)
+                    and labels(fresh) == labels(pr)
+                    and lifecycle.stage_open(current, 'status:pick')
+                    and labels(current) == names
+                    and fresh.get('mergeable') == pr.get('mergeable')
+                    and fresh.get('mergeable_state') == pr.get('mergeable_state'))
+
         if pr.get('mergeable') is False or pr.get('mergeable_state') == 'dirty':
             pr_comments = self.comments(number)
             main = api(f'{self.base}/commits/main')['sha']
             markers = [m for c in pr_comments for m in re.findall(r'<!--\s*pr-reconcile-merge\s+sha:([0-9a-f]+)\s+main:([0-9a-f]+)\s*-->', c.get('body') or '')]
-            if (sha, main) in markers:
+            if (sha, main) in markers or not unchanged():
                 return
             if len(markers) >= self.limits['max_merge_rounds']:
                 self.bounce(number, issue, 'Merge conflict recovery limit reached.')
@@ -329,13 +339,9 @@ class Reconciler:
             return
         failed = [name for name, value in results.items() if value != 'success']
         if action == 'merge':
-            fresh = api(f'{self.base}/pulls/{number}')
-            current = api(f'{self.base}/issues/{issue}')
-            if (not lifecycle.same_revision(pr, fresh, self.repo)
-                    or labels(fresh) != labels(pr)
-                    or not lifecycle.stage_open(current, 'status:pick')
-                    or labels(current) != names or fresh.get('mergeable') is not True
-                    or fresh.get('mergeable_state') in ('dirty', 'blocked', 'behind')):
+            if (pr.get('mergeable') is not True
+                    or pr.get('mergeable_state') in ('dirty', 'blocked', 'behind')
+                    or not unchanged()):
                 return
             result = api(f'{self.base}/pulls/{number}/merge', 'PUT', {'merge_method': 'squash', 'sha': sha})
             if not result or not result.get('merged'):
@@ -349,6 +355,8 @@ class Reconciler:
             return
         next_round = round_ + 1
         if action == 'bounce':
+            if not unchanged():
+                return
             self.bounce(number, issue, 'Required checks failed and the agent round limit was reached.')
             return
         feedback = 'Failing required checks: ' + ', '.join(failed)
@@ -362,6 +370,8 @@ class Reconciler:
                 latest = max(blocking, key=lambda r: (r.get('submitted_at') or '', r.get('id') or 0))
                 feedback += '\nReview: ' + (latest.get('body') or '')[:2000]
         fix_tier = 't0' if 'agent:t0' in names else 't1'
+        if not unchanged():
+            return
         self.marked_dispatch(issue, f'<!-- pr-reconcile-dispatch sha:{sha} round:{next_round} -->',
                              issue, branch, fix_tier, next_round, 'fix', feedback)
 
