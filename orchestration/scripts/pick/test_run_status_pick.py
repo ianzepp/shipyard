@@ -91,7 +91,9 @@ class StatusPickTest(unittest.TestCase):
             return '{}'
         if method == 'GET' and suffix.startswith('/issues/'):
             number = int(suffix.rsplit('/', 1)[-1])
-            return json.dumps(self.details[number])
+            if number in self.details:
+                return json.dumps(self.details[number])
+            return json.dumps(next(i for i in self.pick if i['number'] == number))
         raise AssertionError((path, method))
 
     def claimed_writes(self):
@@ -119,6 +121,22 @@ class StatusPickTest(unittest.TestCase):
         self.claimed = [issue(5, ['status:claimed', 'status:ignore'])]
         self.pick = [issue(10, ['status:pick', 'priority:p0', 'status:ignore']),
                      issue(11, ['status:pick', 'priority:p1'])]
+        runner.main()
+        self.assertEqual(self.claimed_writes(), [(11, ['agent:t2', 'status:claimed'])])
+
+    def test_human_takeovers_release_capacity_without_label_writes(self):
+        self.toml = b'[repo]\nmax_concurrent_prs = 1\n'
+        self.claimed = [issue(4, ['status:claimed'], assignees=[{'login': 'operator'}]),
+                        issue(5, ['status:claimed', 'needs:human']),
+                        issue(6, ['status:claimed', 'needs-human'])]
+        self.pick = [issue(11, ['status:pick'])]
+        runner.main()
+        self.assertEqual(self.claimed_writes(), [(11, ['agent:t2', 'status:claimed'])])
+
+    def test_takeover_before_claim_advances_to_next_candidate(self):
+        self.toml = b'[repo]\nmax_concurrent_prs = 1\n'
+        self.pick = [issue(10, ['status:pick']), issue(11, ['status:pick'])]
+        self.details[10] = issue(10, ['status:pick'], assignees=[{'login': 'operator'}])
         runner.main()
         self.assertEqual(self.claimed_writes(), [(11, ['agent:t2', 'status:claimed'])])
 

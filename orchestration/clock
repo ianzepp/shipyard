@@ -12,7 +12,7 @@ import sys
 import tomllib
 from urllib.parse import quote
 
-from scripts.lib import config, forge_links
+from scripts.lib import config, forge_links, lifecycle, cadence as cadence_policy
 
 HERE = Path(__file__).resolve().parent
 STAGES = (
@@ -22,12 +22,12 @@ STAGES = (
     ('needs:judge', 'needs-judge.yml', 'Needs Judge', False),
     ('needs:cto', 'needs-cto.yml', 'Needs CTO', False),
 )
-ACTIVE = {'queued', 'in_progress', 'waiting', 'pending', 'requested'}
+ACTIVE = cadence_policy.ACTIVE
 TERMINAL = {'failure', 'success', 'cancelled', 'timed_out', 'action_required', 'neutral', 'stale'}
 NOW = dt.datetime.now(dt.timezone.utc)
 
 
-class APIError(Exception):
+class APIError(RuntimeError):
     pass
 
 
@@ -85,9 +85,6 @@ def dispatch(repo, wf, inputs, dry):
 
 def read_repo_config(repo):
     cfg = config.explicit_repo_config()
-    if cfg is None:
-        content = api(f'repos/{repo}/contents/.github/shipyard/config.toml?ref=main', missing=True)
-        cfg = tomllib.loads(base64.b64decode(content['content']).decode('utf-8')) if content else {}
     def org_api(path):
         try:
             content = api(path, missing=True)
@@ -96,6 +93,8 @@ def read_repo_config(repo):
             return content
         except APIError:
             raise RuntimeError("organization API request failed") from None
+    if cfg is None:
+        return lifecycle.repository_settings(repo, org_api)
     return config.remote_org_config(repo, cfg, org_api)
 
 
@@ -104,28 +103,18 @@ def cadence(repo, dry, force, *, cfg=None):
         cfg = read_repo_config(repo)
     if not cfg:
         return
-    workflows = cfg.get('workflows', {})
-    if not isinstance(workflows, dict):
-        raise ValueError('workflows must be a table')
-    for wf, settings in workflows.items():
-        try:
-            schedules = config.scheduled_workflows(cfg={'workflows': {wf: settings}})
-            if not schedules:
-                continue
-            schedule = schedules[0]
-            data = api(f'repos/{repo}/actions/workflows/{wf}/runs?per_page=30')
-            runs = data['workflow_runs']
-            if any(r['status'] in ACTIVE for r in runs):
-                continue
-            relevant = [r for r in runs if r.get('head_branch') == schedule['ref'] and r.get('conclusion') != 'skipped']
-            if not force and relevant and min(age(r['created_at']) for r in relevant) < schedule['interval_s'] - 30:
-                continue
-            print(f'{repo}: dispatch {wf}')
-            if not dry:
-                api(f'repos/{repo}/actions/workflows/{wf}/dispatches', 'POST',
-                    {'ref': schedule['ref'], 'inputs': schedule['inputs']})
-        except (APIError, ValueError, KeyError) as exc:
-            print(f'{repo}: {wf}: {exc}', file=sys.stderr)
+    def history(wf):
+        return api(f'repos/{repo}/actions/workflows/{wf}/runs?per_page=30')['workflow_runs']
+
+    def send(entry, latest):
+        wf = entry['workflow']
+        print(f'{repo}: dispatch {wf}')
+        if not dry:
+            api(f'repos/{repo}/actions/workflows/{wf}/dispatches', 'POST',
+                {'ref': entry['ref'], 'inputs': entry['inputs']})
+
+    cadence_policy.dispatch_due(cfg, NOW, force, history, send,
+                                lambda wf, exc: print(f'{repo}: {wf}: {exc}', file=sys.stderr))
 
 
 def managed(pr, repo):
@@ -314,7 +303,7 @@ def recover_stages(repo, dry, cfg):
         nonlocal prs_cache
         issue = api(f'{base}/issues/{number}')
         present = labels(issue)
-        if ('status:ignore' in present or issue.get('state') != 'open' or 'pull_request' in issue or label not in present
+        if (lifecycle.protected(issue) or issue.get('state') != 'open' or 'pull_request' in issue or label not in present
                 or issue.get('assignees') or issue.get('assignee') or age(issue['updated_at']) < 900
                 or any(x == 'peer' or x.startswith('peer:') for x in present)):
             return None
@@ -461,11 +450,11 @@ def sweep(repo, dry, *, implement=True, cfg=None):
     reconcile_busy = claimed_busy or any(r['status'] in ACTIVE for r in workflow_runs(repo, 'pr-reconcile.yml'))
     # Read issue state before mutations; failed reads must never imply an orphan.
     for pr, number in managed_prs:
-        if number is None or pr.get('draft') or labels(pr) & {'status:stuck', 'needs:human'} or age(pr['created_at']) <= 600:
+        if number is None or not lifecycle.managed_main(pr, repo) or labels(pr) & {'status:stuck', 'needs:human'} or age(pr['created_at']) <= 600:
             continue
         try:
             issue = api(f'repos/{repo}/issues/{number}')
-            if 'status:ignore' in labels(issue):
+            if lifecycle.protected(issue):
                 continue
             if issue['state'] != 'open' or 'status:pick' not in labels(issue):
                 print(f'{repo}: label PR #{pr["number"]} status:stuck')
@@ -481,7 +470,7 @@ def sweep(repo, dry, *, implement=True, cfg=None):
     repo_implement = config.implement_enabled(cfg=cfg) if cfg is not None else True
     allow_pick = implement and repo_implement
     for issue in issues:
-        if 'status:ignore' in labels(issue) or 'pull_request' in issue or not {'status:claimed', 'status:pick'} <= labels(issue) or issue['number'] in open_numbers or age(issue['updated_at']) <= 900:
+        if lifecycle.protected(issue) or 'pull_request' in issue or not {'status:claimed', 'status:pick'} <= labels(issue) or issue['number'] in open_numbers or age(issue['updated_at']) <= 900:
             continue
         try:
             pick_exists = allow_pick and exists(repo, 'status-pick.yml')

@@ -20,6 +20,7 @@ from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import config as shipyard_config
+import lifecycle
 import prompts
 import discovery
 import done_when
@@ -132,7 +133,7 @@ def clear_label() -> None:
 
 def post_infra_failure(reason: str) -> int:
     fresh = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
-    if "status:ignore" in {lb["name"] for lb in (fresh.get("labels") or [])}:
+    if lifecycle.protected(fresh):
         return 0
     print(f"::error title=Status Triage did not complete::{reason}", file=sys.stderr)
 
@@ -219,6 +220,8 @@ def apply_verdict(
     agent_tier: str | None = None,
 ) -> str:
     fresh = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
+    if lifecycle.protected(fresh) or fresh.get("state", "open") != "open":
+        return "held"
     existing = {lb["name"] for lb in (fresh.get("labels") or [])}
     c_pages = gh_json("api", "--paginate", "--slurp", f"repos/{REPO}/issues/{ISSUE}/comments", check=False) or []
     comments = [c for pg in c_pages for c in (pg if isinstance(pg, list) else [pg])]
@@ -282,9 +285,11 @@ def apply_verdict(
     if verdict == "ready":
         wire_blocked_by(blocked)
         fresh = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
+        if lifecycle.protected(fresh) or fresh.get("state", "open") != "open":
+            return "held"
         existing = {lb["name"] for lb in (fresh.get("labels") or [])}
         drop = (LABEL, "status:pick", "status:claimed", "status:plan", "status:plan-review", "status:parked", "status:reject", "needs:human", "needs-human")
-        if "status:auto" in existing or bool({"priority:p0", "priority:p1"} & existing):
+        if lifecycle.auto_ready(existing):
             # Remove hold labels before emitting status:ready so status-ready.yml sees clean state.
             remove_labels(drop, existing)
             trigger_label("status:ready", existing)
@@ -360,7 +365,7 @@ def main() -> int:
         print(f"skipping {REPO}#{ISSUE}: issue is {iss.get('state')}")
         return 0
     existing = {lb["name"] for lb in (iss.get("labels") or [])}
-    if "status:ignore" in existing:
+    if lifecycle.protected(iss):
         return 0
     if EVENT_NAME == "issues" and LABEL not in existing:
         print(f"skipping {REPO}#{ISSUE}: {LABEL} already cleared")
@@ -529,12 +534,12 @@ cite paths and SHAs.
 
         fresh_iss = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
         fresh_labels = {lb["name"] for lb in (fresh_iss.get("labels") or [])}
-        if "status:ignore" in fresh_labels:
+        if lifecycle.protected(fresh_iss):
             return 0
         if fresh_iss.get("state") != "open":
             print(f"skipping post-triage mutation on {REPO}#{ISSUE}: issue is now {fresh_iss.get('state')}")
             return 0
-        if EVENT_NAME == "issues" and LABEL not in fresh_labels:
+        if LABEL in existing and LABEL not in fresh_labels:
             print(f"skipping post-triage mutation on {REPO}#{ISSUE}: {LABEL} was removed while running")
             return 0
         ruled = "1" if GATE_RULED_LABEL in fresh_labels else "0"

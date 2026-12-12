@@ -24,6 +24,7 @@ from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import config as shipyard_config
+import lifecycle
 import gh_tokens
 import discovery
 import models
@@ -356,7 +357,7 @@ def main() -> int:
         print(f"skipping {REPO}#{ISSUE}: issue is {iss.get('state')}")
         return 0
     existing = {lb["name"] for lb in (iss.get("labels") or [])}
-    if "status:ignore" in existing:
+    if lifecycle.protected(iss):
         return 0
     if EVENT_NAME == "issues" and LABEL not in existing:
         print(f"skipping {REPO}#{ISSUE}: {LABEL} already cleared")
@@ -378,9 +379,13 @@ def main() -> int:
         print("status_pick flow is paused in models.toml; releasing status:claimed")
         delete_label(LABEL)
         return 0
-    if iss.get("assignees"):
-        print(f"skipping {REPO}#{ISSUE}: issue is assigned; releasing status:claimed")
-        delete_label(LABEL)
+    if ("status:pick" not in existing or not shipyard_config.implement_enabled()
+            or not lifecycle.selectable(existing, GATE_LABEL, GATE_RULED_LABEL)
+            or lifecycle.blocked(dict(iss, number=ISSUE), REPO,
+                                 lambda n: gh_json("api", f"repos/{REPO}/issues/{n}"))):
+        print("selection withdrawn, draining or blocked; releasing status:claimed")
+        if LABEL in existing:
+            delete_label(LABEL)
         return 0
     held = sorted(HOLD_LABELS & existing)
     if held:
@@ -423,6 +428,12 @@ def main() -> int:
         agent_arg = select_role_agent_arg(cfg, r1_role, prov_busy)
     else:
         agent_arg = explicit_tier if explicit_tier else select_agent_arg(cfg, tier, prov_busy, tm_busy)
+    current = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
+    if (not lifecycle.stage_open(current, "status:pick") or lifecycle.names(current) != existing
+            or current.get("body") != iss.get("body")
+            or current.get("issue_dependencies_summary") != iss.get("issue_dependencies_summary")):
+        print("issue changed while preparing claim; deferring to recovery")
+        return 0
     slot_desc = r1_role if (not cfg_tiers and r1_role) else tier
     print(f"status-claimed: starting round 1 for {REPO}#{ISSUE} (tier={slot_desc}, agent={agent_arg}, script={AGENT_SCRIPT})")
 
@@ -464,7 +475,7 @@ def main() -> int:
         proc = subprocess.CompletedProcess([], 1)
     # The agent may have run for minutes; an operator can put the issue on ignore meanwhile.
     fresh = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
-    if "status:ignore" in {lb["name"] for lb in (fresh.get("labels") or [])}:
+    if lifecycle.protected(fresh):
         return 0
     if discovery_mode:
         marker = f"<!-- agent-outcome: discovery run:{RUN_ID} -->"

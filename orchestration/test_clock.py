@@ -96,8 +96,8 @@ class SweepTests(unittest.TestCase):
         self.calls = []
 
     def pr(self, number, issue):
-        return {'number': number, 'created_at': timestamp(700), 'draft': False, 'labels': [],
-                'head': {'ref': f'shipyard/issue-{issue}', 'repo': {'full_name': 'o/r'}}}
+        return {'state': 'open', 'base': {'ref': 'main'}, 'number': number, 'created_at': timestamp(700), 'draft': False, 'labels': [],
+                'head': {'sha': 'abc', 'ref': f'shipyard/issue-{issue}', 'repo': {'full_name': 'o/r'}}}
 
     def api(self, endpoint, method='GET', body=None, **kw):
         self.calls.append((endpoint, method, body))
@@ -176,6 +176,15 @@ class SweepTests(unittest.TestCase):
         self.assertTrue(any(m == 'DELETE' and '/issues/4/labels/status%3Aclaimed' in e for e, m, b in writes))
         self.assertTrue(any('status-pick.yml/dispatches' in e and b['inputs'] == {'issue': '4'} for e, m, b in writes))
         self.assertNotIn('status:claimed', clock.labels(self.issues[0]))
+
+    def test_protected_sweep_is_read_only(self):
+        self.setup_data()
+        self.prs[0]['base']['ref'] = 'other'
+        self.prs[1]['assignees'] = [{'login': 'owner'}]
+        self.linked[3]['labels'].append({'name': 'needs:human'})
+        self.issues[0]['labels'].append({'name': 'needs:human'})
+        self.run_sweep()
+        self.assertFalse(any(method != 'GET' for _, method, _ in self.calls))
 
     def test_absent_workflows_and_dry_run(self):
         self.setup_data()

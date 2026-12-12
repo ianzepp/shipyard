@@ -8,17 +8,16 @@ candidates up to the configured concurrency limit.
 Env: REPO, optional ISSUE, ACTOR, EVENT_NAME, GH_TOKEN, GH_READ_TOKEN,
 RUN_ID, RUN_URL, ORG_TOOLS.
 """
-import base64
 import json
 import os
 import re
 import sys
-import tomllib
 from pathlib import Path
 from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 import config
+import lifecycle
 import gh_tokens
 
 REPO = os.environ["REPO"]
@@ -103,14 +102,7 @@ def read_config():
     override = config.explicit_repo_config()
     if override is not None:
         return config.remote_org_config(REPO, override, api)
-    try:
-        contents = api(f"repos/{REPO}/contents/.github/shipyard/config.toml?ref=main")
-    except RuntimeError as exc:
-        if "404" not in str(exc):
-            raise
-        contents = None
-    cfg = tomllib.loads(base64.b64decode(contents["content"]).decode("utf-8")) if contents else {}
-    return config.remote_org_config(REPO, cfg, api)
+    return lifecycle.repository_settings(REPO, api)
 
 
 def blocked_by(issue):
@@ -144,7 +136,8 @@ def active_prs(prefixes):
 def active_claimed(issues_with_pr):
     count = 0
     for issue in pages(f"repos/{REPO}/issues?state=open&labels={quote(CLAIMED, safe='')}&per_page=100"):
-        if "status:ignore" not in labels(issue) and "pull_request" not in issue and issue.get("number") not in issues_with_pr:
+        # Human takeovers remain read-only, including any stale claim label.
+        if not lifecycle.protected(issue) and "pull_request" not in issue and issue.get("number") not in issues_with_pr:
             count += 1
     return count
 
@@ -164,18 +157,18 @@ def priority_rank(names, low_priority):
 def eligible(issue, names, *, public, issues_with_pr, skips, gate, ruled):
     if "status:ignore" in names or "pull_request" in issue or issue.get("state") != "open":
         return False
-    if issue.get("assignees"):
+    if lifecycle.protected(issue):
         return False
     if issue.get("number") in issues_with_pr:
         return False
-    if HOLD_LABELS & names:
+    if PICK not in names or HOLD_LABELS & names or not lifecycle.selectable(names, gate, ruled):
         return False
     skip = set(skips)
     if gate and ruled in names:
         skip.discard(gate)
     if skip & names:
         return False
-    if blocked_by(issue) != 0:
+    if blocked_by(issue) != 0 or lifecycle.blocked(issue, REPO, lambda n: api(f"repos/{REPO}/issues/{n}")):
         return False
     return not public or is_trusted(issue)
 
@@ -228,8 +221,15 @@ def main():
             candidates.append((priority_rank(names, low_priority), issue["number"], issue, names))
     candidates.sort(key=lambda item: (item[0], item[1]))
 
-    for _, _, issue, names in candidates[:free]:
-        claim(issue, names, tier)
+    for _, number, _, names in candidates:
+        if free <= 0:
+            break
+        current = api(f"repos/{REPO}/issues/{number}")
+        if (labels(current) != names or not eligible(current, names, public=public,
+                issues_with_pr=issues_with_pr, skips=skips, gate=gate, ruled=ruled)):
+            continue
+        claim(current, names, tier)
+        free -= 1
 
 
 if __name__ == "__main__":

@@ -23,7 +23,7 @@ class ClaimedDispatchTests(unittest.TestCase):
             spec = importlib.util.spec_from_loader(loader.name, loader)
             claimed = importlib.util.module_from_spec(spec)
             loader.exec_module(claimed)
-            issue = {'state': 'open', 'labels': [{'name': 'status:claimed'}, {'name': 'agent:t2'}]}
+            issue = {'state': 'open', 'labels': [{'name': 'status:pick'}, {'name': 'status:claimed'}, {'name': 'agent:t2'}]}
             for app, pat, flag, expected in [('app', 'pat', '1', '0'), ('app', '', '1', '0'), ('', 'pat', '1', '0'), ('', '', '0', '1'), ('', '', None, '1'), ('', '', 'unexpected', '1')]:
                 with self.subTest(app=app, pat=pat, flag=flag), tempfile.TemporaryDirectory() as td:
                     agent = Path(td) / 'agent'
@@ -33,7 +33,7 @@ class ClaimedDispatchTests(unittest.TestCase):
                         env['CHAINING_TOKEN_AVAILABLE'] = flag
                     with mock.patch.dict(os.environ, env, clear=True), \
                          mock.patch.object(claimed, 'AGENT_SCRIPT', agent), \
-                         mock.patch.object(claimed, 'gh_json', side_effect=[{'private': True}, issue, issue]), \
+                         mock.patch.object(claimed, 'gh_json', side_effect=[{'private': True}, issue, issue, issue]), \
                          mock.patch.object(claimed.discovery, 'is_discovery', return_value=False), \
                          mock.patch.object(claimed, 'has_open_pr', return_value=False), \
                          mock.patch.object(claimed, 'active_runs_in_repo', return_value=(set(), {}, {})), \
@@ -53,6 +53,22 @@ class ClaimedTierTests(unittest.TestCase):
             claimed = importlib.util.module_from_spec(spec)
             loader.exec_module(claimed)
             return claimed
+
+    def test_drain_and_withdrawn_pick_stop_launch(self):
+        claimed = self.load()
+        for selected, enabled in [(False, True), (True, False)]:
+            names = ['status:claimed'] + (['status:pick'] if selected else [])
+            issue = dict(state='open', labels=[dict(name=n) for n in names])
+            with mock.patch.object(claimed, '_load_models_view', return_value=({}, {})), \
+                 mock.patch.object(claimed, 'gh_json', side_effect=[{'private': True}, issue]), \
+                 mock.patch.object(claimed, 'has_open_pr', return_value=False), \
+                 mock.patch.object(claimed, 'active_runs_in_repo', return_value=(set(), {}, {})), \
+                 mock.patch.object(claimed.shipyard_config, 'implement_enabled', return_value=enabled), \
+                 mock.patch.object(claimed, 'delete_label') as delete, \
+                 mock.patch.object(claimed.subprocess, 'run') as run:
+                self.assertEqual(claimed.main(), 0)
+                run.assert_not_called()
+                delete.assert_called_once_with('status:claimed')
 
     def test_four_tier_config_selects_t3_primary_and_reads_concrete_tier_from_config(self):
         claimed = self.load()
@@ -85,11 +101,11 @@ class ClaimedTierTests(unittest.TestCase):
                            '[[models]]\ntier="t3"\nprovider="p"\nmodel="m3"\n')
             agent = root / 'agent'
             agent.write_text('#!/bin/sh\n')
-            issue = {'state': 'open', 'labels': [{'name': 'status:claimed'}, {'name': 'agent:t3'}]}
+            issue = {'state': 'open', 'labels': [{'name': 'status:pick'}, {'name': 'status:claimed'}, {'name': 'agent:t3'}]}
             with mock.patch.dict(os.environ, {'GH_TOKEN': 'token', 'RUNNER_TEMP': td}, clear=True), \
                  mock.patch.object(claimed, 'MODELS_TOML', cfg), \
                  mock.patch.object(claimed, 'AGENT_SCRIPT', agent), \
-                 mock.patch.object(claimed, 'gh_json', side_effect=[{'private': True}, issue, issue]), \
+                 mock.patch.object(claimed, 'gh_json', side_effect=[{'private': True}, issue, issue, issue]), \
                  mock.patch.object(claimed.discovery, 'is_discovery', return_value=False), \
                  mock.patch.object(claimed, 'has_open_pr', return_value=False), \
                  mock.patch.object(claimed, 'active_runs_in_repo', return_value=(set(), {}, {})), \
@@ -117,13 +133,13 @@ class ClaimedTierTests(unittest.TestCase):
                 'echo brief > "$RUNNER_TEMP/prompt"\n' +
                 f'PI_TIER="$AGENT" python3 {shlex.quote(str(driver))} "$RUNNER_TEMP/snapshot" "$RUNNER_TEMP/prompt" "$RUNNER_TEMP/actions" "$RUNNER_TEMP/final" "$RUNNER_TEMP/usage"\n' +
                 f'python3 {shlex.quote(str(events))} --commit-usage "$RUNNER_TEMP/usage" 0\n')
-            issue = {'state': 'open', 'labels': [{'name': 'status:claimed'}, {'name': 'agent:t3'}]}
+            issue = {'state': 'open', 'labels': [{'name': 'status:pick'}, {'name': 'status:claimed'}, {'name': 'agent:t3'}]}
             env = {'GH_TOKEN': 'token', 'RUNNER_TEMP': td, 'MODELS_TOML': str(cfg),
                    'REPO_DIR': td, 'SHIPYARD_ORG_CONFIG_DIR': td, 'TOKEN_USAGE_LOG': str(root / 'usage.jsonl'), 'PATH': os.environ['PATH']}
             with mock.patch.dict(os.environ, env, clear=True), \
                  mock.patch.object(claimed, 'MODELS_TOML', cfg), \
                  mock.patch.object(claimed, 'AGENT_SCRIPT', agent), \
-                 mock.patch.object(claimed, 'gh_json', side_effect=[{'private': True}, issue, issue]), \
+                 mock.patch.object(claimed, 'gh_json', side_effect=[{'private': True}, issue, issue, issue]), \
                  mock.patch.object(claimed.discovery, 'is_discovery', return_value=False), \
                  mock.patch.object(claimed, 'has_open_pr', return_value=False), \
                  mock.patch.object(claimed, 'active_runs_in_repo', return_value=(set(), {}, {})), \
@@ -142,12 +158,12 @@ class ClaimedTierTests(unittest.TestCase):
             root = Path(td)
             agent = root / 'agent'
             agent.write_text('#!/bin/sh\n')
-            issue = {'state': 'open', 'labels': [{'name': 'status:claimed'}, {'name': 'agent:t1'}]}
+            issue = {'state': 'open', 'labels': [{'name': 'status:pick'}, {'name': 'status:claimed'}, {'name': 'agent:t1'}]}
             for posted, expect_delete in [(True, False), (False, True)]:
                 with self.subTest(posted=posted), \
                      mock.patch.dict(os.environ, {'GH_TOKEN': 'token', 'RUNNER_TEMP': td}, clear=True), \
                      mock.patch.object(claimed, 'AGENT_SCRIPT', agent), \
-                     mock.patch.object(claimed, 'gh_json', side_effect=[{'private': True}, issue, issue]), \
+                     mock.patch.object(claimed, 'gh_json', side_effect=[{'private': True}, issue, issue, issue]), \
                      mock.patch.object(claimed.discovery, 'is_discovery', return_value=False), \
                      mock.patch.object(claimed, 'has_open_pr', return_value=False), \
                      mock.patch.object(claimed, 'active_runs_in_repo', return_value=(set(), {}, {})), \
@@ -166,14 +182,14 @@ class DiscoveryLifecycleTests(unittest.TestCase):
 
     def test_ignore_added_during_agent_prevents_discovery_transition(self):
         claimed = self.load()
-        initial = {'state': 'open', 'labels': [{'name': 'status:claimed'}]}
-        ignored = {'state': 'open', 'labels': [{'name': 'status:claimed'}, {'name': 'status:ignore'}]}
+        initial = {'state': 'open', 'labels': [{'name': 'status:pick'}, {'name': 'status:claimed'}]}
+        ignored = {'state': 'open', 'labels': [{'name': 'status:pick'}, {'name': 'status:claimed'}, {'name': 'status:ignore'}]}
         with tempfile.TemporaryDirectory() as td:
             agent = Path(td) / 'agent'
             agent.write_text('#!/bin/sh\n')
             with mock.patch.dict(os.environ, {'GH_TOKEN': 'token', 'RUNNER_TEMP': td}, clear=True), \
                  mock.patch.object(claimed, 'AGENT_SCRIPT', agent), \
-                 mock.patch.object(claimed, 'gh_json', side_effect=[{'private': True}, initial, ignored]), \
+                 mock.patch.object(claimed, 'gh_json', side_effect=[{'private': True}, initial, initial, ignored]), \
                  mock.patch.object(claimed, 'gh') as gh, mock.patch.object(claimed, 'delete_label') as delete, \
                  mock.patch.object(claimed, 'has_open_pr', return_value=False), \
                  mock.patch.object(claimed, 'active_runs_in_repo', return_value=(set(), {}, {})), \
@@ -186,7 +202,7 @@ class DiscoveryLifecycleTests(unittest.TestCase):
     def test_discovery_transitions_and_fail_closed(self):
         claimed = self.load()
         claimed.RUN_ID = '77'
-        issue = {'number': 123, 'state': 'open', 'labels': [{'name': 'status:claimed'}]}
+        issue = {'number': 123, 'state': 'open', 'labels': [{'name': 'status:pick'}, {'name': 'status:claimed'}]}
         trusted = {'author_association': 'MEMBER', 'body': '<!-- agent-outcome: discovery run:77 -->'}
         untrusted = {'author_association': 'NONE', 'body': trusted['body']}
         cases = [
@@ -205,7 +221,7 @@ class DiscoveryLifecycleTests(unittest.TestCase):
                 with self.subTest(rc=rc, comments=comments), \
                      mock.patch.dict(os.environ, {'GH_TOKEN': 'token', 'RUNNER_TEMP': td}, clear=True), \
                      mock.patch.object(claimed, 'AGENT_SCRIPT', agent), \
-                     mock.patch.object(claimed, 'gh_json', side_effect=[{'private': True}, issue, issue, comments]), \
+                     mock.patch.object(claimed, 'gh_json', side_effect=[{'private': True}, issue, issue, issue, comments]), \
                      mock.patch.object(claimed, 'gh') as gh, \
                      mock.patch.object(claimed, 'delete_label') as delete, \
                      mock.patch.object(claimed, 'has_write_access', return_value=False), \
@@ -226,7 +242,7 @@ class DiscoveryLifecycleTests(unittest.TestCase):
 
             with mock.patch.dict(os.environ, {'GH_TOKEN': 'token', 'RUNNER_TEMP': td}, clear=True), \
                  mock.patch.object(claimed, 'AGENT_SCRIPT', agent), \
-                 mock.patch.object(claimed, 'gh_json', side_effect=[{'private': True}, issue, issue, [[]]]), \
+                 mock.patch.object(claimed, 'gh_json', side_effect=[{'private': True}, issue, issue, issue, [[]]]), \
                  mock.patch.object(claimed, 'gh') as gh, \
                  mock.patch.object(claimed, 'delete_label') as delete, \
                  mock.patch.object(claimed, 'has_open_pr', return_value=False), \
@@ -239,7 +255,7 @@ class DiscoveryLifecycleTests(unittest.TestCase):
                 self.assertEqual(delete.call_count, 4)
 
             with mock.patch.dict(os.environ, {'GH_TOKEN': 'token', 'RUNNER_TEMP': td}, clear=True), \
-                 mock.patch.object(claimed, 'gh_json', side_effect=[{'private': True}, issue, issue]), \
+                 mock.patch.object(claimed, 'gh_json', side_effect=[{'private': True}, issue, issue, issue]), \
                  mock.patch.object(claimed, 'has_open_pr', return_value=False), \
                  mock.patch.object(claimed, 'active_runs_in_repo', return_value=(set(), {}, {})), \
                  mock.patch.object(claimed.discovery, 'is_discovery', side_effect=claimed.discovery.DiscoveryLookupError('offline')), \
@@ -290,14 +306,14 @@ implement-r3 = ["gemini/gemini-4-hydrogen:medium"]
             agent.write_text('#!/bin/sh\nexit 0\n')
 
             for labels, want_agent in (
-                ([{'name': 'status:claimed'}, {'name': 'agent:t2'}], 'implement-r1'),
-                ([{'name': 'status:claimed'}, {'name': 'agent:t1'}], 'implement-r1-heavy'),
+                ([{'name': 'status:pick'}, {'name': 'status:claimed'}, {'name': 'agent:t2'}], 'implement-r1'),
+                ([{'name': 'status:pick'}, {'name': 'status:claimed'}, {'name': 'agent:t1'}], 'implement-r1-heavy'),
             ):
                 issue = {'number': 42, 'state': 'open', 'labels': labels, 'assignees': []}
                 with mock.patch.dict(os.environ, {'GH_TOKEN': 'token', 'RUNNER_TEMP': td}, clear=True), \
                      mock.patch.object(claimed, 'MODELS_TOML', models_path), \
                      mock.patch.object(claimed, 'AGENT_SCRIPT', agent), \
-                     mock.patch.object(claimed, 'gh_json', side_effect=[{'private': True}, issue, issue]), \
+                     mock.patch.object(claimed, 'gh_json', side_effect=[{'private': True}, issue, issue, issue]), \
                      mock.patch.object(claimed, 'has_open_pr', return_value=False), \
                      mock.patch.object(claimed, 'active_runs_in_repo', return_value=(set(), {}, {})), \
                      mock.patch.object(claimed.discovery, 'is_discovery', return_value=False), \
@@ -331,14 +347,14 @@ api_key_file = "~/.vivi/proxy-token"
 """
             models_path.write_text(tier_free_toml)
             for labels, want_agent in (
-                ([{'name': 'status:claimed'}], 'round:1'),
-                ([{'name': 'status:claimed'}, {'name': 'priority:p1'}], 'round:1:heavy'),
+                ([{'name': 'status:pick'}, {'name': 'status:claimed'}], 'round:1'),
+                ([{'name': 'status:pick'}, {'name': 'status:claimed'}, {'name': 'priority:p1'}], 'round:1:heavy'),
             ):
                 issue = {'number': 43, 'state': 'open', 'labels': labels, 'assignees': []}
                 with mock.patch.dict(os.environ, {'GH_TOKEN': 'token', 'RUNNER_TEMP': td}, clear=True), \
                      mock.patch.object(claimed, 'MODELS_TOML', models_path), \
                      mock.patch.object(claimed, 'AGENT_SCRIPT', agent), \
-                     mock.patch.object(claimed, 'gh_json', side_effect=[{'private': True}, issue, issue]), \
+                     mock.patch.object(claimed, 'gh_json', side_effect=[{'private': True}, issue, issue, issue]), \
                      mock.patch.object(claimed, 'has_open_pr', return_value=False), \
                      mock.patch.object(claimed, 'active_runs_in_repo', return_value=(set(), {}, {})), \
                      mock.patch.object(claimed.discovery, 'is_discovery', return_value=False), \

@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
 """Event-driven, REST-only reconciliation of managed pull requests."""
-import base64
 import datetime as dt
 import json
 import os
 from pathlib import Path
 import re
 import sys
-import tomllib
 import uuid
 from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'lib'))
 import config
 import discovery
+import lifecycle
+import reconciliation
 import gh_tokens
 
 
@@ -101,11 +101,17 @@ class Reconciler:
     def post_comment(self, issue, body):
         return api(f'{self.base}/issues/{issue}/comments', 'POST', {'body': body})
 
-    def marked_dispatch(self, number, marker, *args):
+    def marked_dispatch(self, number, marker, *args, unchanged):
         # Persist intent before sending the request, including enough information
         # to recognize a completed marker if this workflow is interrupted.
         self.lock_uncertain = True
         self.lock_state('dispatching', number, marker)
+        # No dispatch has been attempted yet. A failed refresh or a takeover
+        # should release the lock, even after the intent was persisted.
+        self.lock_uncertain = False
+        if not unchanged():
+            return
+        self.lock_uncertain = True
         try:
             self.dispatch(*args)
         except Exception as exc:
@@ -143,32 +149,7 @@ class Reconciler:
     def check_results(self, sha):
         checks = pages(f'{self.base}/commits/{sha}/check-runs?per_page=100&filter=all', 'check_runs')
         statuses = pages(f'{self.base}/commits/{sha}/statuses?per_page=100')
-        # IDs are monotonic within each endpoint, even when a queued check has no
-        # started_at. Keep check runs and commit statuses separate until matching.
-        latest = {}
-        for kind, entries in (('check', checks), ('status', statuses)):
-            for entry in entries:
-                name = entry.get('name' if kind == 'check' else 'context', '')
-                key = (kind, name)
-                ident = entry.get('id') or 0
-                if key not in latest or ident > latest[key][0]:
-                    if kind == 'check':
-                        value = None if entry.get('status') != 'completed' else entry.get('conclusion') or 'failure'
-                    else:
-                        state = entry.get('state')
-                        value = None if state in ('pending', None) else state
-                    latest[key] = (ident, value)
-        results = {}
-        for required in self.checks:
-            matches = [v[1] for (_, name), v in latest.items()
-                       if name == required or name.endswith(' / ' + required)]
-            if not matches or None in matches:
-                results[required] = None
-            elif all(value == 'success' for value in matches):
-                results[required] = 'success'
-            else:
-                results[required] = 'failure'
-        return results
+        return reconciliation.check_results(checks, statuses, self.checks)
 
     def lock_commit(self, parent, phase, number=None, marker=None):
         commit = api(f'{self.base}/git/commits/{parent}')
@@ -237,7 +218,8 @@ class Reconciler:
             if '404' not in str(exc):
                 raise
             linked = {}
-        if 'status:ignore' in labels(linked):
+        if (lifecycle.protected(linked) or (pr.get('base') or {}).get('ref') != 'main'
+                or 'status:ignore' in labels(pr)):
             return
         # Each claim is a commit containing its owner and dispatch phase.
         # Ref creation and non-force fast-forwards serialize competing runs.
@@ -283,7 +265,8 @@ class Reconciler:
             if '404' not in str(exc):
                 raise
             linked = {}
-        if 'status:ignore' in labels(linked):
+        if (lifecycle.protected(linked) or (pr.get('base') or {}).get('ref') != 'main'
+                or 'status:ignore' in labels(pr)):
             return
         if linked:
             try:
@@ -314,7 +297,7 @@ class Reconciler:
         if self.active(branch, issue):
             print(f'PR {number}: active run, waiting')
             return
-        issue_comments = self.comments(issue)
+        issue_comments = lifecycle.current_cycle(self.comments(issue), pr.get('created_at'))
         outcome_bodies = [c.get('body') or '' for c in issue_comments
                           if re.search(r'<!--\s*agent-outcome:', c.get('body') or '')]
         # Merge recovery also posts an outcome, but retains its current round.
@@ -323,18 +306,28 @@ class Reconciler:
         unnumbered = sum(not re.search(r'\bround\s+\d+\s*/\s*\d+', body) for body in outcome_bodies)
         round_ = max(1, max(numbered, default=0) + unnumbered)
 
+        def unchanged():
+            fresh = api(f'{self.base}/pulls/{number}')
+            current = api(f'{self.base}/issues/{issue}')
+            return (lifecycle.same_revision(pr, fresh, self.repo)
+                    and labels(fresh) == labels(pr)
+                    and lifecycle.stage_open(current, 'status:pick')
+                    and labels(current) == names
+                    and fresh.get('mergeable') == pr.get('mergeable')
+                    and fresh.get('mergeable_state') == pr.get('mergeable_state'))
+
         if pr.get('mergeable') is False or pr.get('mergeable_state') == 'dirty':
             pr_comments = self.comments(number)
             main = api(f'{self.base}/commits/main')['sha']
             markers = [m for c in pr_comments for m in re.findall(r'<!--\s*pr-reconcile-merge\s+sha:([0-9a-f]+)\s+main:([0-9a-f]+)\s*-->', c.get('body') or '')]
-            if (sha, main) in markers:
+            if (sha, main) in markers or not unchanged():
                 return
             if len(markers) >= self.limits['max_merge_rounds']:
                 self.bounce(number, issue, 'Merge conflict recovery limit reached.')
                 return
             self.marked_dispatch(number, f'<!-- pr-reconcile-merge sha:{sha} main:{main} -->',
                                  issue, branch, 't1', round_, 'merge',
-                                 'Merge current main into this branch and resolve conflicts.')
+                                 'Merge current main into this branch and resolve conflicts.', unchanged=unchanged)
             return
         if labels(pr) & {'needs:cuda', 'needs:metal'}:
             print(f'PR {number}: hardware gate')
@@ -346,11 +339,16 @@ class Reconciler:
                     print(f'PR {number}: hardware failure')
                     return
         results = self.check_results(sha)
-        if any(value is None for value in results.values()):
+        action = reconciliation.decision(results, rounds=round_, limit=self.limits['max_rounds'])
+        if action == 'wait':
             print(f'PR {number}: checks pending')
             return
         failed = [name for name, value in results.items() if value != 'success']
-        if not failed:
+        if action == 'merge':
+            if (pr.get('mergeable') is not True
+                    or pr.get('mergeable_state') in ('dirty', 'blocked', 'behind')
+                    or not unchanged()):
+                return
             result = api(f'{self.base}/pulls/{number}/merge', 'PUT', {'merge_method': 'squash', 'sha': sha})
             if not result or not result.get('merged'):
                 raise RuntimeError(f'PR {number}: merge was not confirmed')
@@ -362,7 +360,9 @@ class Reconciler:
         if any(re.search(r'<!--\s*pr-reconcile-dispatch\s+sha:' + re.escape(sha) + r'\b', c.get('body') or '') for c in issue_comments):
             return
         next_round = round_ + 1
-        if next_round > self.limits['max_rounds']:
+        if action == 'bounce':
+            if not unchanged():
+                return
             self.bounce(number, issue, 'Required checks failed and the agent round limit was reached.')
             return
         feedback = 'Failing required checks: ' + ', '.join(failed)
@@ -377,7 +377,7 @@ class Reconciler:
                 feedback += '\nReview: ' + (latest.get('body') or '')[:2000]
         fix_tier = 't0' if 'agent:t0' in names else 't1'
         self.marked_dispatch(issue, f'<!-- pr-reconcile-dispatch sha:{sha} round:{next_round} -->',
-                             issue, branch, fix_tier, next_round, 'fix', feedback)
+                             issue, branch, fix_tier, next_round, 'fix', feedback, unchanged=unchanged)
 
 
 def main():
@@ -386,15 +386,7 @@ def main():
         raise ValueError('invalid REPO')
     base = 'repos/' + repo
     cfg = config.explicit_repo_config()
-    if cfg is None:
-        try:
-            contents = api(base + '/contents/.github/shipyard/config.toml?ref=main')
-            cfg = tomllib.loads(base64.b64decode(contents['content']).decode('utf-8'))
-        except RuntimeError as exc:
-            if '404' not in str(exc):
-                raise
-            cfg = {}
-    cfg = config.remote_org_config(repo, cfg, api)
+    cfg = lifecycle.repository_settings(repo, api) if cfg is None else config.remote_org_config(repo, cfg, api)
     info = api(base)
     runner = Reconciler(repo, cfg, not info.get('private', False))
     if runner.public and os.environ.get('EVENT_NAME') == 'workflow_dispatch' and not runner.trusted(os.environ.get('ACTOR', '')):

@@ -19,7 +19,7 @@ MAIN = 'b' * 40
 
 class ReconcileTest(unittest.TestCase):
     def setUp(self):
-        self.pr = {'number': 9, 'state': 'open', 'draft': False, 'assignees': [],
+        self.pr = {'base': {'ref': 'main'}, 'number': 9, 'state': 'open', 'draft': False, 'assignees': [],
                    'labels': [], 'created_at': '2020-01-01T00:00:00Z',
                    'user': {'login': 'writer'}, 'mergeable': True, 'mergeable_state': 'clean',
                    'head': {'ref': 'shipyard/issue-4', 'sha': SHA, 'repo': {'full_name': 'org/repo'}}}
@@ -174,6 +174,49 @@ class ReconcileTest(unittest.TestCase):
         self.run_pr()
         self.assertFalse(self.writes('/issues/9/labels'))
         self.assertEqual(len(self.writes('/issues/9/comments')), 1)
+
+    def test_takeover_before_merge(self):
+        def takeover(*args):
+            self.issue['assignees'] = [{'login': 'operator'}]
+            return {'pr-review': 'success'}
+        with mock.patch.object(runner.Reconciler, 'check_results', side_effect=takeover):
+            self.run_pr()
+        self.assertFalse(self.writes('/pulls/9/merge'))
+
+    def test_takeover_during_failed_checks_stops_fix_and_bounce(self):
+        def takeover(*args):
+            self.issue['assignees'] = [{'login': 'operator'}]
+            return {'pr-review': 'failure'}
+        for round_no in (1, 3):
+            with self.subTest(round_no=round_no), mock.patch.object(
+                    runner.Reconciler, 'check_results', side_effect=takeover):
+                self.issue['assignees'] = []
+                self.issue_comments = [self.comment(f'<!-- agent-outcome: pr run:1 --> round {round_no}/3')]
+                self.run_pr()
+                self.assertFalse(self.writes('/pulls/9'))
+                self.assertFalse(self.writes('/actions/workflows/agent.yml/dispatches'))
+
+    def test_takeover_during_dispatch_intent_releases_lock(self):
+        self.checks[0]['conclusion'] = 'failure'
+        original = runner.Reconciler.lock_state
+        def takeover(instance, *args):
+            original(instance, *args)
+            self.issue['assignees'] = [{'login': 'operator'}]
+        with mock.patch.object(runner.Reconciler, 'lock_state', takeover):
+            self.run_pr()
+        self.assertTrue(self.issue['assignees'])
+        self.assertFalse(self.writes('/actions/workflows/agent.yml/dispatches'))
+        self.assertFalse(self.locks)
+
+    def test_cycle_after_bounce_has_fresh_round_budget(self):
+        self.checks[0]['conclusion'] = 'failure'
+        self.issue_comments = [self.comment('<!-- agent-outcome: pr run:1 --> round 3/3'),
+                               self.comment('<!-- agent-bounced -->'),
+                               self.comment('<!-- agent-outcome: pr run:2 --> round 1/3')]
+        self.run_pr()
+        dispatch = self.writes('/actions/workflows/agent.yml/dispatches')
+        self.assertEqual(dispatch[-1][1]['inputs']['round'], '2')
+        self.assertFalse(self.writes('/pulls/9'))
 
     def test_green_pinned_merge_and_branch_delete(self):
         self.run_pr()
