@@ -112,17 +112,22 @@ def snapshot(api, repo, entry, settings):
     return candidates, free, info["private"]
 
 
-def occupancy(registry, settings, api):
+def occupancy(registry, settings, api, stalled):
     """Do not infer another writer's model from a generic workflow title."""
     with closing(registry.connect()) as db:
         jobs = {r[0] for r in db.execute("SELECT job FROM sessions WHERE expires>? AND revoked=0",
                                         (int(time.time()),))}
     for repo in settings["repositories"]:
         for name in ("agent", "status-claimed"):
-            for state in ("queued", "pending", "in_progress"):
+            for state in ("queued", "pending", "requested", "waiting", "in_progress"):
                 path = f"repos/{repo}/actions/workflows/{name}.yml/runs?status={state}&per_page=100"
                 for page in api(path, pages=True):
                     for run in page["workflow_runs"]:
+                        if state != "in_progress" and run.get("created_at"):
+                            age = time.time() - datetime.fromisoformat(run["created_at"]).timestamp()
+                            if age >= 600:
+                                stalled.add(repo)
+                                continue
                         match = re.match(r"Status Claimed #([1-9]\d*)\b", run["display_title"])
                         if match and name == "status-claimed":
                             key = f"{repo}#{match[1]}@"
@@ -140,7 +145,7 @@ def recover_pending(registry, settings, api):
         for row in rows:
             repo, issue = row["job"].split("@")[0].split("#")
             entry = settings["repositories"].get(repo)
-            if entry:
+            if entry and entry["implement"] and registry.enabled(repo):
                 base = f"repos/{repo}/issues/{issue}"
                 events = all_items(api, base + "/events?per_page=100")
                 changes = [e for e in events if e["event"] in ("labeled", "unlabeled")
@@ -163,14 +168,16 @@ def tick(registry, path, apply, api=github):
             shadow = Registry(tmp, registry.source)
             with closing(registry.connect()) as src, closing(shadow.connect()) as dst:
                 src.backup(dst)
+            shadow.controls = registry.controls
             registry = shadow
-        if not occupancy(registry, settings, api):
+        stalled = set()
+        if not occupancy(registry, settings, api, stalled):
             return [{"deferred": "unaccounted active workflow"}]
         if apply:
             recover_pending(registry, settings, api)
         candidates, free, private = [], {}, {}
         for repo, entry in settings["repositories"].items():
-            if entry["implement"]:
+            if entry["implement"] and repo not in stalled and registry.enabled(repo):
                 rows, free[repo], private[repo] = snapshot(api, repo, entry, settings)
                 candidates.extend(rows)
         decisions = []
@@ -196,6 +203,7 @@ def tick(registry, path, apply, api=github):
                 overlay = config.load_remote_models_config(repo, cfg, api, runner=registry.source)
                 try:
                     sid, _, _ = registry.allocate(f"{repo}#{num}@pending", role,
+                                                  repo_limit=settings["repositories"][repo].get("lanes"),
                                                   lanes=settings["lanes"], reserve=True, overlay=overlay)
                 except ValueError as error:
                     if str(error) in ("capacity exhausted", "job already reserved"):

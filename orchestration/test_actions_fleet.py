@@ -97,6 +97,31 @@ class FleetActions(unittest.TestCase):
     def pick(self, apply=True):
         return tick(self.registry, self.path, apply, self.api)
 
+    def test_external_controls(self):
+        controls = self.registry.controls = Mock()
+        controls.enabled.return_value = False
+        self.assertEqual(self.pick(), [])
+        controls.enabled.return_value = True
+        controls.held.return_value = True
+        self.assertEqual(self.pick(False), [])
+        controls.held.return_value = False
+        self.pick()
+        controls.enabled.return_value = False
+        with self.assertRaises(PermissionError):
+            self.broker.exchange("identity")
+
+    def test_repo_lane_limit(self):
+        self.path.write_text(INSTALLATION + "lanes = 1\n")
+        self.registry.allocate("example/app#123@1", "round:1")
+        self.assertEqual(self.pick(), [])
+
+    def test_old_queued_run_stalls_only_its_repository(self):
+        def queued(path, **kwargs):
+            if "status=queued" in path:
+                return [dict(workflow_runs=[dict(created_at="2020-01-01T00:00:00Z")])]
+            return self.api(path, **kwargs)
+        self.assertEqual(tick(self.registry, self.path, True, queued), [])
+
     def test_claim_to_gateway(self):
         self.assertFalse(self.pick(False)[0]["applied"])
         self.assertFalse(self.writes or self.registry.status())
@@ -319,3 +344,20 @@ class FleetActions(unittest.TestCase):
         from fleet.picker import trusted
         with self.assertRaisesRegex(RuntimeError, "HTTP 503"):
             trusted(REPO, {"user":{"login":"visitor"}}, {}, Mock(side_effect=RuntimeError("HTTP 503")))
+
+class InstallationTests(unittest.TestCase):
+    def test_listener_requires_tls_on_private_interface(self):
+        from fleet.gateway import server
+        for addr in ("192.168.1.5", "0.0.0.0", "8.8.8.8"):
+            with self.assertRaises(ValueError):
+                server(None, 0, listen=addr)
+        with self.assertRaises(ValueError):
+            server(None, 0, key="only-key")
+
+    def test_installation_transport(self):
+        from fleet.cli import transport
+        from fleet.picker import github
+        self.assertIs(transport(None), github)
+        with patch("importlib.import_module") as load:
+            self.assertIs(transport("installation_api"), load.return_value.github)
+            load.assert_called_once_with("installation_api")

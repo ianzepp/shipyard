@@ -1,6 +1,8 @@
-"""Loopback-only inference endpoint. Management operations stay local."""
+"""Loopback or private TLS inference endpoint. Management operations stay local."""
 import http.client
 import json
+import ipaddress
+import ssl
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -105,8 +107,29 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(b"data: " + json.dumps(data).encode() + b"\n\n")
 
 
-def server(registry, port, broker=None):
-    service = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+def server(registry, port, broker=None, *, listen="127.0.0.1", cert=None, key=None):
+    address = ipaddress.IPv4Address(listen)
+    if address.is_unspecified or address.is_multicast or not address.is_private:
+        raise ValueError("expected a local or private IPv4 interface")
+    if bool(cert) != bool(key) or not address.is_loopback and not cert:
+        raise ValueError("remote listeners require a TLS certificate and key")
+    context = None
+    if cert:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key)
+
+    class Listener(ThreadingHTTPServer):
+        def finish_request(self, request, client_address):
+            if context is None:
+                return super().finish_request(request, client_address)
+            request.settimeout(30)
+            try:
+                with context.wrap_socket(request, server_side=True) as stream:
+                    super().finish_request(stream, client_address)
+            except (ssl.SSLError, TimeoutError, ConnectionError):
+                return
+
+    service = Listener((listen, port), Handler)
     service.registry = registry
     service.broker = broker
     return service

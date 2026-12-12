@@ -54,6 +54,7 @@ class Registry:
             raise ValueError("use a private state directory owned by this account")
         self.path = root / "sessions.db"
         self.source = config
+        self.controls = None
         with closing(self.connect()) as db:
             db.executescript("""
             CREATE TABLE IF NOT EXISTS sessions (
@@ -73,6 +74,14 @@ class Registry:
         db = sqlite3.connect(self.path, timeout=10)
         db.row_factory = sqlite3.Row
         return db
+
+    def enabled(self, repo):
+        check = getattr(self.controls, "enabled", None)
+        return check is None or check(repo)
+
+    def held(self, candidate, policy):
+        check = getattr(self.controls, "held", None)
+        return check is not None and check(candidate.provider, candidate.model, policy)
 
     def policy(self):
         if isinstance(self.source, Path):
@@ -101,7 +110,7 @@ class Registry:
             result.append(approved[key])
         return result
 
-    def allocate(self, job, role, *, lanes=None, reserve=False, overlay=None):
+    def allocate(self, job, role, *, lanes=None, reserve=False, overlay=None, repo_limit=None):
         config = self.policy()
         chain = self.routes(role, config, overlay)
         providers = models.materialize_legacy_view(config)["providers"]
@@ -110,6 +119,10 @@ class Registry:
             now = int(time.time())
             active = db.execute("""SELECT job,provider,model,role FROM sessions WHERE
                 (revoked=0 AND expires>?) OR busy_until>?""", (now, now)).fetchall()
+            if repo_limit is not None:
+                prefix = job.split("#")[0] + "#"
+                if sum(row["job"].startswith(prefix) for row in active) >= repo_limit:
+                    raise ValueError("capacity exhausted")
             if lanes is not None and len(active) >= lanes:
                 raise ValueError("capacity exhausted")
             if any(row["job"].split("@")[0].lower() == job.split("@")[0].lower() for row in active):
@@ -117,7 +130,7 @@ class Registry:
             held = {r[0] for r in db.execute("SELECT provider FROM holds WHERE until>?", (now,))}
             for candidate in chain:
                 provider = candidate.provider
-                if provider in held:
+                if provider in held or self.held(candidate, config):
                     continue
                 cap = int(providers[provider].get("slots", 4))
                 if sum(r["provider"] == provider for r in active) >= cap:

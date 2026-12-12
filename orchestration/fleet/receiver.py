@@ -2,7 +2,9 @@
 import http.client
 import json
 import os
+import ssl
 import sys
+from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 import runner_session
@@ -13,7 +15,12 @@ def request(url, token, method):
     target = urlsplit(url)
     if target.scheme != "https" or target.username or target.fragment or not token:
         raise ValueError("invalid exchange endpoint")
-    conn = http.client.HTTPSConnection(target.hostname, target.port, timeout=30)
+    context = ssl.create_default_context()
+    ca = Path.home() / ".config/shipyard/fleet-ca.pem"
+    if method == "POST" and ca.is_file():
+        context.load_verify_locations(cafile=str(ca))
+        os.environ["NODE_EXTRA_CA_CERTS"] = str(ca)
+    conn = http.client.HTTPSConnection(target.hostname, target.port, timeout=30, context=context)
     try:
         path = target.path + ("?" + target.query if target.query else "")
         conn.request(method, path, headers={"Authorization": "Bearer " + token})
