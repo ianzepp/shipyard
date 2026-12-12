@@ -29,6 +29,14 @@ def stage_open(item, stage, *, manual=False):
             and not protected(item) and (manual or stage in names(item)))
 
 
+HEAVY_HINTS = frozenset({"agent:t0", "agent:t1"})
+
+
+def heavy_round_one(labels):
+    """Priority orders the queue. Only explicit tier labels request extra effort."""
+    return not HEAVY_HINTS.isdisjoint(labels)
+
+
 def selectable(labels, gate='language', ruled='language:ruled'):
     return not (labels & HOLDS or (gate and gate in labels and ruled not in labels)
                 or any(label == 'peer' or label.startswith('peer:') for label in labels))

@@ -2,6 +2,8 @@
 
 This opt-in round-one path replaces the standalone picker for an installation. A single Shipyard deployment owns its database, model policy, private runner capacity, GitHub App identity and repository allowlist. Use separate installations for independent quota pools.
 
+Round one defaults to `round:1`. Apply `agent:t0` or `agent:t1` before claiming to request `round:1:heavy`. Priority, release blockers, language rulings, RSI and split labels do not request heavy work. Queue priority and eligibility checks still apply. Changing the selected role before redemption invalidates the pending handoff.
+
 ## Prepare the installation
 
 Install the dependencies in `fleet/requirements.txt` in the control plane Python environment. The receiver needs only Python 3.11 or later. Supply short-lived GitHub App authentication through the existing Shipyard forge transport. The picker needs repository configuration, issue, pull request and Actions reads and issue label writes. The gateway needs reads only. Never use an operator account for automated writes. Arrange refresh for long-lived services through the installation's credential provider.

@@ -30,10 +30,7 @@ def github(path, *, data=None, pages=False, delete=False):
 
 
 def role_for(labels):
-    heavy = {"agent:t0", "agent:t1", "language:ruled", "rsi", "split"}
-    if labels & (heavy | allocation.RELEASE_BLOCKER_LABELS | allocation.P0_LABELS | allocation.P1_LABELS):
-        return "round:1:heavy"
-    return "round:1"
+    return "round:1:heavy" if lifecycle.heavy_round_one(labels) else "round:1"
 
 
 def eligible(repo, item, cfg, read, *, claimed=False):
