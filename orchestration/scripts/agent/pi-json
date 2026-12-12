@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import config as shipyard_config
 import models
 import drivers
+from output_schema import validate_schema
 
 # Exit codes of a gtimeout kill (124 = timeout, 137 = -k SIGKILL, 143 = SIGTERM).
 KILL_EXIT_CODES = {124, 137, 143}
@@ -272,6 +273,9 @@ def main():
 
     with open(prompt_file, encoding="utf-8", errors="replace") as pf:
         base_prompt = pf.read()
+    # Triage must reject unusable answers while correction and fallback are
+    # still available. Other callers keep their existing required-key checks.
+    triage_schema = json.loads(schema_text) if role == "triage" and not raw_mode else None
     candidates, skipped_cooled = filter_cooled_candidates(candidates)
     for sc, rem_s in skipped_cooled:
         print(f"pi-json: skipping {sc.route}/{sc.model} (cooldown {rem_s}s remaining)", file=sys.stderr)
@@ -415,20 +419,28 @@ def main():
                     return
 
                 obj = extract_json(reply_text)
-                missing = []
-                if isinstance(obj, dict) and schema_text is not None:
+                why = ""
+                if not isinstance(obj, dict):
+                    why = f"not a JSON object ({len(reply_text)} bytes)"
+                elif triage_schema is not None:
+                    try:
+                        validate_schema(obj, triage_schema)
+                    except ValueError as exc:
+                        why = str(exc)
+                else:
                     try:
                         req = json.loads(schema_text).get("required") or []
                         missing = [k for k in req if k not in obj]
+                        if missing:
+                            why = f"missing required key(s): {', '.join(missing)}"
                     except ValueError:
                         pass
-                if isinstance(obj, dict) and not missing:
+                if not why:
                     with open(out_file, "w") as f:
                         json.dump({"structured_output": obj, "model": model, "thinking": thinking}, f)
                     run_succeeded = True
                     return
 
-                why = f"missing required key(s): {', '.join(missing)}" if missing else f"not a JSON object ({len(reply_text)} bytes)"
                 print(f"pi-json: invalid reply ({why} after {elapsed} s)", file=sys.stderr)
                 last_rc = 2
                 if not json_retried:
@@ -441,8 +453,10 @@ def main():
                         time.sleep(5)
                         continue
                     print("pi-json: not enough invocation time for invalid-reply retry", file=sys.stderr)
-                sys.stderr.write(reply_text[-1500:])
+                if triage_schema is None:
+                    sys.stderr.write(reply_text[-1500:])
                 if has_fallback:
+                    print(f"pi-json: {model} invalid reply; falling back to next candidate", file=sys.stderr)
                     break
                 sys.exit(2)
 

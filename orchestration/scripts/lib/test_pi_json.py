@@ -156,6 +156,83 @@ order = 2
         self.assertTrue(all(not Path(call.args[1]).exists() for call in run.call_args_list))
         self.assertEqual(json.loads(self.out.read_text())['structured_output'], {'ok': True})
 
+    def run_triage(self, replies):
+        self.save_main('''[providers.first]
+driver = "command"
+command = ["/bin/true"]
+[providers.second]
+driver = "command"
+command = ["/bin/true"]
+[[roles]]
+name = "triage"
+provider = "first"
+model = "m"
+order = 1
+[[roles]]
+name = "triage"
+provider = "second"
+model = "m"
+order = 2
+''')
+        schema = SCRIPT.parents[1] / 'triage/schema.json'
+        module = runpy.run_path(str(SCRIPT))
+        attempts = []
+        def respond(candidate, prompt, **kwargs):
+            attempts.append((candidate.provider, Path(prompt).read_text()))
+            return subprocess.CompletedProcess([], 0, json.dumps(replies[len(attempts) - 1]), '')
+        argv = [str(SCRIPT), '--role', 'triage', str(self.prompt), str(schema), str(self.out)]
+        import io
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+             mock.patch.object(sys, 'argv', argv), mock.patch.object(sys, 'stderr', new_callable=io.StringIO) as log, \
+             mock.patch.object(module['time'], 'sleep'), mock.patch.object(module['drivers'], 'run', respond):
+            try:
+                module['main']()
+                code = 0
+            except SystemExit as exc:
+                code = exc.code
+        return code, attempts, log.getvalue()
+
+    def triage_answer(self):
+        return dict(asks='Fix parsing', cto_close='none', failed_pr_route='none',
+                    done_on_main='no', done_evidence='', premise_valid=True, premise_note='',
+                    language_change=False, ask_clear=True, how_clear=True, one_job=True, size='m',
+                    prerequisites=[], operator_question='', tree_check='checked', cross_check='none',
+                    priority='p2', p0=False, agent_tier='t2', illegal_done_when=[])
+
+    def test_triage_invalid_fields_retry_then_fallback_and_record(self):
+        good = self.triage_answer()
+        code, attempts, log = self.run_triage([
+            dict(good, ask_clear='private reply'), dict(good, size='private reply'), good])
+        self.assertEqual(code, 0, log)
+        self.assertEqual([a[0] for a in attempts], ['first', 'first', 'second'])
+        self.assertIn('$.ask_clear: expected boolean', attempts[1][1])
+        self.assertNotIn('previous reply was invalid', attempts[2][1])
+        self.assertIn('$.size: schema enum mismatch', log)
+        self.assertNotIn('private reply', log)
+        self.assertIn('attempts=3', log)
+        self.assertEqual(json.loads(self.out.read_text())['model'], 'second/m')
+        verdict = self.root / 'verdict'
+        proc = subprocess.run([sys.executable, str(SCRIPT.parents[1] / 'triage/triage-post'),
+                               'record', str(self.out)], cwd=self.repo, capture_output=True, text=True,
+                              env=dict(self.env, ISSUE='42', RUN_ID='1', RUN_URL='', VERDICT_FILE=str(verdict)))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(verdict.read_text(), 'ready')
+
+    def test_triage_exhaustion_has_no_verdict_or_reply_leak(self):
+        good = self.triage_answer()
+        code, attempts, log = self.run_triage([
+            dict(good, prerequisites=[True]),
+            dict(good, illegal_done_when=[dict(line='private reply', reason='', replacement=False)]),
+            dict(good, **{'private reply': True}), dict(good, refs=['private reply'])])
+        self.assertEqual(code, 2, log)
+        self.assertEqual([a[0] for a in attempts], ['first', 'first', 'second', 'second'])
+        self.assertIn('$.prerequisites[0]: expected integer', log)
+        self.assertIn('$.illegal_done_when[0].replacement', log)
+        self.assertIn('$.refs: expected string', log)
+        self.assertNotIn('private reply', log)
+        self.assertIn('ok=False', log)
+        self.assertFalse(self.out.exists())
+
     def test_provider_usage_limit_falls_back_without_delay(self):
         stub = self.bin / 'pi'
         stub.write_text('''#!/usr/bin/env python3
