@@ -296,3 +296,26 @@ class FleetActions(unittest.TestCase):
             self.assertFalse(delete)
             return [[event]] if pages else dict(self.item(), assignees=[{"login":"operator"}])
         recover_pending(self.registry, installation(self.path), forge)
+
+    def test_public_noncollaborator_does_not_block_other_work(self):
+        def forge(path, **kwargs):
+            if path == "repos/example/app":
+                return dict(id=7, default_branch="main", private=False)
+            if path.endswith("/collaborators/visitor/permission"):
+                raise RuntimeError("HTTP 404")
+            if path.endswith("/collaborators/maintainer/permission"):
+                return {"permission": "maintain"}
+            writer = dict(self.item(), user={"login": "maintainer"})
+            if "labels=status%3Apick" in path:
+                return [[dict(self.item(), number=56, user={"login":"visitor"}), writer]]
+            if path.endswith("issues/55"):
+                return writer
+            return self.api(path, **kwargs)
+        rows = tick(self.registry, self.path, True, forge)
+        self.assertEqual([r["issue"] for r in rows], [55])
+        self.assertEqual(self.writes, ["repos/example/app/issues/55/labels"])
+
+    def test_permission_service_error_propagates(self):
+        from fleet.picker import trusted
+        with self.assertRaisesRegex(RuntimeError, "HTTP 503"):
+            trusted(REPO, {"user":{"login":"visitor"}}, {}, Mock(side_effect=RuntimeError("HTTP 503")))

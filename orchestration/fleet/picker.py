@@ -59,8 +59,13 @@ def trusted(repo, item, cfg, read):
         return False
     if login in config.trusted_bots(cfg=cfg):
         return True
-    perm = read(f"repos/{repo}/collaborators/{quote(login, safe='')}/permission")
-    return perm["permission"] in {"admin", "maintain", "write"}
+    try:
+        perm = read(f"repos/{repo}/collaborators/{quote(login, safe='')}/permission")
+    except RuntimeError as error:
+        if not re.search(r"\b404\b", str(error)):
+            raise
+        return False
+    return perm.get("permission") in {"admin", "maintain", "write"}
 
 
 def all_items(api, path):
