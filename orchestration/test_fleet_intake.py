@@ -88,6 +88,21 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(self.run_pass(), [])
         self.assertFalse(self.writes)
 
+    def test_missing_dependency_does_not_starve_later_candidates(self):
+        self.issues = [dict(self.item(), body="Depends on #123"), self.item(2)]
+        error = "HTTP 404"
+
+        def api(path, **kwargs):
+            if path.endswith("/issues/123"):
+                raise RuntimeError(error)
+            return self.api(path, **kwargs)
+
+        self.assertEqual([d["issue"] for d in tick(self.registry, self.path, False, api)], [2])
+        error = "HTTP 403"
+        with self.assertRaises(RuntimeError):
+            tick(self.registry, self.path, True, api)
+        self.assertFalse(self.writes)
+
     def test_pagination_busy_and_batch(self):
         self.prs = [{"head": {"ref": "agent/issue-4"}}]
         self.issues = [self.item(n, 901+n) for n in (1, 2, 3, 4, 3)]

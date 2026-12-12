@@ -1,6 +1,7 @@
 """Opt-in GitHub intake. Only add status:triage to untouched, eligible issues."""
 from datetime import datetime
 import fcntl
+import re
 import time
 
 import config
@@ -33,6 +34,16 @@ def settings_for(repo, settings, api):
             and runner_session.gateway_matches(cfg.get("repo", {}).get("fleet_gateway"), settings["gateway"])):
         return cfg
     return None
+
+
+def read_issue(api, path):
+    """A missing issue or dependency holds this candidate only."""
+    try:
+        return api(path)
+    except RuntimeError as exc:
+        if not re.search(r"\bHTTP\s+404\b", str(exc)):
+            raise
+        return None
 
 
 def tick(registry, path, apply, api=github):
@@ -74,9 +85,9 @@ def tick(registry, path, apply, api=github):
             if cfg is None or num in pull_state(api, repo, cfg)[0]:
                 continue
             base = f"repos/{repo}/issues/{num}"
-            current = api(base)
-            if (current["number"] != num or not eligible(current, author, cutoff)
-                    or lifecycle.blocked(current, repo, lambda n: api(f"repos/{repo}/issues/{n}"))
+            current = read_issue(api, base)
+            if (not current or current["number"] != num or not eligible(current, author, cutoff)
+                    or lifecycle.blocked(current, repo, lambda n: read_issue(api, f"repos/{repo}/issues/{n}"))
                     or not private and not trusted(repo, current, cfg, api)):
                 continue
             if apply:
