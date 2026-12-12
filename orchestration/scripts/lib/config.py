@@ -263,12 +263,13 @@ def scheduled_workflows(repo_root: str | Path | None = None, *, cfg: dict | None
     if not isinstance(workflows, dict):
         raise ValueError("workflows must be a table")
     result = []
-    for workflow, settings in workflows.items():
+    for name, settings in workflows.items():
         if not isinstance(settings, dict):
             raise ValueError("workflow settings must be a table")
         if "every" not in settings:
             continue
-        if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._-]*\.ya?ml", workflow) or ".." in workflow:
+        workflow = settings.get("workflow", name)
+        if not isinstance(workflow, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._-]*\.ya?ml", workflow) or ".." in workflow:
             raise ValueError(f"unsafe workflow filename: {workflow!r}")
         enabled = settings.get("enabled", True)
         if not isinstance(enabled, bool):
@@ -286,6 +287,12 @@ def scheduled_workflows(repo_root: str | Path | None = None, *, cfg: dict | None
             raise ValueError("invalid workflow ref or inputs")
         if any(not isinstance(v, (str, int, float, bool)) for v in inputs.values()):
             raise ValueError("workflow inputs must be scalar values")
+        if "workflow" in settings:
+            if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,79}", name):
+                raise ValueError("invalid schedule name")
+            if "shipyard_job" in inputs:
+                raise ValueError("shipyard_job is reserved for the schedule name")
+            inputs = {**inputs, "shipyard_job": name}
         result.append({"workflow": workflow, "every": every, "interval_s": interval,
                        "enabled": enabled, "ref": ref,
                        "inputs": {str(k): str(v).lower() if isinstance(v, bool) else str(v) for k, v in inputs.items()}})

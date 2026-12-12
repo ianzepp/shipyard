@@ -4,11 +4,13 @@ from datetime import datetime
 ACTIVE = frozenset({'queued', 'in_progress', 'waiting', 'pending', 'requested'})
 
 
-def history(runs, ref):
+def history(runs, ref, job=None):
     if not isinstance(runs, list):
         raise ValueError('expected workflow_runs array')
     latest = None
     for run in runs:
+        if job is not None and run.get('display_title') != job:
+            continue
         if run['status'] in ACTIVE:
             return True, None
         if run.get('head_branch') != ref.removeprefix('refs/heads/') or run.get('conclusion') == 'skipped':
@@ -33,6 +35,7 @@ def dispatch_due(cfg, now, force, read_history, dispatch, report, *, propagate=(
     workflows = cfg.get('workflows', {})
     if not isinstance(workflows, dict):
         raise ValueError('workflows must be a table')
+    histories = {}
     dispatched = 0
     for name, settings in sorted(workflows.items()):
         try:
@@ -40,7 +43,11 @@ def dispatch_due(cfg, now, force, read_history, dispatch, report, *, propagate=(
             if not entries:
                 continue
             entry = entries[0]
-            active, latest = history(read_history(name), entry['ref'])
+            workflow = entry['workflow']
+            if workflow not in histories:
+                histories[workflow] = read_history(workflow)
+            job = name if 'workflow' in settings else None
+            active, latest = history(histories[workflow], entry['ref'], job)
             if due(active, latest, now, entry['interval_s'], force):
                 dispatch(entry, latest)
                 dispatched += 1

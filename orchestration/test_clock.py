@@ -68,6 +68,35 @@ class CadenceTests(unittest.TestCase):
         self.assertEqual(len(self.run_cadence([run(20, conclusion='skipped')])), 1)
         self.assertEqual(len(self.run_cadence([run(20, ref='other')])), 1)
 
+    def test_shared_workflow_tracks_independent_enabled_jobs(self):
+        def schedule(target, **extra):
+            return dict(workflow='corpus.yml', every='6h', inputs={'target': target}) | extra
+        cfg = {'workflows': {
+            'go': schedule('go'), 'rust': schedule('rust'), 'swift': schedule('swift', enabled=False),
+            'ts': schedule('ts'), 'python': schedule('python', every='off'),
+        }}
+        runs = [
+            dict(display_title='go', status='queued'),
+            dict(display_title='rust', status='completed', head_branch='main', created_at=timestamp(20)),
+            dict(display_title='ts', status='completed', head_branch='main', created_at=timestamp(24000)),
+        ]
+        for force, expected in [(False, ['ts']), (True, ['rust', 'ts'])]:
+            with patch.object(clock, 'api', return_value={'workflow_runs': runs}) as api:
+                clock.cadence('o/r', False, force, cfg=cfg)
+            calls = api.call_args_list
+            self.assertEqual(len(calls), 1 + len(expected))
+            self.assertIn('/workflows/corpus.yml/runs?', calls[0].args[0])
+            for call, target in zip(calls[1:], expected):
+                self.assertEqual(call.args, ('repos/o/r/actions/workflows/corpus.yml/dispatches', 'POST',
+                    {'ref': 'main', 'inputs': {'shipyard_job': target, 'target': target}}))
+
+    def test_invalid_named_schedules(self):
+        for override in [dict(workflow='../unsafe.yml'), dict(workflow=1), dict(enabled='false'),
+                         dict(inputs={'shipyard_job': 'other'})]:
+            settings = {'workflow': 'run.yml', 'every': '6h', **override}
+            with self.assertRaises(ValueError):
+                clock.config.scheduled_workflows(cfg={'workflows': {'job': settings}})
+
     def test_isolation_and_missing_config(self):
         calls = []
         def api(endpoint, method='GET', body=None, **kw):
