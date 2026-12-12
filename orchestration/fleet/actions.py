@@ -83,7 +83,7 @@ class Broker:
         from .picker import eligible, role_for
         cfg = lifecycle.repository_settings(repo, self.read)
         item = self.read(f"repos/{repo}/issues/{issue}")
-        if (cfg.get("repo", {}).get("fleet_gateway") != gateway or
+        if (not runner_session.gateway_matches(cfg.get("repo", {}).get("fleet_gateway"), gateway) or
                 not eligible(repo, item, cfg, self.read, claimed=True)):
             raise PermissionError
         role = role_for(lifecycle.names(item))

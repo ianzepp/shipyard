@@ -122,6 +122,14 @@ class FleetActions(unittest.TestCase):
             return self.api(path, **kwargs)
         self.assertEqual(tick(self.registry, self.path, True, queued), [])
 
+    def test_private_gateway_pin(self):
+        import hashlib
+        self.settings = SETTINGS.replace(URL, "sha256:" + hashlib.sha256(URL.encode()).hexdigest())
+        self.assertTrue(self.pick())
+        self.settings = SETTINGS.replace(URL, "sha256:" + "0" * 64)
+        with self.assertRaises(PermissionError):
+            self.broker.exchange("identity")
+
     def test_claim_to_gateway(self):
         self.assertFalse(self.pick(False)[0]["applied"])
         self.assertFalse(self.writes or self.registry.status())

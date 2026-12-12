@@ -76,3 +76,5 @@ For installations with separate App identities per organization, both serve and 
 Set an optional positive `lanes` ceiling inside a repository entry for a dedicated runner pool. Pending claims count against both ceilings. Queued workflows older than ten minutes suspend new allocations for that repository. Unaccounted running work still defers the fleet pass.
 
 The transport module may also expose `enabled(repo)` for external pause and drain controls and `held(provider, model, policy)` for shared quota holds. Both checks run during selection and again before a pending grant is issued. A held reservation cannot change models at redemption.
+
+For a public repository, set the caller input `fleet_gateway` to `${{ vars.SHIPYARD_FLEET_GATEWAY }}` and store the exact HTTPS URL as an Actions variable. Set the TOML value to `sha256:` followed by the lowercase SHA-256 hex digest of that URL without a trailing newline. The picker, broker and worker all validate the pin. This avoids publishing the literal address in source. A digest does not protect a secret.

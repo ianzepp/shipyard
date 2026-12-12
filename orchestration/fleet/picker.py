@@ -12,6 +12,7 @@ import allocation
 import config
 import gh_tokens
 import lifecycle
+import runner_session
 from .actions import installation
 from .registry import Registry
 
@@ -91,7 +92,7 @@ def snapshot(api, repo, entry, settings):
     if info["id"] != entry["id"] or info["default_branch"] != "main":
         raise ValueError("repository identity mismatch")
     cfg = lifecycle.repository_settings(repo, api)
-    if cfg.get("repo", {}).get("fleet_gateway") != settings["gateway"]:
+    if not runner_session.gateway_matches(cfg.get("repo", {}).get("fleet_gateway"), settings["gateway"]):
         raise ValueError(f"{repo} has not opted into this gateway")
     busy, free = capacity(api, repo, cfg)
     candidates = []
@@ -188,7 +189,7 @@ def tick(registry, path, apply, api=github):
                 if not free[repo]:
                     continue
                 cfg = lifecycle.repository_settings(repo, api)
-                if cfg.get("repo", {}).get("fleet_gateway") != settings["gateway"]:
+                if not runner_session.gateway_matches(cfg.get("repo", {}).get("fleet_gateway"), settings["gateway"]):
                     continue
                 busy, available = capacity(api, repo, cfg)
                 if not available:
