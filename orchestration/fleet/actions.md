@@ -80,3 +80,17 @@ Set an optional positive `lanes` ceiling inside a repository entry for a dedicat
 The transport module may also expose `enabled(repo)` for external pause and drain controls and `held(provider, model, policy)` for shared quota holds. Both checks run during selection and again before a pending grant is issued. A held reservation cannot change models at redemption.
 
 For a public repository, set the caller input `fleet_gateway` to `${{ vars.SHIPYARD_FLEET_GATEWAY }}` and store the exact HTTPS URL as an Actions variable. Set the TOML value to `sha256:` followed by the lowercase SHA-256 hex digest of that URL without a trailing newline. The picker, broker and worker all validate the pin. This avoids publishing the literal address in source. A digest does not protect a secret.
+
+## Author intake
+
+Add an optional table to installation.toml to send issues from a trusted GitHub user to the normal label-driven triage workflow. Use the numeric GitHub user ID, independent of account renames.
+
+```toml
+[intake]
+author_id = 123456
+grace_minutes = 15
+```
+
+Run `fleet intake --installation installation.toml` with the same global models, state and transport options as the picker. Preview is the default. Schedule with `--apply` alongside the picker after verifying the preview. The installation batch limit applies separately to intake. Existing backlog is eligible, oldest first. Age is measured from creation and must strictly exceed the grace period. Editing the description does not restart the clock.
+
+Only open, unlocked, unassigned, unlabeled leaf issues without dependency holds or linked open work qualify. Any label or assignment keeps an issue out while present. The pass rechecks live issue state, respects repository drain and triage switches, and only adds `status:triage`. A repository must have its triage workflow installed. No intake occurs without the table.
