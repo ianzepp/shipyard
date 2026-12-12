@@ -13,6 +13,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
 import drivers
 import models
+import runner_session
 
 # Exit codes of a gtimeout kill (124 = timeout, 137 = -k SIGKILL, 143 = SIGTERM).
 KILL_EXIT_CODES = {124, 137, 143}
@@ -25,6 +26,8 @@ USAGE_LIMIT_RE = re.compile(
 
 
 def resolve(lane):
+    if runner_session.enabled():
+        return [runner_session.candidate()], None
     ref = os.environ.get('SHIPYARD_TRUSTED_REF') or ('origin/main' if os.environ.get('GITHUB_EVENT_NAME') == 'pull_request' else None)
     cfg = drivers.load_config(trusted_ref=ref)
     if lane in models.configured_tiers(cfg):
@@ -118,7 +121,7 @@ def run_candidates(candidates, prompt, trusted, events):
                 )
             else:
                 print(f"run-driver: {model} failed ({cause}); no candidate left", file=sys.stderr)
-            return index, result.returncode or (1 if (len(candidates) > 1 or is_usage_limit) else 0), fallback_used
+            return index, result.returncode or (1 if (runner_session.enabled() or len(candidates) > 1 or is_usage_limit) else 0), fallback_used
         print(f"run-driver: {model} failed ({cause}); falling back to next candidate", file=sys.stderr)
         fallback_used = True
     raise AssertionError('no candidates')
@@ -142,7 +145,10 @@ def main():
     snapshot, prompt, actions, final, usage = sys.argv[1:]
     with open(snapshot) as f:
         data = json.load(f)
-    candidates = [candidate_from(row) for row in data['candidates']]
+    if runner_session.enabled():
+        candidates = [runner_session.candidate()]
+    else:
+        candidates = [candidate_from(row) for row in data['candidates']]
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     events = subprocess.Popen([sys.executable, str(Path(__file__).with_name('pi-events')), actions, final, usage],
                               stdin=subprocess.PIPE, text=True,
