@@ -566,7 +566,26 @@ three table flags are true. Run
 `orchestration/clock --repos-file /path/repos.toml --dry-run` to preview writes. `--no-cadence` and `--no-sweep` disable each
 responsibility; `--force` ignores cadence age but never active runs. Cadences
 come from each repository's `main:.github/shipyard/config.toml` `[workflows]`
-table. The watchdog recovers stale claims, labels orphaned managed PRs stuck,
+table. A filename key schedules a single workflow as before. To share one file
+across schedules, give each job a unique name and specify the workflow file.
+
+```toml
+[workflows.corpus-rust]
+workflow = "corpus.yml"
+enabled = true
+every = "6h"
+inputs = { target = "rust" }
+```
+
+Named schedules require a string dispatch input `shipyard_job` and
+`run-name: ${{ inputs.shipyard_job }}` on the receiving workflow. Shipyard
+supplies the name and matches it exactly against the GitHub run title.
+Use named schedules for all jobs sharing that file. The history window
+must cover the longest interval across those jobs. Set `enabled = false`
+to stop new scheduled dispatches, including forced ticks, while retaining
+the interval. This does not cancel runs or disable manual dispatch.
+
+The watchdog recovers stale claims, labels orphaned managed PRs stuck,
 and nudges eligible managed PRs when the corresponding caller exists. It also
 checks configured pass labels when `pass.yml` exists: if no pass run is active,
 it dispatches at most one open, unblocked, non-human-held, unfinished parent per
