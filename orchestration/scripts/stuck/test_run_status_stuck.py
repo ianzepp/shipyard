@@ -21,7 +21,7 @@ SHA = 'a' * 40
 
 class RecoveryTests(unittest.TestCase):
     def setUp(self):
-        self.pr = {'state': 'open', 'draft': False, 'head': {'repo': {'full_name': 'org/repo'}, 'ref': 'shipyard/issue-7', 'sha': SHA},
+        self.pr = {'base': {'ref': 'main'}, 'state': 'open', 'draft': False, 'head': {'repo': {'full_name': 'org/repo'}, 'ref': 'shipyard/issue-7', 'sha': SHA},
                    'assignees': [], 'labels': [{'name': 'status:stuck'}], 'user': {'login': 'agent'},
                    'mergeable': True, 'mergeable_state': 'clean'}
         self.issue = {'state': 'open', 'assignees': [], 'labels': []}
@@ -93,6 +93,15 @@ class RecoveryTests(unittest.TestCase):
         self.model_mock.side_effect = diagnose
         runner.main()
         self.assertFalse(self.writes())
+
+    def test_missing_and_skipped_nested_review_hold_even_with_green_fmt(self):
+        for reviews in ([], [dict(name='pr-review / pr-review / pr-review',
+                                  status='completed', conclusion='skipped')]):
+            with self.subTest(reviews=reviews):
+                self.calls.clear()
+                self.checks = [dict(name='fmt', status='completed', conclusion='success')] + reviews
+                runner.main()
+                self.assert_human('pr-review')
 
     def test_merge(self):
         runner.main()
@@ -177,7 +186,12 @@ class RecoveryTests(unittest.TestCase):
                                ({'labels': [{'name': 'gate'}]}, 'unruled gate')]:
             with self.subTest(reason=reason):
                 self.calls.clear(); old = copy.deepcopy(self.issue); self.issue.update(update)
-                runner.main(); self.assert_human(reason); self.issue = old
+                runner.main()
+                if reason == 'assignees':
+                    self.assertEqual(self.writes(), [])
+                else:
+                    self.assert_human(reason)
+                self.issue = old
 
     def test_loop_and_already_human(self):
         self.comments = [{'user': {'login': 'bot'}, 'body': '<!-- stuck-outcome: close run:1 -->'}]
@@ -230,7 +244,8 @@ class RecoveryTests(unittest.TestCase):
 
     def test_latest_status_per_context(self):
         self.checks.clear()
-        self.statuses = [{'context': 'CI', 'state': 'success'},
+        self.statuses = [{'context': 'pr-review', 'state': 'success'},
+                         {'context': 'CI', 'state': 'success'},
                          {'context': 'lint', 'state': 'success'},
                          {'context': 'ci', 'state': 'pending'},
                          {'context': 'CI', 'state': 'failure'}]

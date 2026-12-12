@@ -76,8 +76,8 @@ ROUND=${ROUND:-1}; FEEDBACK=${FEEDBACK:-}
 # Fail closed before comments or dispatch, including when an operator intervenes mid-run.
 guard_issue() {
   local issue_labels
-  issue_labels=$("$SHIPYARD_CLI" api "repos/$REPO/issues/$ISSUE" -q '[.labels[].name] | join("\n")') || { echo "discovery lookup failed; refusing to run" >&2; exit 2; }
-  if printf '%s\n' "$issue_labels" | grep -Fxq "status:ignore"; then exit 0; fi
+  issue_labels=$("$SHIPYARD_CLI" api "repos/$REPO/issues/$ISSUE" -q 'if .state != "open" or ((.assignees // []) | length) > 0 then "status:ignore" else [.labels[].name] | join("\n") end') || { echo "discovery lookup failed; refusing to run" >&2; exit 2; }
+  if printf '%s\n' "$issue_labels" | grep -Exq "status:ignore|needs:human|needs-human"; then exit 0; fi
 }
 guard_issue
 # Independently enforce the no-PR boundary, including direct workflow dispatches.

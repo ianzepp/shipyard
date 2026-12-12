@@ -18,6 +18,7 @@ from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import config as shipyard_config
+import lifecycle
 import gh_tokens
 
 GATE_LABEL, GATE_RULED_LABEL = shipyard_config.gate_labels()
@@ -138,7 +139,7 @@ def main() -> int:
     if "status:ignore" in existing:
         return 0
     auto_reason = AUTO if AUTO in existing else next((p for p in ("priority:p0", "priority:p1") if p in existing), "")
-    if READY not in existing or not auto_reason:
+    if READY not in existing or not lifecycle.auto_ready(existing):
         print(f"skipping {REPO}#{ISSUE}: requires {READY} plus {AUTO} or priority:p0/p1 (have: {sorted(existing)})")
         return 0
     if is_public and not is_trusted(iss):

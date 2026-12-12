@@ -1,0 +1,82 @@
+import datetime as dt
+import unittest
+from unittest.mock import Mock
+
+import allocation
+import cadence
+import lifecycle
+import reconciliation
+
+
+class ContractTests(unittest.TestCase):
+    def test_human_and_ignore_are_terminal_for_automation(self):
+        for hold in ('needs:human', 'needs-human', 'status:ignore'):
+            issue = {'state': 'open', 'labels': [{'name': hold}, {'name': 'status:pick'}]}
+            self.assertFalse(lifecycle.stage_open(issue, 'status:pick'))
+            self.assertFalse(lifecycle.selectable(lifecycle.names(issue)))
+            self.assertEqual(lifecycle.verification_action(issue, True, lambda: True), 'skip')
+
+    def test_verification_requires_close_ownership(self):
+        issue = {'state': 'closed'}
+        self.assertEqual(lifecycle.verification_action(issue, True, lambda: True), 'reopen')
+        self.assertEqual(lifecycle.verification_action(issue, True, lambda: False), 'comment')
+
+    def test_unknown_and_late_dependencies_are_holds(self):
+        issue = {'number': 10, 'body': 'Depends on ' + ' '.join(f'#{n}' for n in range(1, 10))}
+        read = lambda n: {'state': 'closed' if n < 9 else 'open'}
+        self.assertTrue(lifecycle.blocked(issue, 'o/r', read))
+        self.assertTrue(lifecycle.blocked(issue, 'o/r', lambda n: None))
+        with self.assertRaises(TimeoutError):
+            lifecycle.blocked(issue, 'o/r', Mock(side_effect=TimeoutError))
+        self.assertTrue(lifecycle.blocked(dict(issue, body='Blocked by o/other#1'), 'o/r', read))
+
+    def test_refill_requires_authorization_and_respects_headroom(self):
+        rows = [({'number': n}, {'status:ready', name})
+                for n, name in enumerate(['priority:p2', 'priority:p3', 'status:auto', 'priority:p1'])]
+        for used, expected in [(0, [3, 2]), (1, [3]), (2, [])]:
+            selected = allocation.replenishment(rows, used, 2, 5, lambda i: False, lifecycle.auto_ready)
+            self.assertEqual([i['number'] for _, i, _ in selected], expected)
+
+    def test_rerun_replaces_only_the_same_suite(self):
+        bad = dict(name='build', id=1, status='completed', conclusion='failure', check_suite={'id': 1})
+        good = dict(bad, id=2, conclusion='success')
+        for suite, expected in [(1, 'success'), (2, 'failure')]:
+            runs = [bad, dict(good, check_suite={'id': suite})]
+            results = reconciliation.check_results(runs, [], ['build'])
+            self.assertEqual(results['build'], expected)
+            self.assertEqual('build' in reconciliation.resolve_checks(runs, [], ['build']), suite == 1)
+
+    def test_shared_reconciliation(self):
+        decide = reconciliation.decision
+        self.assertEqual(decide({}), 'wait')
+        self.assertEqual(decide({'review': None}), 'wait')
+        self.assertEqual(decide({'review': 'success'}, hardware=True), 'hold')
+        self.assertEqual(decide({'review': 'success'}, conflict=True), 'conflict')
+        self.assertEqual(decide({'review': 'success'}), 'merge')
+        self.assertEqual(decide({'review': 'failure'}, rounds=2), 'fix')
+        self.assertEqual(decide({'review': 'failure'}, rounds=3), 'bounce')
+
+    def test_clock_filters_branch_and_skips(self):
+        now = dt.datetime.now(dt.timezone.utc)
+        row = dict(status='completed', head_branch='main', created_at=now.isoformat())
+        self.assertFalse(cadence.due(*cadence.history([row], 'refs/heads/main'), now, 60))
+        self.assertTrue(cadence.due(*cadence.history([row], 'other'), now, 60))
+        self.assertTrue(cadence.due(*cadence.history([dict(row, conclusion='skipped')], 'main'), now, 60))
+        self.assertFalse(cadence.due(*cadence.history([dict(row, status='waiting')], 'main'), now, 60, True))
+
+    def test_targeted_allocation_accounts_for_other_owners_and_drains(self):
+        repos = {'o/a': {'implement': True}, 'o/b': {'implement': False, 'reconciler': True},
+                 'o/c': {'implement': True, 'allocator': 'shipyard'}}
+        self.assertEqual([r for r, _ in allocation.fleet_targets(repos)], ['o/a'])
+        self.assertEqual(allocation.fleet_targets(repos, 'o/c'), [])
+        self.assertEqual(allocation.occupancy_repos(repos, ['o/a']), list(repos))
+        self.assertEqual(allocation.fleet_targets({}), [])
+
+    def test_single_bad_schedule_cannot_suppress_other_jobs(self):
+        sent = []
+        errors = []
+        cfg = {'workflows': {'a.yml': {'every': 'bad'}, 'b.yml': {'every': ' Hourly '}}}
+        result = cadence.dispatch_due(cfg, dt.datetime.now(dt.timezone.utc), False, lambda name: [],
+                                      lambda job, last: sent.append(job['workflow']),
+                                      lambda name, exc: errors.append(name))
+        self.assertEqual((result, sent, errors), (1, ['b.yml'], ['a.yml']))

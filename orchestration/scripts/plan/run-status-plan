@@ -21,6 +21,7 @@ from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import config as shipyard_config
+import lifecycle
 import prompts
 import discovery
 import gh_tokens
@@ -145,7 +146,7 @@ def has_open_pr() -> bool:
 
 def post_infra_failure(reason: str) -> int:
     fresh = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
-    if "status:ignore" in {lb["name"] for lb in (fresh.get("labels") or [])}:
+    if lifecycle.protected(fresh):
         return 0
     print(f"::error title=Status Plan did not complete::{reason}", file=sys.stderr)
 
@@ -161,6 +162,8 @@ def post_infra_failure(reason: str) -> int:
 
 def apply_labels() -> str:
     fresh = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
+    if lifecycle.protected(fresh) or fresh.get("state", "open") != "open":
+        return "held"
     existing = {lb["name"] for lb in (fresh.get("labels") or [])}
     if GATE_LABEL in existing and GATE_RULED_LABEL not in existing:
         add_labels(["status:parked"], existing)
@@ -168,7 +171,7 @@ def apply_labels() -> str:
         return f"parked (unruled {GATE_LABEL})"
 
     drop = (LABEL, "status:plan-review", "status:parked", "status:reject", "needs:human", "needs-human", "status:triage", "status:pick", "status:claimed")
-    if "status:auto" in existing:
+    if lifecycle.auto_ready(existing):
         # Remove hold labels before emitting status:ready so status-ready.yml sees clean state.
         remove_labels(drop, existing)
         trigger_label("status:ready", existing)
@@ -200,7 +203,7 @@ def main() -> int:
         print(f"skipping {REPO}#{ISSUE}: issue is {iss.get('state')}")
         return 0
     existing = {lb["name"] for lb in (iss.get("labels") or [])}
-    if "status:ignore" in existing:
+    if lifecycle.protected(iss):
         return 0
     if EVENT_NAME == "issues" and LABEL not in existing:
         print(f"skipping {REPO}#{ISSUE}: {LABEL} already cleared")
@@ -324,12 +327,12 @@ Use only the sections that actually add new information (omit empty sections):
         # Re-verify issue state/label and fetch fresh body right before mutating so concurrent edits or cancels win.
         fresh_iss = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
         fresh_labels = {lb["name"] for lb in (fresh_iss.get("labels") or [])}
-        if "status:ignore" in fresh_labels:
+        if lifecycle.protected(fresh_iss):
             return 0
         if fresh_iss.get("state") != "open":
             print(f"skipping post-plan mutation on {REPO}#{ISSUE}: issue is now {fresh_iss.get('state')}")
             return 0
-        if EVENT_NAME == "issues" and LABEL not in fresh_labels:
+        if LABEL in existing and LABEL not in fresh_labels:
             print(f"skipping post-plan mutation on {REPO}#{ISSUE}: {LABEL} was removed while running")
             return 0
         body_path = out / "issue-body.md"

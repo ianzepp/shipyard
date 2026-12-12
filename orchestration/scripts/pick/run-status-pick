@@ -8,17 +8,16 @@ candidates up to the configured concurrency limit.
 Env: REPO, optional ISSUE, ACTOR, EVENT_NAME, GH_TOKEN, GH_READ_TOKEN,
 RUN_ID, RUN_URL, ORG_TOOLS.
 """
-import base64
 import json
 import os
 import re
 import sys
-import tomllib
 from pathlib import Path
 from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 import config
+import lifecycle
 import gh_tokens
 
 REPO = os.environ["REPO"]
@@ -103,14 +102,7 @@ def read_config():
     override = config.explicit_repo_config()
     if override is not None:
         return config.remote_org_config(REPO, override, api)
-    try:
-        contents = api(f"repos/{REPO}/contents/.github/shipyard/config.toml?ref=main")
-    except RuntimeError as exc:
-        if "404" not in str(exc):
-            raise
-        contents = None
-    cfg = tomllib.loads(base64.b64decode(contents["content"]).decode("utf-8")) if contents else {}
-    return config.remote_org_config(REPO, cfg, api)
+    return lifecycle.repository_settings(REPO, api)
 
 
 def blocked_by(issue):
@@ -168,14 +160,14 @@ def eligible(issue, names, *, public, issues_with_pr, skips, gate, ruled):
         return False
     if issue.get("number") in issues_with_pr:
         return False
-    if HOLD_LABELS & names:
+    if PICK not in names or HOLD_LABELS & names or not lifecycle.selectable(names, gate, ruled):
         return False
     skip = set(skips)
     if gate and ruled in names:
         skip.discard(gate)
     if skip & names:
         return False
-    if blocked_by(issue) != 0:
+    if blocked_by(issue) != 0 or lifecycle.blocked(issue, REPO, lambda n: api(f"repos/{REPO}/issues/{n}")):
         return False
     return not public or is_trusted(issue)
 

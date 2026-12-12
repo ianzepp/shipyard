@@ -65,6 +65,35 @@ model response escalates to `needs:human`, retaining `status:stuck`. Trusted
 `<!-- stuck-outcome:` comments prevent another automatic attempt; remove neither
 label nor marker as a way to silently retry without human investigation.
 
+## Shared execution policy
+
+Fleet adapters and standalone Actions import policy from `orchestration/scripts/lib`.
+Use one writer for each repository and responsibility. During a migration, keep
+the current writer until the replacement can produce the same decisions in a
+disposable repository.
+
+| Module | Decisions | Adapter responsibilities |
+|---|---|---|
+| `lifecycle.py` | Human ownership, selection, dependencies, revision identity, verification outcomes | Read fresh forge state and apply actions |
+| `reconciliation.py` | Required checks, retry budget, merge and recovery decisions | Serialize writes, collect diagnostics and pin merges to the checked commit |
+| `allocation.py` | Ready backlog ranking, refill headroom, repository interleaving and capacity scope | Measure shared lanes and providers, assign a model and claim work |
+| `fleet_models.py` | Project repository models through runner limits | Load and cache policy files |
+| `cadence.py` | Validate schedules, evaluate history and dispatch due jobs | Supply a clock, forge transport and rate limits |
+
+An automated first round requires an open, unassigned `status:pick` issue.
+Withdrawing selection or setting `[repo].implement = false` prevents a new
+round one. A fleet's local implementation switch must also permit new work.
+Repository-scoped allocation does not reserve slots in a separate fleet.
+Keep fleet allocation for repositories sharing provider quotas.
+
+Adapters using the hub registry can set `allocator = "shipyard"` on a
+repository to exclude it from hub allocation and backlog refill. Set
+`reconciler = false` before enabling standalone PR reconciliation. Set
+`scheduler = false` if a different clock handles cadence. These keys are
+in the hub registry. The portable clock uses its own `clock` and
+`reconciler` flags. A repository excluded from hub writes may still
+occupy shared resources.
+
 ## PR reconciliation
 
 The hub reconciler polls open managed PRs on a 90s loop: squash-merge when the

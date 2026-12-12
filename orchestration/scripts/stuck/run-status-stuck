@@ -13,6 +13,8 @@ from urllib.parse import quote
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "lib"))
 import config
+import lifecycle
+import reconciliation
 import drivers
 import gh_tokens
 import models
@@ -58,10 +60,11 @@ def issue_number(pr, repo):
 
 def basic_guard(pr, repo):
     if pr.get('state') != 'open': return 'PR is not open'
+    if (pr.get('base') or {}).get('ref') != 'main': return 'PR does not target main'
     if pr.get('draft'): return 'PR is draft'
     if not issue_number(pr, repo): return 'PR is not a same-repo managed branch'
     if pr.get('assignees'): return 'PR has assignees'
-    if 'needs:human' in labels(pr): return 'PR already needs human attention'
+    if lifecycle.protected(pr): return 'PR already needs human attention'
     return ''
 
 
@@ -213,7 +216,7 @@ def merge_guard(pr, repo, issue, checks, statuses, reviews, comments):
         url = c.get('details_url') or ''
         return bool(run_id.isdigit()
                     and re.search(r'/actions/runs/' + re.escape(run_id) + r'(?:/|$)', url))
-    relevant = [c for c in checks if not is_own_check(c)]
+    relevant = reconciliation.latest_runs(c for c in checks if not is_own_check(c))
     for c in relevant:
         if c.get('status') != 'completed' or c.get('conclusion') not in GOOD:
             return f"check {c.get('name')} is {c.get('status')}/{c.get('conclusion')}"
@@ -229,6 +232,10 @@ def merge_guard(pr, repo, issue, checks, statuses, reviews, comments):
     if not (any(c.get('conclusion') == 'success' for c in relevant) or statuses
             or any(r.get('state') == 'APPROVED' and r.get('commit_id') == sha for r in reviews)):
         return 'no passing review or check on head SHA'
+    results = reconciliation.check_results(relevant, statuses, config.required_checks())
+    for name, result in results.items():
+        if result != 'success':
+            return f'required check {name} did not succeed'
     return ''
 
 
@@ -286,7 +293,7 @@ def main():
     linked_path = f'{base}/issues/{linked}'
     try:
         issue = api(linked_path)
-        if issue and 'status:ignore' in labels(issue):
+        if issue and lifecycle.protected(issue):
             return
     except RuntimeError as exc:
         if '404' not in str(exc): raise
@@ -316,12 +323,13 @@ def main():
     v = model(context)
     action = v['verdict']
     latest_issue = api(linked_path)
-    if latest_issue and 'status:ignore' in labels(latest_issue):
+    if latest_issue and lifecycle.protected(latest_issue):
         return
     if action == 'needs-human':
         human(v['summary'], v['rationale']); return
     # Re-read all state used to authorize an action after the model's potentially long run.
     fresh = api(pr_path)
+    if lifecycle.protected(fresh): return
     failure = basic_guard(fresh, repo)
     if not failure and os.environ.get('EVENT_NAME') == 'pull_request' and 'status:stuck' not in labels(fresh):
         failure = 'status:stuck was removed during diagnosis'
@@ -330,13 +338,14 @@ def main():
     new_comments = api(issue_path + '/comments?per_page=100', paginate=True)
     if not failure and any(MARKER in (c.get('body') or '') and trusted_comment(c, repo, cache) for c in new_comments):
         failure = 'Previous stuck outcome exists; refusing to retry automatically'
-    if not failure and action in ('merge', 'unblock-issue'):
+    if not failure and action in ('merge', 'unblock-issue', 'close'):
         try:
             issue = api(linked_path)
             if issue and issue.get('pull_request'): issue = None
         except RuntimeError as exc:
             if '404' not in str(exc): raise
             issue = None
+        if issue and lifecycle.protected(issue): return
         if not issue: failure = 'linked issue does not exist or is inaccessible'
     if not failure and action == 'merge':
         checks = api(f'{base}/commits/{sha}/check-runs?per_page=100&filter=all', paginate=True)

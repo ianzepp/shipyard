@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
 """Event-driven, REST-only reconciliation of managed pull requests."""
-import base64
 import datetime as dt
 import json
 import os
 from pathlib import Path
 import re
 import sys
-import tomllib
 import uuid
 from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'lib'))
 import config
 import discovery
+import lifecycle
+import reconciliation
 import gh_tokens
 
 
@@ -143,32 +143,7 @@ class Reconciler:
     def check_results(self, sha):
         checks = pages(f'{self.base}/commits/{sha}/check-runs?per_page=100&filter=all', 'check_runs')
         statuses = pages(f'{self.base}/commits/{sha}/statuses?per_page=100')
-        # IDs are monotonic within each endpoint, even when a queued check has no
-        # started_at. Keep check runs and commit statuses separate until matching.
-        latest = {}
-        for kind, entries in (('check', checks), ('status', statuses)):
-            for entry in entries:
-                name = entry.get('name' if kind == 'check' else 'context', '')
-                key = (kind, name)
-                ident = entry.get('id') or 0
-                if key not in latest or ident > latest[key][0]:
-                    if kind == 'check':
-                        value = None if entry.get('status') != 'completed' else entry.get('conclusion') or 'failure'
-                    else:
-                        state = entry.get('state')
-                        value = None if state in ('pending', None) else state
-                    latest[key] = (ident, value)
-        results = {}
-        for required in self.checks:
-            matches = [v[1] for (_, name), v in latest.items()
-                       if name == required or name.endswith(' / ' + required)]
-            if not matches or None in matches:
-                results[required] = None
-            elif all(value == 'success' for value in matches):
-                results[required] = 'success'
-            else:
-                results[required] = 'failure'
-        return results
+        return reconciliation.check_results(checks, statuses, self.checks)
 
     def lock_commit(self, parent, phase, number=None, marker=None):
         commit = api(f'{self.base}/git/commits/{parent}')
@@ -237,7 +212,8 @@ class Reconciler:
             if '404' not in str(exc):
                 raise
             linked = {}
-        if 'status:ignore' in labels(linked):
+        if (lifecycle.protected(linked) or (pr.get('base') or {}).get('ref') != 'main'
+                or 'status:ignore' in labels(pr)):
             return
         # Each claim is a commit containing its owner and dispatch phase.
         # Ref creation and non-force fast-forwards serialize competing runs.
@@ -283,7 +259,8 @@ class Reconciler:
             if '404' not in str(exc):
                 raise
             linked = {}
-        if 'status:ignore' in labels(linked):
+        if (lifecycle.protected(linked) or (pr.get('base') or {}).get('ref') != 'main'
+                or 'status:ignore' in labels(pr)):
             return
         if linked:
             try:
@@ -314,7 +291,7 @@ class Reconciler:
         if self.active(branch, issue):
             print(f'PR {number}: active run, waiting')
             return
-        issue_comments = self.comments(issue)
+        issue_comments = lifecycle.current_cycle(self.comments(issue), pr.get('created_at'))
         outcome_bodies = [c.get('body') or '' for c in issue_comments
                           if re.search(r'<!--\s*agent-outcome:', c.get('body') or '')]
         # Merge recovery also posts an outcome, but retains its current round.
@@ -346,11 +323,20 @@ class Reconciler:
                     print(f'PR {number}: hardware failure')
                     return
         results = self.check_results(sha)
-        if any(value is None for value in results.values()):
+        action = reconciliation.decision(results, rounds=round_, limit=self.limits['max_rounds'])
+        if action == 'wait':
             print(f'PR {number}: checks pending')
             return
         failed = [name for name, value in results.items() if value != 'success']
-        if not failed:
+        if action == 'merge':
+            fresh = api(f'{self.base}/pulls/{number}')
+            current = api(f'{self.base}/issues/{issue}')
+            if (not lifecycle.same_revision(pr, fresh, self.repo)
+                    or labels(fresh) != labels(pr)
+                    or not lifecycle.stage_open(current, 'status:pick')
+                    or labels(current) != names or fresh.get('mergeable') is not True
+                    or fresh.get('mergeable_state') in ('dirty', 'blocked', 'behind')):
+                return
             result = api(f'{self.base}/pulls/{number}/merge', 'PUT', {'merge_method': 'squash', 'sha': sha})
             if not result or not result.get('merged'):
                 raise RuntimeError(f'PR {number}: merge was not confirmed')
@@ -362,7 +348,7 @@ class Reconciler:
         if any(re.search(r'<!--\s*pr-reconcile-dispatch\s+sha:' + re.escape(sha) + r'\b', c.get('body') or '') for c in issue_comments):
             return
         next_round = round_ + 1
-        if next_round > self.limits['max_rounds']:
+        if action == 'bounce':
             self.bounce(number, issue, 'Required checks failed and the agent round limit was reached.')
             return
         feedback = 'Failing required checks: ' + ', '.join(failed)
@@ -386,15 +372,7 @@ def main():
         raise ValueError('invalid REPO')
     base = 'repos/' + repo
     cfg = config.explicit_repo_config()
-    if cfg is None:
-        try:
-            contents = api(base + '/contents/.github/shipyard/config.toml?ref=main')
-            cfg = tomllib.loads(base64.b64decode(contents['content']).decode('utf-8'))
-        except RuntimeError as exc:
-            if '404' not in str(exc):
-                raise
-            cfg = {}
-    cfg = config.remote_org_config(repo, cfg, api)
+    cfg = lifecycle.repository_settings(repo, api) if cfg is None else config.remote_org_config(repo, cfg, api)
     info = api(base)
     runner = Reconciler(repo, cfg, not info.get('private', False))
     if runner.public and os.environ.get('EVENT_NAME') == 'workflow_dispatch' and not runner.trusted(os.environ.get('ACTOR', '')):

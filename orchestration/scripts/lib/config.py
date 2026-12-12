@@ -268,24 +268,27 @@ def scheduled_workflows(repo_root: str | Path | None = None, *, cfg: dict | None
             raise ValueError("workflow settings must be a table")
         if "every" not in settings:
             continue
-        if not re.fullmatch(r"[A-Za-z0-9._-]+\.ya?ml", workflow) or ".." in workflow:
+        if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._-]*\.ya?ml", workflow) or ".." in workflow:
             raise ValueError(f"unsafe workflow filename: {workflow!r}")
         enabled = settings.get("enabled", True)
         if not isinstance(enabled, bool):
             raise ValueError("workflow enabled must be a boolean")
         every = settings["every"]
-        if not enabled or every == "off":
+        if isinstance(every, str):
+            every = every.strip().lower()
+        if not enabled or (isinstance(every, str) and every.strip().lower() == "off"):
             continue
         interval = parse_interval_seconds(every)
         ref = settings.get("ref", "main")
         inputs = settings.get("inputs", {})
-        if not isinstance(ref, str) or not ref or not isinstance(inputs, dict):
+        if (not isinstance(ref, str) or not re.fullmatch(r"[A-Za-z0-9._/-]+", ref)
+                or ".." in ref or ref.startswith(("refs/pull/", "/")) or not isinstance(inputs, dict)):
             raise ValueError("invalid workflow ref or inputs")
         if any(not isinstance(v, (str, int, float, bool)) for v in inputs.values()):
             raise ValueError("workflow inputs must be scalar values")
         result.append({"workflow": workflow, "every": every, "interval_s": interval,
                        "enabled": enabled, "ref": ref,
-                       "inputs": {str(k): str(v) for k, v in inputs.items()}})
+                       "inputs": {str(k): str(v).lower() if isinstance(v, bool) else str(v) for k, v in inputs.items()}})
     return result
 
 

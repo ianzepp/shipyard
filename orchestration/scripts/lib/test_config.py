@@ -655,7 +655,7 @@ note = "ignored"
 ''')
             config.clear_cache()
             self.assertEqual(config.scheduled_workflows(td), [
-                dict(workflow='audit.yml', every='30m', interval_s=1800, enabled=True, ref='main', inputs={'max_prs': '5', 'name': 'x', 'flag': 'True'}),
+                dict(workflow='audit.yml', every='30m', interval_s=1800, enabled=True, ref='main', inputs={'max_prs': '5', 'name': 'x', 'flag': 'true'}),
                 dict(workflow='ceo.yaml', every='weekly', interval_s=604800, enabled=True, ref='dev', inputs={})])
             for name in ['../bad.yml', 'x/evil.yml', 'a..yml']:
                 path.write_text(f'[workflows."{name}"]\nevery = "1h"\n')

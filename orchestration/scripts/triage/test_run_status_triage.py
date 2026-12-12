@@ -388,6 +388,7 @@ class TriageDiscoveryTests(unittest.TestCase):
 
         os.environ.setdefault("REPO", "example/app")
         os.environ.setdefault("ISSUE", "1")
+        self.enterContext(mock.patch.dict(os.environ, {"SHIPYARD_ORG_CONFIG_DIR": tempfile.gettempdir()}))
         mod = load_module("triage_discovery_test", "run-status-triage")
         for mode in ("direct", "inherited", "ordinary", "error"):
             with self.subTest(mode=mode):
