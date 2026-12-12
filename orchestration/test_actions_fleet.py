@@ -97,6 +97,31 @@ class FleetActions(unittest.TestCase):
     def pick(self, apply=True):
         return tick(self.registry, self.path, apply, self.api)
 
+    def test_external_controls(self):
+        controls = self.registry.controls = Mock()
+        controls.enabled.return_value = False
+        self.assertEqual(self.pick(), [])
+        controls.enabled.return_value = True
+        controls.held.return_value = True
+        self.assertEqual(self.pick(False), [])
+        controls.held.return_value = False
+        self.pick()
+        controls.enabled.return_value = False
+        with self.assertRaises(PermissionError):
+            self.broker.exchange("identity")
+
+    def test_repo_lane_limit(self):
+        self.path.write_text(INSTALLATION + "lanes = 1\n")
+        self.registry.allocate("example/app#123@1", "round:1")
+        self.assertEqual(self.pick(), [])
+
+    def test_old_queued_run_stalls_only_its_repository(self):
+        def queued(path, **kwargs):
+            if "status=queued" in path:
+                return [dict(workflow_runs=[dict(created_at="2020-01-01T00:00:00Z")])]
+            return self.api(path, **kwargs)
+        self.assertEqual(tick(self.registry, self.path, True, queued), [])
+
     def test_claim_to_gateway(self):
         self.assertFalse(self.pick(False)[0]["applied"])
         self.assertFalse(self.writes or self.registry.status())

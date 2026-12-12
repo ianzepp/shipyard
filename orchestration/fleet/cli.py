@@ -55,6 +55,8 @@ def main(argv):
         if args.state is None:
             parser.error("--state is required for this command")
         registry = Registry(args.state, args.models)
+        if getattr(args, "transport", None):
+            registry.controls = importlib.import_module(args.transport)
         if args.action == "serve":
             broker = None
             if args.installation:

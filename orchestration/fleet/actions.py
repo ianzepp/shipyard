@@ -26,6 +26,8 @@ def installation(path):
     for repo, entry in data["repositories"].items():
         if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo) or type(entry["id"]) is not int or entry["id"] < 1:
             raise ValueError("invalid repository registration")
+        if "lanes" in entry and (type(entry["lanes"]) is not int or entry["lanes"] < 1):
+            raise ValueError("invalid repository lane limit")
         if type(entry["actor_id"]) is not int or entry["actor_id"] < 1 or type(entry["implement"]) is not bool:
             raise ValueError("invalid allocation owner")
     for key in ("lanes", "batch"):
@@ -65,7 +67,7 @@ class Broker:
                         workflow_ref=f"{repo}/.github/workflows/status-claimed.yml@refs/heads/main",
                         event_name="issues", run_attempt="1", runner_environment="self-hosted")
         run = claims["run_id"]
-        if (not entry["implement"] or not re.fullmatch("[1-9][0-9]*", run)
+        if (not entry["implement"] or not self.registry.enabled(repo) or not re.fullmatch("[1-9][0-9]*", run)
                 or any(claims.get(k) != v for k, v in expected.items())):
             raise PermissionError
         # Derive the issue from the forge's run record. The runner cannot name
@@ -105,6 +107,8 @@ class Broker:
                 if (candidate.provider, candidate.model, candidate.reasoning) != (
                         row["provider"], row["model"], row["effort"]):
                     continue
+                if not self.registry.enabled(key.split("#")[0]) or self.registry.held(candidate, policy):
+                    raise PermissionError
                 self.registry.pinned(db, row["id"], policy, candidate)
                 token = secrets.token_urlsafe(32)
                 expires = now + candidate.budget_s
