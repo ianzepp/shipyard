@@ -6,6 +6,8 @@ This path is opt-in for the Pi implementer. It does not automatically convert Gi
 
 ## Run a session
 
+Run `./shipyard fleet --models /etc/shipyard/models.toml preflight` to inspect implementation roles without creating state or making provider calls. Repeat `--role` to select individual roles. An empty selection or an incompatible driver, protocol or endpoint returns a nonzero exit. This checks routing compatibility only. It cannot confirm upstream behavior or credential validity.
+
 Run these commands from the installed orchestration directory. Use an installation-owned unified models.toml with explicit gateway URLs, provider slots and round roles. Keep provider credentials on the gateway host. The gateway reads api_key_file or api_key_env. The configuration file is reread at grant and admission time. Update it atomically.
 
 ```sh

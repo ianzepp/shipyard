@@ -5,16 +5,18 @@ import sys
 from . import dispatch
 
 from .gateway import server
-from .registry import Registry
+from .registry import Registry, preflight
+import tomllib
 
 
 def main(argv):
     parser = argparse.ArgumentParser(prog="shipyard fleet")
     parser.add_argument("--models", type=Path, required=True)
-    parser.add_argument("--state", type=Path, required=True)
+    parser.add_argument("--state", type=Path)
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("serve").add_argument("--port", type=int, default=8118)
     commands.add_parser("status")
+    commands.add_parser("preflight").add_argument("--role", action="append")
     commands.add_parser("revoke").add_argument("session")
     for action in ("allocate", "dispatch"):
         allocate = commands.add_parser(action)
@@ -27,6 +29,12 @@ def main(argv):
             allocate.add_argument("launcher", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
     try:
+        if args.action == "preflight":
+            rows = list(preflight(tomllib.loads(args.models.read_text()), args.role))
+            print(json.dumps(rows))
+            return int(not rows or any(r["unsupported"] for r in rows))
+        if args.state is None:
+            parser.error("--state is required for this command")
         registry = Registry(args.state, args.models)
         if args.action == "serve":
             with server(registry, args.port) as service:

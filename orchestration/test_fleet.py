@@ -180,13 +180,14 @@ class TestFleet(unittest.TestCase):
         snap = self.root / "snapshot"
         out = subprocess.check_output([HERE / "shipyard", "fleet", "--models", cfg, "--state", self.root,
                                        "allocate", "--job", JOB, "--grant", grant, "--gateway", self.url])
-        env = dict(os.environ, SHIPYARD_SESSION_FILE=str(grant), REPO="org/repo", ISSUE="55", RUN_ID="100")
+        env = dict(PATH=os.environ["PATH"], SHIPYARD_SESSION_FILE=str(grant), REPO="org/repo", ISSUE="55", RUN_ID="100")
         args = [HERE / "scripts/agent/run-driver", "--resolve", "round:1", snap]
         resolved = subprocess.check_output(args, env=env, cwd=self.root)
         self.assertIn(b"shipyard/default", resolved)
         self.assertNotIn(json.loads(grant.read_text())["token"].encode(), out + snap.read_bytes())
         self.assertNotIn(b"primary", snap.read_bytes())
         self.assertNotEqual(subprocess.run(args, env=dict(env, ISSUE="56"), capture_output=True).returncode, 0)
+        self.assertNotEqual(subprocess.run(args, env=dict(env, GITHUB_RUN_ID="101"), capture_output=True).returncode, 0)
 
     @unittest.skipUnless(os.environ.get("SHIPYARD_TEST_PI") == "1", "requires local pi")
     def test_real_pi(self):
@@ -288,3 +289,13 @@ class TestFleet(unittest.TestCase):
         self.assertEqual(result.returncode, 124, result.stderr)
         self.assertTrue(result.stdout.strip())
         self.assertFalse(Path(result.stdout.strip()).exists())
+
+    def test_preflight(self):
+        policy = self.root / "models.toml"
+        args = [HERE / "shipyard", "fleet", "--models", policy, "preflight"]
+        policy.write_text(self.config)
+        self.assertEqual(len(json.loads(subprocess.check_output(args))), 2)
+        policy.write_text(self.config.replace('api = "openai-responses"', 'driver = "grok"'))
+        result = subprocess.run(args, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("native driver", json.loads(result.stdout)[0]["unsupported"])

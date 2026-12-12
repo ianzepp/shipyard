@@ -8,12 +8,34 @@ import secrets
 import sqlite3
 import time
 import tomllib
+from urllib.parse import urlsplit
 
 import models
 
 
 def digest(token):
     return hashlib.sha256(token.encode()).hexdigest()
+
+
+def incompatibility(candidate):
+    cfg = candidate.provider_cfg
+    if candidate.driver != "pi":
+        return "native driver requires an adapter"
+    if cfg.api not in ("openai-completions", "openai-responses"):
+        return "unsupported API"
+    url = urlsplit(cfg.base_url or os.getenv(cfg.base_url_env or "", ""))
+    if url.scheme not in ("http", "https") or not url.hostname or url.query or url.fragment or url.username:
+        return "invalid gateway endpoint"
+    if cfg.thinking_level_map:
+        return "custom thinking map requires an adapter"
+    return None
+
+
+def preflight(config, roles):
+    for role in roles or sorted(r for r in models.configured_roles(config) if r.startswith("round:")):
+        for candidate in models.resolve_candidates(config, role=role):
+            yield dict(role=role, provider=candidate.provider, model=candidate.model, driver=candidate.driver,
+                       protocol=candidate.provider_cfg.api, unsupported=incompatibility(candidate))
 
 
 class Registry:
@@ -79,9 +101,9 @@ class Registry:
                     continue
                 if role_cap is not None and sum(r["role"] == role for r in used) >= role_cap:
                     continue
-                cfg = candidate.provider_cfg
-                if candidate.driver != "pi" or cfg.api not in ("openai-completions", "openai-responses"):
-                    raise ValueError("unsupported gateway driver or protocol")
+                reason = incompatibility(candidate)
+                if reason:
+                    raise ValueError(reason)
                 token = secrets.token_urlsafe(32)
                 sid = secrets.token_hex(16)
                 db.execute("""INSERT INTO sessions
@@ -102,7 +124,7 @@ class Registry:
                 raise PermissionError
             for c in self.candidates(row["role"]):
                 if (c.provider, c.model, c.reasoning) == (row["provider"], row["model"], row["effort"]):
-                    if c.driver != "pi" or c.provider_cfg.api not in ("openai-completions", "openai-responses"):
+                    if incompatibility(c):
                         break
                     db.execute("UPDATE sessions SET busy_until=expires WHERE id=?", (row["id"],))
                     attempt = db.execute("INSERT INTO attempts VALUES (?,?,'started',NULL)",
