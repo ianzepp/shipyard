@@ -63,7 +63,6 @@ HOLD_LABELS = {
     "status:plan-review",
     "status:triage",
 }
-EMITTER_LABELS = shipyard_config.low_priority_labels()
 DEFAULT_TIERS = ("t0", "t1", "t2", "t3")
 _PERM_CACHE: dict[str, bool] = {}
 
@@ -277,12 +276,6 @@ def issue_tier(labels: set[str], tiers: list[str] | tuple[str, ...] = DEFAULT_TI
     for t in tiers:
         if f"agent:{t}" in labels:
             return t
-    if labels & {"priority:p0", "priority:p1", "remediate:p0", "remediate:p1"}:
-        return "t1"
-    if labels & EMITTER_LABELS:
-        return "t2"
-    if labels & {"rsi", "split", GATE_RULED_LABEL}:
-        return "t1"
     return "t2"
 
 
@@ -422,10 +415,7 @@ def main() -> int:
         # Prefer explicit tier label over concrete_tier so multi-tier shared fallback models
         # (e.g. glm-5.4 in both t0 and t1) stay in the issue's actual tier for flow checks.
         tier = explicit_tier or (concrete_tier(cfg, concrete) if concrete else None) or issue_tier(existing, tiers)
-        is_heavy = bool(
-            existing
-            & {"release-blocker", "priority:p0", "priority:p1", "remediate:p0", "remediate:p1", "rsi", "split", GATE_RULED_LABEL, "agent:t0", "agent:t1"}
-        )
+        is_heavy = lifecycle.heavy_round_one(existing)
         r1_role = models.implement_round_role(raw_cfg, tier if cfg_tiers else None, round_num=1, mode="implement", heavy=is_heavy)
         if (cfg_tiers or not r1_role) and not flows.get(tier, True):
             print(f"{tier} flow is paused in models.toml; releasing status:claimed")
