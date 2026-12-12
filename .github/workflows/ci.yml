@@ -19,7 +19,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install PyYAML for strict workflow validation
-        run: python3 -m pip install --quiet pyyaml
+      - name: Install workflow validation and broker test dependencies
+        run: python3 -m pip install --quiet pyyaml -r orchestration/fleet/requirements.txt
       - name: Run orchestration checks
         run: python3 orchestration/check

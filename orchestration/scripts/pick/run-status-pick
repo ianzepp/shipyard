@@ -188,6 +188,9 @@ def main():
         raise ValueError("invalid ISSUE")
 
     cfg = read_config()
+    if cfg.get("repo", {}).get("fleet_gateway"):
+        print(f"status-pick: {REPO} uses the installation allocator")
+        return
     if not config.implement_enabled(cfg=cfg):
         print(f"status-pick: {REPO} is draining (implement = false); skipping new picks")
         return

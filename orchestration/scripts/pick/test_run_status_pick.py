@@ -38,6 +38,11 @@ def pr(number, linked, *, draft=False, stuck=False, repo='org/repo'):
 
 
 class StatusPickTest(unittest.TestCase):
+    def test_managed_repo_defers_to_installation(self):
+        with mock.patch.object(runner, "read_config", return_value={"repo": {"fleet_gateway": "https://example.org/v1"}}), \
+             mock.patch.object(runner, "api", side_effect=AssertionError):
+            runner.main()
+
     def setUp(self):
         runner.REPO = 'org/repo'
         runner.ISSUE = ''

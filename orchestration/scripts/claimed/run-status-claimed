@@ -42,6 +42,9 @@ RUN_ID = os.getenv("RUN_ID") or os.getenv("GITHUB_RUN_ID", "0")
 RUN_URL = os.environ.get("RUN_URL", "")
 ORG_TOOLS = Path(os.environ.get("ORG_TOOLS") or Path(__file__).resolve().parents[1])
 AGENT_SCRIPT = Path(os.environ.get("AGENT_SCRIPT") or (ORG_TOOLS / "agent" / "run-agent"))
+FLEET_GATEWAY = shipyard_config.load_repo_config().get("repo", {}).get("fleet_gateway")
+if FLEET_GATEWAY and (not runner_session.enabled() or runner_session.read_grant()["gateway"] != FLEET_GATEWAY):
+    raise SystemExit("managed claim requires a matching Shipyard fleet grant")
 MODELS_TOML = None if runner_session.enabled() else shipyard_config.resolve_models_toml()
 LABEL = "status:claimed"
 TRUSTED_ASSOC = {"OWNER", "MEMBER", "COLLABORATOR"}
