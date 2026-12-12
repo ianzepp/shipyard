@@ -578,7 +578,7 @@ def _reject_downstream_key_files(cfg: dict) -> None:
                     raise ValueError(f"provider {name}: downstream config cannot set api_key_file")
 
 
-def _load_repo_models(repo: Path) -> tuple[dict, bool]:
+def _load_repo_models(repo: Path, *, runner: Path | None = None) -> tuple[dict, bool]:
     with repo.open("rb") as f:
         cfg = tomllib.load(f)
     _reject_downstream_key_files(cfg)
@@ -586,7 +586,7 @@ def _load_repo_models(repo: Path) -> tuple[dict, bool]:
         raise ValueError("inherit_runner must be a boolean")
     if not cfg.get("inherit_runner", _default_inherit_runner(cfg)):
         return _validate_models(cfg), False
-    fallback = _fallback_models()
+    fallback = runner if runner is not None else _fallback_models()
     if not fallback.is_file():
         return _validate_models(cfg), False
     with fallback.open("rb") as f:
@@ -621,7 +621,7 @@ def _org_models(root: Path | None, trusted_ref: str | None) -> Path | None:
     return Path(name)
 
 
-def _merged_org_models(org: Path, repo: Path | None) -> dict:
+def _merged_org_models(org: Path, repo: Path | None, *, runner: Path | None = None) -> dict:
     with org.open("rb") as f:
         org_cfg = tomllib.load(f)
     _reject_downstream_key_files(org_cfg)
@@ -629,7 +629,7 @@ def _merged_org_models(org: Path, repo: Path | None) -> dict:
         raise ValueError("inherit_runner must be a boolean")
     cfg = org_cfg
     if org_cfg.get("inherit_runner", True):
-        fallback = _fallback_models()
+        fallback = runner if runner is not None else _fallback_models()
         if fallback.is_file():
             with fallback.open("rb") as f:
                 cfg = _merge_models(tomllib.load(f), org_cfg)
@@ -643,7 +643,7 @@ def _merged_org_models(org: Path, repo: Path | None) -> dict:
     return _validate_models(cfg)
 
 
-def load_remote_models_config(repo: str, repo_cfg: dict, api) -> dict:
+def load_remote_models_config(repo: str, repo_cfg: dict, api, *, runner: Path | None = None) -> dict:
     """Resolve model tiers for REST-only callers from the target's main branch."""
     _org_owner(repo)
     try:
@@ -677,10 +677,10 @@ def load_remote_models_config(repo: str, repo_cfg: dict, api) -> dict:
             repo_path.write_bytes(repo_data)
         if org_path is not None:
             org_path.write_bytes(org_data)
-            return _merged_org_models(org_path, repo_path)
+            return _merged_org_models(org_path, repo_path, runner=runner)
         if repo_path is not None:
-            return _load_repo_models(repo_path)[0]
-    path = _fallback_models()
+            return _load_repo_models(repo_path, runner=runner)[0]
+    path = runner if runner is not None else _fallback_models()
     if not path.is_file():
         return {}
     with path.open("rb") as f:

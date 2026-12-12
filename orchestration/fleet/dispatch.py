@@ -55,7 +55,10 @@ def issue(registry, args):
 
 
 def receive(argv):
-    grant = json.loads(sys.stdin.buffer.read(8193))
+    return run_grant(json.loads(sys.stdin.buffer.read(8193)), argv)
+
+
+def run_grant(grant, argv):
     with tempfile.TemporaryDirectory(prefix="shipyard-job-") as directory:
         path = Path(directory) / "grant"
         write_grant(path, grant)

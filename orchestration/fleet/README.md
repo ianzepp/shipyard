@@ -1,5 +1,7 @@
 # Installation sessions
 
+See [GitHub Actions allocation](actions.md) for the optional managed picker and workflow handoff.
+
 The installation runs the gateway and allocator on one machine with one local SQLite database. Give each installation its own private state directory and provider budgets. All allocators sharing a provider quota must use the same database. Existing repository and hub allocators do not consult this database. Use isolated capacity during evaluation.
 
 This path is opt-in for the Pi implementer. It does not automatically convert GitHub Actions jobs, role workflows or existing native drivers. A job without a session file retains local resolution.

@@ -40,6 +40,8 @@ class Handler(BaseHTTPRequestHandler):
         pass  # Only the registry records request metadata.
 
     def do_POST(self):
+        if self.server.broker and self.path in ("/v1/actions/claim", "/v1/actions/close"):
+            return self.server.broker.post(self)
         if self.path != "/v1/chat/completions":
             return self.send_error(404)
         auth = self.headers.get("Authorization", "")
@@ -95,7 +97,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(b"data: " + json.dumps(data).encode() + b"\n\n")
 
 
-def server(registry, port):
+def server(registry, port, broker=None):
     service = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     service.registry = registry
+    service.broker = broker
     return service

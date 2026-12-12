@@ -6,6 +6,11 @@ on:
       issue:
         required: true
         type: string
+      fleet_gateway:
+        description: Installation HTTPS endpoint ending in /v1 for centrally allocated jobs
+        required: false
+        type: string
+        default: ''
       runs_on:
         description: JSON array of runner labels
         required: false
@@ -129,6 +134,12 @@ jobs:
           RUN_ID: ${{ github.run_id }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           ORG_TOOLS: ${{ env.ORG_TOOLS }}
-          SHIPYARD_LLM_ENV: ${{ secrets.SHIPYARD_LLM_ENV || secrets.LLM_ENV }}
+          SHIPYARD_FLEET_GATEWAY: ${{ inputs.fleet_gateway }}
+          SHIPYARD_LLM_ENV: ${{ !inputs.fleet_gateway && (secrets.SHIPYARD_LLM_ENV || secrets.LLM_ENV) || '' }}
           AGENT_SCRIPT: ${{ env.AGENT_SCRIPT }}
-        run: python3 "$ORG_TOOLS/claimed/run-status-claimed"
+        run: |
+          set -euo pipefail
+          if [ -n "$SHIPYARD_FLEET_GATEWAY" ]; then
+            exec python3 "$ORG_TOOLS/../shipyard" actions-receive -- python3 "$ORG_TOOLS/claimed/run-status-claimed"
+          fi
+          exec python3 "$ORG_TOOLS/claimed/run-status-claimed"

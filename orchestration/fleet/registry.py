@@ -54,6 +54,7 @@ class Registry:
                 revoked INTEGER DEFAULT 0, busy_until INTEGER DEFAULT 0);
             CREATE TABLE IF NOT EXISTS attempts (
                 session TEXT, started INTEGER, outcome TEXT, usage TEXT);
+            CREATE TABLE IF NOT EXISTS pending (session TEXT PRIMARY KEY, created INTEGER);
             CREATE TABLE IF NOT EXISTS holds (provider TEXT PRIMARY KEY, until INTEGER);
             CREATE INDEX IF NOT EXISTS capacity ON sessions(revoked, expires);
             """)
@@ -75,15 +76,32 @@ class Registry:
             raise ValueError("allocation paused")
         return models.resolve_candidates(config, role=role)
 
-    def allocate(self, job, role):
-        config = self.policy()
+    def routes(self, role, config, overlay=None):
         chain = self.candidates(role, config)
+        if overlay is None:
+            return chain
+        # Repository policy can reorder or narrow the installation's approved
+        # candidates. Never copy upstream settings or credentials from GitHub.
+        approved = {(c.provider, c.model, c.reasoning): c for c in chain}
+        result = []
+        for requested in self.candidates(role, overlay):
+            key = requested.provider, requested.model, requested.reasoning
+            if key not in approved:
+                raise ValueError("repository route outside installation policy")
+            result.append(approved[key])
+        return result
+
+    def allocate(self, job, role, *, lanes=None, reserve=False, overlay=None):
+        config = self.policy()
+        chain = self.routes(role, config, overlay)
         providers = models.materialize_legacy_view(config)["providers"]
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             now = int(time.time())
             active = db.execute("""SELECT job,provider,model,role FROM sessions WHERE
                 (revoked=0 AND expires>?) OR busy_until>?""", (now, now)).fetchall()
+            if lanes is not None and len(active) >= lanes:
+                raise ValueError("capacity exhausted")
             if any(row["job"].split("@")[0].lower() == job.split("@")[0].lower() for row in active):
                 raise ValueError("job already reserved")
             held = {r[0] for r in db.execute("SELECT provider FROM holds WHERE until>?", (now,))}
@@ -110,7 +128,9 @@ class Registry:
                     (id,grant_hash,job,role,provider,model,effort,expires)
                     VALUES (?,?,?,?,?,?,?,?)""",
                     (sid, digest(token), job, role, provider, candidate.model,
-                     candidate.reasoning, now + candidate.budget_s))
+                     candidate.reasoning, now + (600 if reserve else candidate.budget_s)))
+                if reserve:
+                    db.execute("INSERT INTO pending VALUES (?,?)", (sid, now))
                 return sid, token, candidate.budget_s
             raise ValueError("capacity exhausted")
 

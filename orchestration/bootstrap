@@ -110,6 +110,7 @@ def render_callers(
     include_status_pick: bool = False,
     include_pass: bool = False,
     explicit_secrets: bool = False,
+    fleet_gateway: str | None = None,
 ) -> dict[str, str]:
     # Validate JSON array early.
     parsed = json.loads(runs_on)
@@ -673,7 +674,18 @@ jobs:
       runs_on: '{ro}'
       shipyard_ref: {ref}
 """
-    return {name: add_secret_guidance(name, content, explicit_secrets=explicit_secrets) for name, content in files.items()}
+    if fleet_gateway is not None:
+        if not re.fullmatch(r"https://[A-Za-z0-9.-]+(?::[0-9]+)?/v1", fleet_gateway):
+            raise SystemExit("--fleet-gateway requires an HTTPS origin ending in /v1")
+        if include_status_pick or ref != "main":
+            raise SystemExit("fleet dispatch requires main and no standalone status-pick caller")
+        name = "status-claimed.yml"
+        files[name] = files[name].replace("  actions: read", "  actions: read\n  id-token: write")
+        files[name] = files[name].replace("    with:\n", f"    with:\n      fleet_gateway: '{fleet_gateway}'\n")
+        files[name] = files[name].replace("github.event_name == 'workflow_dispatch' || ", "")
+    return {name: add_secret_guidance(name, content, explicit_secrets=explicit_secrets or
+                                     bool(fleet_gateway and name == "status-claimed.yml"))
+            for name, content in files.items()}
 
 
 def add_secret_guidance(name: str, content: str, *, explicit_secrets: bool = False) -> str:
@@ -756,6 +768,7 @@ def main() -> int:
     ap.add_argument("--include-audit", action="store_true", help="Also scaffold pr-audit.yml")
     ap.add_argument("--include-pr-reconcile", action="store_true", help="Also scaffold pr-reconcile.yml for event-driven PR reconciliation")
     ap.add_argument("--include-pass", action="store_true", help="Also scaffold pass.yml")
+    ap.add_argument("--fleet-gateway", help="Opt in the claimed caller to installation-managed sessions")
     ap.add_argument("--include-status-pick", action="store_true", help="Also scaffold status-pick.yml")
     ap.add_argument("--explicit-secrets", action="store_true", help="Pass APP_ID/APP_PRIVATE_KEY explicitly instead of `secrets: inherit` (auto-enabled for cross-org repos)")
     ap.add_argument("--dry-run", action="store_true", help="Print actions without mutating GitHub or disk")
@@ -787,6 +800,7 @@ def main() -> int:
             include_status_pick=args.include_status_pick,
             include_pass=args.include_pass,
             explicit_secrets=explicit,
+            fleet_gateway=args.fleet_gateway,
         )
         write_workflows(args.workflows, files, dry=args.dry_run)
     return 0
