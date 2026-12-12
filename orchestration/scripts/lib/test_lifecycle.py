@@ -16,6 +16,13 @@ class ContractTests(unittest.TestCase):
             self.assertFalse(lifecycle.selectable(lifecycle.names(issue)))
             self.assertEqual(lifecycle.verification_action(issue, True, lambda: True), 'skip')
 
+    def test_review_followup_requires_a_complete_marker(self):
+        self.assertIsNone(lifecycle.followup_pr(None))
+        self.assertIsNone(lifecycle.followup_pr('Example: <!-- pr-followup pr:999 -->'))
+        self.assertIsNone(lifecycle.followup_pr('<!-- pr-followup pr:42 key:bad -->'))
+        body = 'Example: <!-- pr-followup pr:3 key:0000000000 -->'
+        self.assertEqual(lifecycle.followup_pr(body + '\n<!-- pr-followup pr:42 key:abcdef1234 -->\n'), 42)
+
     def test_verification_requires_close_ownership(self):
         issue = {'state': 'closed'}
         self.assertEqual(lifecycle.verification_action(issue, True, lambda: True), 'reopen')
