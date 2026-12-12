@@ -176,6 +176,29 @@ class FleetActions(unittest.TestCase):
         self.assertIn("deferred", self.pick()[0])
         self.assertFalse(self.writes or self.registry.status())
 
+    def test_concurrent_legacy_retry(self):
+        issue = 55
+
+        def api(path, **kwargs):
+            if "/agent.yml/runs?" in path and ("status=queued" in path or "status=in_progress" in path):
+                return [dict(workflow_runs=[dict(id=123, display_title=f"Agent #{issue} (round 2)")])]
+            return self.api(path, **kwargs)
+
+        def preview():
+            return tick(self.registry, self.path, False, api)
+
+        self.registry.source.write_text(CONFIG.replace("PORT", "8119").replace("slots = 1", "slots = 2"))
+        self.assertEqual(preview(), [])  # Same issue
+        issue = 100
+        self.assertEqual(preview()[0]["provider"], "first")  # One run observed twice
+        self.path.write_text(INSTALLATION + "lanes = 1\n")
+        self.assertEqual(preview(), [])
+        self.path.write_text(INSTALLATION.replace("lanes = 2", "lanes = 1"))
+        self.assertEqual(preview(), [])
+        self.path.write_text(INSTALLATION)
+        self.registry.source.write_text(CONFIG.replace("PORT", "8119"))
+        self.assertEqual(preview(), [])  # Both providers have only one slot
+
     def test_failed_write(self):
         self.fail_write = True
         with self.assertRaises(RuntimeError):
