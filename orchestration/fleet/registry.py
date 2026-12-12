@@ -11,6 +11,7 @@ import tomllib
 from urllib.parse import urlsplit
 
 import models
+from .adapters import adapt
 
 
 def digest(token):
@@ -21,10 +22,12 @@ def incompatibility(candidate):
     cfg = candidate.provider_cfg
     if candidate.driver != "pi":
         return "native driver requires an adapter"
-    if cfg.api not in ("openai-completions", "openai-responses"):
+    if cfg.api not in ("openai-completions", "openai-responses", "anthropic-messages"):
         return "unsupported API"
+    if cfg.api == "anthropic-messages" and not cfg.max_tokens:
+        return "Messages requires max_tokens"
     url = urlsplit(cfg.base_url or os.getenv(cfg.base_url_env or "", ""))
-    if url.scheme not in ("http", "https") or not url.hostname or url.query or url.fragment or url.username:
+    if url.port == 0 or url.scheme not in ("http", "https") or not url.hostname or url.query or url.fragment or url.username:
         return "invalid gateway endpoint"
     if cfg.thinking_level_map:
         return "custom thinking map requires an adapter"
@@ -34,8 +37,13 @@ def incompatibility(candidate):
 def preflight(config, roles):
     for role in roles or sorted(r for r in models.configured_roles(config) if r.startswith("round:")):
         for candidate in models.resolve_candidates(config, role=role):
+            try:
+                route = adapt(config, candidate)
+                reason = incompatibility(route)
+            except ValueError as error:
+                route, reason = candidate, str(error)
             yield dict(role=role, provider=candidate.provider, model=candidate.model, driver=candidate.driver,
-                       protocol=candidate.provider_cfg.api, unsupported=incompatibility(candidate))
+                       upstream_model=route.model, protocol=route.provider_cfg.api, unsupported=reason)
 
 
 class Registry:
@@ -54,6 +62,8 @@ class Registry:
                 revoked INTEGER DEFAULT 0, busy_until INTEGER DEFAULT 0);
             CREATE TABLE IF NOT EXISTS attempts (
                 session TEXT, started INTEGER, outcome TEXT, usage TEXT);
+            CREATE TABLE IF NOT EXISTS api_routes (
+                session TEXT PRIMARY KEY, upstream_model TEXT, protocol TEXT, endpoint TEXT);
             CREATE TABLE IF NOT EXISTS pending (session TEXT PRIMARY KEY, created INTEGER);
             CREATE TABLE IF NOT EXISTS holds (provider TEXT PRIMARY KEY, until INTEGER);
             CREATE INDEX IF NOT EXISTS capacity ON sessions(revoked, expires);
@@ -119,7 +129,8 @@ class Registry:
                     continue
                 if role_cap is not None and sum(r["role"] == role for r in used) >= role_cap:
                     continue
-                reason = incompatibility(candidate)
+                route = adapt(config, candidate)
+                reason = incompatibility(route)
                 if reason:
                     raise ValueError(reason)
                 token = secrets.token_urlsafe(32)
@@ -129,10 +140,23 @@ class Registry:
                     VALUES (?,?,?,?,?,?,?,?)""",
                     (sid, digest(token), job, role, provider, candidate.model,
                      candidate.reasoning, now + (600 if reserve else candidate.budget_s)))
+                if candidate.driver != "pi":
+                    db.execute("INSERT INTO api_routes VALUES (?,?,?,?)",
+                               (sid, route.model, route.provider_cfg.api, route.provider_cfg.base_url))
                 if reserve:
                     db.execute("INSERT INTO pending VALUES (?,?)", (sid, now))
                 return sid, token, candidate.budget_s
             raise ValueError("capacity exhausted")
+
+    @staticmethod
+    def pinned(db, sid, policy, candidate):
+        route = adapt(policy, candidate)
+        saved = db.execute("SELECT upstream_model,protocol,endpoint FROM api_routes WHERE session=?", (sid,)).fetchone()
+        current = (route.model, route.provider_cfg.api, route.provider_cfg.base_url)
+        if ((saved is None) != (candidate.driver == "pi")
+                or saved is not None and tuple(saved) != current or incompatibility(route)):
+            raise PermissionError
+        return route
 
     def begin(self, token):
         with closing(self.connect()) as db, db:
@@ -142,10 +166,10 @@ class Registry:
                 revoked=0 AND expires>? AND busy_until<=?""", (digest(token), now, now)).fetchone()
             if not row:
                 raise PermissionError
-            for c in self.candidates(row["role"]):
+            policy = self.policy()
+            for c in self.candidates(row["role"], policy):
                 if (c.provider, c.model, c.reasoning) == (row["provider"], row["model"], row["effort"]):
-                    if incompatibility(c):
-                        break
+                    c = self.pinned(db, row["id"], policy, c)
                     db.execute("UPDATE sessions SET busy_until=expires WHERE id=?", (row["id"],))
                     attempt = db.execute("INSERT INTO attempts VALUES (?,?,'started',NULL)",
                                          (row["id"], now)).lastrowid
@@ -175,6 +199,7 @@ class Registry:
         with closing(self.connect()) as db:
             return [dict(row) for row in db.execute("""SELECT id,job,role,provider,model,effort,
                 expires,revoked,busy_until,started,outcome,usage,
+                coalesce((SELECT upstream_model FROM api_routes WHERE session=sessions.id),model) AS upstream_model,
                 (SELECT until FROM holds WHERE provider=sessions.provider) AS held_until FROM sessions
                 LEFT JOIN attempts ON sessions.id=attempts.session ORDER BY sessions.rowid DESC,
                 attempts.rowid DESC LIMIT 100""")]

@@ -1,5 +1,6 @@
 """The runner always speaks streaming Chat Completions, including for Responses routes."""
 import json
+from . import messages as anthropic
 
 
 def upstream(body, candidate):
@@ -8,8 +9,13 @@ def upstream(body, candidate):
     messages = body["messages"]
     if not isinstance(messages, list) or not messages:
         raise ValueError("missing messages")
+    if candidate.provider_cfg.api == "anthropic-messages":
+        return "/messages", anthropic.request(body, candidate)
     # Construct a new provider request. Never forward client routing or effort fields.
     request = {"model": candidate.model, "stream": True}
+    if candidate.provider_cfg.max_tokens:
+        limit = "max_output_tokens" if candidate.provider_cfg.api == "openai-responses" else "max_tokens"
+        request[limit] = candidate.provider_cfg.max_tokens
     tools = body.get("tools", [])
     effort = candidate.reasoning
     if candidate.provider_cfg.api == "openai-completions":

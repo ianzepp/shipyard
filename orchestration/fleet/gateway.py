@@ -7,7 +7,8 @@ from pathlib import Path
 import time
 from urllib.parse import urlsplit
 
-from .protocol import upstream, chunks
+from .protocol import upstream, chunks, events
+from . import messages
 
 
 def connect(candidate, suffix, payload, timeout):
@@ -15,13 +16,18 @@ def connect(candidate, suffix, payload, timeout):
     url = urlsplit(cfg.base_url or os.environ[cfg.base_url_env])
     cls = {"https": http.client.HTTPSConnection, "http": http.client.HTTPConnection}[url.scheme]
     headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
+    if cfg.api == "anthropic-messages":
+        headers["anthropic-version"] = "2023-06-01"
     if cfg.api_key_env or cfg.api_key_file:
         key = os.environ.get(cfg.api_key_env or "")
         if not key and cfg.api_key_file:
             key = Path(cfg.api_key_file).expanduser().read_text().strip()
         if not key:
             raise ValueError("missing upstream credential")
-        headers["Authorization"] = "Bearer " + key
+        if cfg.api == "anthropic-messages":
+            headers["x-api-key"] = key
+        else:
+            headers["Authorization"] = "Bearer " + key
     conn = cls(url.hostname, url.port, timeout=timeout)
     try:
         conn.request("POST", url.path.rstrip("/") + suffix, json.dumps(payload).encode(), headers)
@@ -77,7 +83,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
-                for chunk in chunks(response, suffix == "/responses", usage):
+                stream = (messages.chunks(events(response), usage) if suffix == "/messages"
+                          else chunks(response, suffix == "/responses", usage))
+                for chunk in stream:
                     if time.time() >= expires:
                         raise TimeoutError
                     self.emit(chunk)

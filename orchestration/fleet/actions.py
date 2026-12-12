@@ -11,7 +11,7 @@ import config
 import lifecycle
 import models
 import runner_session
-from .registry import digest, incompatibility
+from .registry import digest
 
 ISSUER = "https://token.actions.githubusercontent.com"
 
@@ -105,8 +105,7 @@ class Broker:
                 if (candidate.provider, candidate.model, candidate.reasoning) != (
                         row["provider"], row["model"], row["effort"]):
                     continue
-                if incompatibility(candidate):
-                    break
+                self.registry.pinned(db, row["id"], policy, candidate)
                 token = secrets.token_urlsafe(32)
                 expires = now + candidate.budget_s
                 db.execute("UPDATE sessions SET job=?,grant_hash=?,expires=? WHERE id=?",
