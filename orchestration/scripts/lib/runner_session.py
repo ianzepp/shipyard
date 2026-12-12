@@ -48,3 +48,9 @@ def candidate():
                                         "supportsUsageInStreaming": True})
     os.environ[cfg.api_key_env] = grant["token"]
     return models.ModelCandidate("shipyard", "shipyard", "default", "", int(grant["budget_s"]), "pi", cfg)
+
+
+def gateway_matches(setting, gateway):
+    """A public repository may pin the endpoint without publishing its URL."""
+    import hashlib
+    return setting == gateway or setting == "sha256:" + hashlib.sha256(gateway.encode()).hexdigest()
