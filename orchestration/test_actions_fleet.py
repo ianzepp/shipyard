@@ -199,6 +199,24 @@ class FleetActions(unittest.TestCase):
         self.registry.source.write_text(CONFIG.replace("PORT", "8119"))
         self.assertEqual(preview(), [])  # Both providers have only one slot
 
+    def test_stale_agent_reserves_shared_capacity_across_repositories(self):
+        self.path.write_text(INSTALLATION + """
+[repositories."example/other"]
+id = 8
+actor_id = 101
+implement = true
+""")
+
+        def api(path, **kwargs):
+            if "example/other/actions/" in path:
+                runs = []
+                if "/agent.yml/runs?status=queued" in path:
+                    runs.append(dict(id=77, display_title="Agent #100", created_at="2020-01-01T00:00:00Z"))
+                return [dict(workflow_runs=runs)]
+            return self.api(path, **kwargs)
+
+        self.assertEqual(tick(self.registry, self.path, False, api), [])
+
     def test_failed_write(self):
         self.fail_write = True
         with self.assertRaises(RuntimeError):

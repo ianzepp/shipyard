@@ -124,21 +124,22 @@ def occupancy(registry, settings, api, stalled, external):
                 path = f"repos/{repo}/actions/workflows/{name}.yml/runs?status={state}&per_page=100"
                 for page in api(path, pages=True):
                     for run in page["workflow_runs"]:
+                        agent = re.match(r"Agent #([1-9]\d*)\b", run.get("display_title", ""))
+                        if name == "agent" and agent:
+                            # A run may move from queued to running during this scan.
+                            external[repo, run["id"]] = int(agent[1])
                         if state != "in_progress" and run.get("created_at"):
                             age = time.time() - datetime.fromisoformat(run["created_at"]).timestamp()
                             if age >= 600:
                                 stalled.add(repo)
                                 continue
+                        if name == "agent" and agent:
+                            continue
                         match = re.match(r"Status Claimed #([1-9]\d*)\b", run["display_title"])
                         if match and name == "status-claimed":
                             key = f"{repo}#{match[1]}@"
                             if key + str(run["id"]) in jobs or key + "pending" in jobs:
                                 continue
-                        agent = re.match(r"Agent #([1-9]\d*)\b", run["display_title"])
-                        if name == "agent" and agent:
-                            # A run may move from queued to running during this scan.
-                            external[repo, run["id"]] = int(agent[1])
-                            continue
                         return False
     return True
 
