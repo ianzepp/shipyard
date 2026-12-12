@@ -101,11 +101,17 @@ class Reconciler:
     def post_comment(self, issue, body):
         return api(f'{self.base}/issues/{issue}/comments', 'POST', {'body': body})
 
-    def marked_dispatch(self, number, marker, *args):
+    def marked_dispatch(self, number, marker, *args, unchanged):
         # Persist intent before sending the request, including enough information
         # to recognize a completed marker if this workflow is interrupted.
         self.lock_uncertain = True
         self.lock_state('dispatching', number, marker)
+        # No dispatch has been attempted yet. A failed refresh or a takeover
+        # should release the lock, even after the intent was persisted.
+        self.lock_uncertain = False
+        if not unchanged():
+            return
+        self.lock_uncertain = True
         try:
             self.dispatch(*args)
         except Exception as exc:
@@ -321,7 +327,7 @@ class Reconciler:
                 return
             self.marked_dispatch(number, f'<!-- pr-reconcile-merge sha:{sha} main:{main} -->',
                                  issue, branch, 't1', round_, 'merge',
-                                 'Merge current main into this branch and resolve conflicts.')
+                                 'Merge current main into this branch and resolve conflicts.', unchanged=unchanged)
             return
         if labels(pr) & {'needs:cuda', 'needs:metal'}:
             print(f'PR {number}: hardware gate')
@@ -370,10 +376,8 @@ class Reconciler:
                 latest = max(blocking, key=lambda r: (r.get('submitted_at') or '', r.get('id') or 0))
                 feedback += '\nReview: ' + (latest.get('body') or '')[:2000]
         fix_tier = 't0' if 'agent:t0' in names else 't1'
-        if not unchanged():
-            return
         self.marked_dispatch(issue, f'<!-- pr-reconcile-dispatch sha:{sha} round:{next_round} -->',
-                             issue, branch, fix_tier, next_round, 'fix', feedback)
+                             issue, branch, fix_tier, next_round, 'fix', feedback, unchanged=unchanged)
 
 
 def main():

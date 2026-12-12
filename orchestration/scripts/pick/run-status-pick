@@ -157,7 +157,7 @@ def priority_rank(names, low_priority):
 def eligible(issue, names, *, public, issues_with_pr, skips, gate, ruled):
     if "status:ignore" in names or "pull_request" in issue or issue.get("state") != "open":
         return False
-    if issue.get("assignees"):
+    if lifecycle.protected(issue):
         return False
     if issue.get("number") in issues_with_pr:
         return False
@@ -221,8 +221,15 @@ def main():
             candidates.append((priority_rank(names, low_priority), issue["number"], issue, names))
     candidates.sort(key=lambda item: (item[0], item[1]))
 
-    for _, _, issue, names in candidates[:free]:
-        claim(issue, names, tier)
+    for _, number, _, names in candidates:
+        if free <= 0:
+            break
+        current = api(f"repos/{REPO}/issues/{number}")
+        if (labels(current) != names or not eligible(current, names, public=public,
+                issues_with_pr=issues_with_pr, skips=skips, gate=gate, ruled=ruled)):
+            continue
+        claim(current, names, tier)
+        free -= 1
 
 
 if __name__ == "__main__":

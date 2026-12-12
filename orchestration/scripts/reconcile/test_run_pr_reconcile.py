@@ -196,6 +196,18 @@ class ReconcileTest(unittest.TestCase):
                 self.assertFalse(self.writes('/pulls/9'))
                 self.assertFalse(self.writes('/actions/workflows/agent.yml/dispatches'))
 
+    def test_takeover_during_dispatch_intent_releases_lock(self):
+        self.checks[0]['conclusion'] = 'failure'
+        original = runner.Reconciler.lock_state
+        def takeover(instance, *args):
+            original(instance, *args)
+            self.issue['assignees'] = [{'login': 'operator'}]
+        with mock.patch.object(runner.Reconciler, 'lock_state', takeover):
+            self.run_pr()
+        self.assertTrue(self.issue['assignees'])
+        self.assertFalse(self.writes('/actions/workflows/agent.yml/dispatches'))
+        self.assertFalse(self.locks)
+
     def test_cycle_after_bounce_has_fresh_round_budget(self):
         self.checks[0]['conclusion'] = 'failure'
         self.issue_comments = [self.comment('<!-- agent-outcome: pr run:1 --> round 3/3'),
