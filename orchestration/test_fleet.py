@@ -17,7 +17,7 @@ from urllib.error import HTTPError
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "scripts/lib"))
 from fleet.gateway import server
-from fleet.registry import Registry
+from fleet.registry import Registry, preflight
 from fleet.protocol import chunks, upstream
 
 CONFIG = """
@@ -53,11 +53,31 @@ class Fake(BaseHTTPRequestHandler):
         self.send_response(self.server.code)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
-        if self.path == "/v1/responses":
+        if self.path == "/v1/messages":
+            self.server.messages_key = self.headers.get("x-api-key")
+            self.server.messages_version = self.headers.get("anthropic-version")
+            output = [{"type":"message_start", "message":{"usage":{"input_tokens":11}}}]
+            if getattr(self.server, "tool", False):
+                self.server.tool = False
+                output.extend([
+                    {"type":"content_block_start","index":1,
+                     "content_block":{"type":"tool_use","id":"tool_1","name":"read","input":{}}},
+                    {"type":"content_block_delta","index":1,
+                     "delta":{"type":"input_json_delta","partial_json":'{"path":"fleet-fixture.txt"}'}}])
+                stop = "tool_use"
+            else:
+                output.append({"type":"content_block_delta", "index":0,
+                               "delta":{"type":"text_delta","text":"hello"}})
+                stop = "end_turn"
+            output.extend([{"type":"message_delta","delta":{"stop_reason":stop},"usage":{"output_tokens":4}},
+                           {"type":"message_stop"}])
+            self.wfile.write(sse(*output))
+        elif self.path == "/v1/responses":
             self.wfile.write(sse({"type": "response.created"},
                                  {"type": "response.output_text.delta", "delta": "hello"},
                                  {"type": "response.completed", "response": {"usage": {"input_tokens": 5}}}))
         else:
+            self.server.chat_key = self.headers.get("Authorization")
             self.wfile.write(sse({"model": "backup", "choices": [{"delta": {"content": "hello"},
                                                                  "index": 0, "finish_reason": "stop"}]}))
             self.wfile.write(b"data: [DONE]\n\n")
@@ -299,3 +319,100 @@ class TestFleet(unittest.TestCase):
         result = subprocess.run(args, text=True, capture_output=True)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("native driver", json.loads(result.stdout)[0]["unsupported"])
+
+    def native_adapters(self):
+        from unittest.mock import patch
+        env = patch.dict(os.environ, {"LOCAL_MESSAGES_KEY": "fixture-a", "LOCAL_CHAT_KEY": "fixture-b"})
+        env.start()
+        self.addCleanup(env.stop)
+        cfg = self.config.replace('api = "openai-responses"', 'driver = "claude"\napi_key_file="/missing"')
+        cfg = cfg.replace('api = "openai-completions"', 'driver = "grok"')
+        cfg += f"""
+[gateways.first.session_api]
+api = "anthropic-messages"
+api_key_env = "LOCAL_MESSAGES_KEY"
+max_tokens = 700
+base_url = "http://127.0.0.1:{self.fake.server_port}/v1"
+models = {{ primary = "messages-api-model" }}
+[gateways.second.session_api]
+api = "openai-completions"
+api_key_env = "LOCAL_CHAT_KEY"
+max_tokens = 900
+base_url = "http://127.0.0.1:{self.fake.server_port}/v1"
+models = {{ backup = "chat-api-model" }}
+"""
+        self.registry.source = tomllib.loads(cfg)
+
+    def test_session_adapters(self):
+        self.native_adapters()
+        self.assertFalse(any(row["unsupported"] for row in preflight(self.registry.source, [])))
+        _, token, _ = self.registry.allocate(JOB, "round:1")
+        body = [dict(role="system", content="instruction"), *BODY["messages"]]
+        result = self.post(token, messages=body, max_tokens=99999)
+        self.assertIn(b"hello", result)
+        self.assertNotIn(b"messages-api-model", result)
+        self.assertEqual(self.fake.messages_key, "fixture-a")
+        self.assertEqual(self.fake.messages_version, "2023-06-01")
+        path, payload = self.fake.requests[0]
+        self.assertEqual(path, "/v1/messages")
+        self.assertEqual(payload["system"], "instruction")
+        self.assertEqual(payload["output_config"], {"effort": "low"})
+        self.assertEqual(payload["model"], "messages-api-model")
+        self.assertEqual(payload["max_tokens"], 700)
+        self.assertEqual(json.loads(self.registry.status()[0]["usage"])["total_tokens"], 15)
+        _, token, _ = self.registry.allocate("other", "round:1")
+        self.assertIn(b"hello", self.post(token))
+        self.assertEqual(self.fake.chat_key, "Bearer fixture-b")
+        self.assertEqual(self.fake.requests[-1][1]["model"], "chat-api-model")
+        self.assertEqual(self.fake.requests[-1][1]["max_tokens"], 900)
+        self.assertEqual(self.registry.status()[0]["upstream_model"], "chat-api-model")
+
+    def test_alias_change_does_not_redirect_active_job(self):
+        self.native_adapters()
+        _, token, _ = self.registry.allocate(JOB, "round:1")
+        api = self.registry.source["gateways"]["first"]["session_api"]
+        api["models"]["primary"] = "other"
+        with self.assertRaises(PermissionError):
+            self.registry.begin(token)
+        del api["api_key_env"]
+        self.assertIn("key variable", next(preflight(self.registry.source, []))["unsupported"])
+
+    @unittest.skipUnless(os.environ.get("SHIPYARD_TEST_PI") == "1", "requires local pi")
+    def test_real_pi_session_adapters(self):
+        self.native_adapters()
+        self.fake.tool = True
+        (self.root / "fleet-fixture.txt").write_text("fixture-171")
+        self.test_real_pi()
+        self.assertEqual([path for path, _ in self.fake.requests], ["/v1/messages"]*2 + ["/v1/chat/completions"])
+        messages = self.fake.requests[1][1]["messages"]
+        results = [b for m in messages for b in m["content"] if b["type"] == "tool_result"]
+        self.assertEqual(results[0]["tool_use_id"], "tool_1")
+        self.assertIn("fixture-171", results[0]["content"])
+
+    def test_adapter_validation(self):
+        self.native_adapters()
+        first = self.registry.source["gateways"]["first"]
+        first["thinking_level_map"] = {"low": "medium"}
+        self.assertIn("thinking map", next(preflight(self.registry.source, []))["unsupported"])
+        with self.assertRaises(ValueError):
+            self.registry.allocate(JOB, "round:1")
+        del first["thinking_level_map"]
+        first["session_api"]["base_url"] = "https://example.org:bad/v1"
+        self.assertTrue(next(preflight(self.registry.source, []))["unsupported"])
+        with self.assertRaises(ValueError):
+            self.registry.allocate(JOB, "round:1")
+        first.update(driver="pi", api="anthropic-messages")
+        self.assertIn("max_tokens", next(preflight(self.registry.source, []))["unsupported"])
+        with self.assertRaises(ValueError):
+            self.registry.allocate(JOB, "round:1")
+
+    def test_argumentless_tool(self):
+        from fleet import messages
+        result = list(messages.chunks([
+            {"type":"message_start", "message":{"usage":{}}},
+            {"type":"content_block_start", "index":4,
+             "content_block":{"type":"tool_use", "name":"list", "id":"t", "input":{}}},
+            {"type":"content_block_stop", "index":4},
+            {"type":"message_delta", "delta":{"stop_reason":"tool_use"}, "usage":{"output_tokens":5}},
+            {"type":"message_stop"}], {}))
+        self.assertEqual(result[2]["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"], "{}")
