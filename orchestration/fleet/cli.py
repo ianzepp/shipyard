@@ -30,10 +30,12 @@ def main(argv):
     serve.add_argument("--port", type=int, default=8118)
     serve.add_argument("--installation", type=Path)
     pick = commands.add_parser("pick")
-    pick.add_argument("--installation", type=Path, required=True)
-    for cmd in (pick, serve):
+    intake = commands.add_parser("intake")
+    for cmd in (pick, intake):
+        cmd.add_argument("--installation", type=Path, required=True)
+        cmd.add_argument("--apply", action="store_true")
+    for cmd in (pick, intake, serve):
         cmd.add_argument("--transport", help="trusted installation module providing github()")
-    pick.add_argument("--apply", action="store_true")
     commands.add_parser("status")
     commands.add_parser("preflight").add_argument("--role", action="append")
     commands.add_parser("revoke").add_argument("session")
@@ -66,8 +68,11 @@ def main(argv):
             with server(registry, args.port, broker, listen=args.listen,
                         cert=args.tls_cert, key=args.tls_key) as service:
                 service.serve_forever()
-        elif args.action == "pick":
-            from .picker import tick
+        elif args.action in ("pick", "intake"):
+            if args.action == "intake":
+                from .intake import tick
+            else:
+                from .picker import tick
             if args.apply and not args.transport and not (os.getenv("GH_TOKEN") or
                                    (os.getenv("SHIPYARD_API_URL") and os.getenv("SHIPYARD_API_TOKEN"))):
                 parser.error("set explicit installation authentication for --apply")
