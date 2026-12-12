@@ -329,18 +329,14 @@ def apply_verdict(
     return verdict
 
 
-PR_FOLLOWUP_RE = re.compile(r"<!--\s*pr-followup\s+pr:(\d+)\b")
-
-
 def open_followup_pr(body: str) -> int | None:
-    m = PR_FOLLOWUP_RE.search(body or "")
-    if not m:
+    pr_num = lifecycle.followup_pr(body)
+    if pr_num is None:
         return None
-    pr_num = int(m.group(1))
-    pr = gh_json("api", f"repos/{REPO}/pulls/{pr_num}", check=False)
-    if isinstance(pr, dict) and pr.get("state") == "open":
-        return pr_num
-    return None
+    pr = gh_json("api", f"repos/{REPO}/pulls/{pr_num}")
+    if not isinstance(pr, dict) or pr.get("state") not in ("open", "closed"):
+        raise RuntimeError(f"could not verify source PR #{pr_num}")
+    return pr_num if pr["state"] == "open" else None
 
 
 def main() -> int:
@@ -403,8 +399,7 @@ def main() -> int:
 
     src_pr = open_followup_pr(iss.get("body") or "")
     if src_pr is not None:
-        print(f"skipping {REPO}#{ISSUE}: follow-up for open PR #{src_pr}; removing {LABEL} until PR closes")
-        remove_labels((LABEL,), existing)
+        print(f"skipping {REPO}#{ISSUE}: follow-up for open PR #{src_pr}; keeping {LABEL} for recovery after PR closure")
         return 0
 
     try:

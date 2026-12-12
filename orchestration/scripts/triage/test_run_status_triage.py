@@ -306,7 +306,7 @@ class TriageScrubIllegalDoneWhenTests(unittest.TestCase):
             ],
         )
 
-    def test_open_followup_pr_guard_defers_triage_and_strips_label(self):
+    def test_open_followup_pr_guard_defers_triage_and_preserves_label(self):
         from unittest import mock
 
         self.mod.REPO = "example/app"
@@ -342,15 +342,19 @@ class TriageScrubIllegalDoneWhenTests(unittest.TestCase):
             rc = self.mod.main()
         self.assertEqual(rc, 0)
         run_mock.assert_not_called()
-        self.assertEqual(deleted, ["status:triage"])
+        self.assertEqual(deleted, [])
+        self.assertIn(("api", "repos/example/app/pulls/10389"), calls)
 
         # Closed/merged PR returns None so triage proceeds normally
         with mock.patch.object(self.mod, "gh_json", return_value={"number": 10389, "state": "closed"}):
             self.assertIsNone(self.mod.open_followup_pr(issue_obj["body"]))
 
-    def test_post_review_files_followups_without_status_triage(self):
-        src = (HERE.parent / "review" / "post-review").read_text()
-        self.assertNotIn('"labels": ["status:triage"]', src)
+    def test_followup_lookup_failure_cannot_trigger_premature_triage(self):
+        from unittest import mock
+        body = "<!-- pr-followup pr:42 key:abcdef1234 -->"
+        with mock.patch.object(self.mod, "gh_json", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "source PR #42"):
+                self.mod.open_followup_pr(body)
 
     def test_agent_tier_schema_and_apply_verdict_preserves_existing_tier(self):
         from unittest import mock

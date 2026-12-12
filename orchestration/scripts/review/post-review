@@ -182,12 +182,11 @@ def main():
                 f"Refs #{pr}\n"
                 f"<!-- pr-followup pr:{pr} key:{key} -->\n"
             )
-            # File follow-ups unlabeled (no `status:triage`) so event-driven triage does not
-            # run against pre-merge `main` and falsely close them before this PR lands; CEO
-            # intake feeds them into `status:triage` once the PR merges.
+            # Queue at creation. Triage waits for the source PR to close.
             cr = gh_api(f"repos/{repo}/issues", {
                 "title": f"follow-up: {f['title'].strip()}"[:120],
                 "body": issue_body,
+                "labels": ["status:triage"],
             }, token=os.environ.get("APP_TOKEN") or None)
             if cr.returncode == 0:
                 existing_keys.add(key)
