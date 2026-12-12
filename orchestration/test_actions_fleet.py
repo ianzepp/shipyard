@@ -319,3 +319,20 @@ class FleetActions(unittest.TestCase):
         from fleet.picker import trusted
         with self.assertRaisesRegex(RuntimeError, "HTTP 503"):
             trusted(REPO, {"user":{"login":"visitor"}}, {}, Mock(side_effect=RuntimeError("HTTP 503")))
+
+class InstallationTests(unittest.TestCase):
+    def test_listener_requires_tls_on_private_interface(self):
+        from fleet.gateway import server
+        for addr in ("192.168.1.5", "0.0.0.0", "8.8.8.8"):
+            with self.assertRaises(ValueError):
+                server(None, 0, listen=addr)
+        with self.assertRaises(ValueError):
+            server(None, 0, key="only-key")
+
+    def test_installation_transport(self):
+        from fleet.cli import transport
+        from fleet.picker import github
+        self.assertIs(transport(None), github)
+        with patch("importlib.import_module") as load:
+            self.assertIs(transport("installation_api"), load.return_value.github)
+            load.assert_called_once_with("installation_api")

@@ -1,4 +1,5 @@
 import argparse
+import importlib
 import json
 import os
 from pathlib import Path
@@ -10,16 +11,28 @@ from .registry import Registry, preflight
 import tomllib
 
 
+def transport(name):
+    if not name:
+        from .picker import github
+        return github
+    return importlib.import_module(name).github
+
+
 def main(argv):
     parser = argparse.ArgumentParser(prog="shipyard fleet")
     parser.add_argument("--models", type=Path, required=True)
     parser.add_argument("--state", type=Path)
     commands = parser.add_subparsers(dest="action", required=True)
     serve = commands.add_parser("serve")
+    serve.add_argument("--listen", default="127.0.0.1")
+    serve.add_argument("--tls-cert")
+    serve.add_argument("--tls-key")
     serve.add_argument("--port", type=int, default=8118)
     serve.add_argument("--installation", type=Path)
     pick = commands.add_parser("pick")
     pick.add_argument("--installation", type=Path, required=True)
+    for cmd in (pick, serve):
+        cmd.add_argument("--transport", help="trusted installation module providing github()")
     pick.add_argument("--apply", action="store_true")
     commands.add_parser("status")
     commands.add_parser("preflight").add_argument("--role", action="append")
@@ -46,17 +59,17 @@ def main(argv):
             broker = None
             if args.installation:
                 from .actions import Broker, Identity, installation
-                from .picker import github
                 installation(args.installation)
-                broker = Broker(registry, args.installation, github, Identity())
-            with server(registry, args.port, broker) as service:
+                broker = Broker(registry, args.installation, transport(args.transport), Identity())
+            with server(registry, args.port, broker, listen=args.listen,
+                        cert=args.tls_cert, key=args.tls_key) as service:
                 service.serve_forever()
         elif args.action == "pick":
             from .picker import tick
-            if args.apply and not (os.getenv("GH_TOKEN") or
+            if args.apply and not args.transport and not (os.getenv("GH_TOKEN") or
                                    (os.getenv("SHIPYARD_API_URL") and os.getenv("SHIPYARD_API_TOKEN"))):
                 parser.error("set explicit installation authentication for --apply")
-            print(json.dumps(tick(registry, args.installation, args.apply)))
+            print(json.dumps(tick(registry, args.installation, args.apply, api=transport(args.transport))))
         elif args.action in ("allocate", "dispatch"):
             return dispatch.issue(registry, args)
         elif args.action == "revoke":
