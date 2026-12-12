@@ -110,7 +110,8 @@ class Registry:
             result.append(approved[key])
         return result
 
-    def allocate(self, job, role, *, lanes=None, reserve=False, overlay=None, repo_limit=None):
+    def allocate(self, job, role, *, lanes=None, reserve=False, overlay=None, repo_limit=None,
+                 external=0, repo_external=0):
         config = self.policy()
         chain = self.routes(role, config, overlay)
         providers = models.materialize_legacy_view(config)["providers"]
@@ -121,9 +122,9 @@ class Registry:
                 (revoked=0 AND expires>?) OR busy_until>?""", (now, now)).fetchall()
             if repo_limit is not None:
                 prefix = job.split("#")[0] + "#"
-                if sum(row["job"].startswith(prefix) for row in active) >= repo_limit:
+                if repo_external + sum(row["job"].startswith(prefix) for row in active) >= repo_limit:
                     raise ValueError("capacity exhausted")
-            if lanes is not None and len(active) >= lanes:
+            if lanes is not None and len(active) + external >= lanes:
                 raise ValueError("capacity exhausted")
             if any(row["job"].split("@")[0].lower() == job.split("@")[0].lower() for row in active):
                 raise ValueError("job already reserved")
@@ -133,14 +134,16 @@ class Registry:
                 if provider in held or self.held(candidate, config):
                     continue
                 cap = int(providers[provider].get("slots", 4))
-                if sum(r["provider"] == provider for r in active) >= cap:
+                # A legacy agent can occupy any one candidate. Leave headroom
+                # under every applicable cap without trusting its model hint.
+                if external + sum(r["provider"] == provider for r in active) >= cap:
                     continue
                 used = [r for r in active if r["provider"] == provider and r["model"] == candidate.model]
                 global_cap = models.candidate_max_slots(config, "", provider, candidate.model)
                 role_cap = models.candidate_max_slots(config, role, provider, candidate.model)
-                if global_cap is not None and len(used) >= global_cap:
+                if global_cap is not None and external + len(used) >= global_cap:
                     continue
-                if role_cap is not None and sum(r["role"] == role for r in used) >= role_cap:
+                if role_cap is not None and external + sum(r["role"] == role for r in used) >= role_cap:
                     continue
                 route = adapt(config, candidate)
                 reason = incompatibility(route)

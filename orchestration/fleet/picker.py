@@ -113,7 +113,7 @@ def snapshot(api, repo, entry, settings):
     return candidates, free, info["private"]
 
 
-def occupancy(registry, settings, api, stalled):
+def occupancy(registry, settings, api, stalled, external):
     """Do not infer another writer's model from a generic workflow title."""
     with closing(registry.connect()) as db:
         jobs = {r[0] for r in db.execute("SELECT job FROM sessions WHERE expires>? AND revoked=0",
@@ -124,11 +124,17 @@ def occupancy(registry, settings, api, stalled):
                 path = f"repos/{repo}/actions/workflows/{name}.yml/runs?status={state}&per_page=100"
                 for page in api(path, pages=True):
                     for run in page["workflow_runs"]:
+                        agent = re.match(r"Agent #([1-9]\d*)\b", run.get("display_title", ""))
+                        if name == "agent" and agent:
+                            # A run may move from queued to running during this scan.
+                            external[repo, run["id"]] = int(agent[1])
                         if state != "in_progress" and run.get("created_at"):
                             age = time.time() - datetime.fromisoformat(run["created_at"]).timestamp()
                             if age >= 600:
                                 stalled.add(repo)
                                 continue
+                        if name == "agent" and agent:
+                            continue
                         match = re.match(r"Status Claimed #([1-9]\d*)\b", run["display_title"])
                         if match and name == "status-claimed":
                             key = f"{repo}#{match[1]}@"
@@ -172,7 +178,8 @@ def tick(registry, path, apply, api=github):
             shadow.controls = registry.controls
             registry = shadow
         stalled = set()
-        if not occupancy(registry, settings, api, stalled):
+        external = {}
+        if not occupancy(registry, settings, api, stalled, external):
             return [{"deferred": "unaccounted active workflow"}]
         if apply:
             recover_pending(registry, settings, api)
@@ -186,7 +193,8 @@ def tick(registry, path, apply, api=github):
             for repo, num, original, *_ in bucket:
                 if len(decisions) >= settings["batch"]:
                     return decisions
-                if not free[repo]:
+                if not free[repo] or any(owner == repo and issue == num
+                                         for (owner, _), issue in external.items()):
                     continue
                 cfg = lifecycle.repository_settings(repo, api)
                 if not runner_session.gateway_matches(cfg.get("repo", {}).get("fleet_gateway"), settings["gateway"]):
@@ -204,6 +212,8 @@ def tick(registry, path, apply, api=github):
                 overlay = config.load_remote_models_config(repo, cfg, api, runner=registry.source)
                 try:
                     sid, _, _ = registry.allocate(f"{repo}#{num}@pending", role,
+                                                  external=len(external),
+                                                  repo_external=sum(owner == repo for owner, _ in external),
                                                   repo_limit=settings["repositories"][repo].get("lanes"),
                                                   lanes=settings["lanes"], reserve=True, overlay=overlay)
                 except ValueError as error:
