@@ -172,6 +172,16 @@ color = "5319e7"
 description = "Queued for read-only audit research and report"
 
 [[labels]]
+name = "needs:close-check"
+color = "d4c5f9"
+description = "Queued for lightweight verification of recently closed issues"
+
+[[labels]]
+name = "close-check-report"
+color = "fbca04"
+description = "Automated close-check verification report issue"
+
+[[labels]]
 name = "needs:cso"
 color = "5319e7"
 description = "Queued for CSO security audit"

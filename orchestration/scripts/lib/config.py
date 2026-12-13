@@ -30,6 +30,8 @@ DEFAULT_SKIP_LABELS = frozenset({
     "release",
     "needs:compact",
     "needs:auditor",
+    "needs:close-check",
+    "close-check-report",
 })
 DEFAULT_STRIP_PREFIXES = ("size:", "peer:", "verify:")
 DEFAULT_TIERS = ("t0", "t1", "t2", "t3")
