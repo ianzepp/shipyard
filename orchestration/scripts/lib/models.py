@@ -588,6 +588,7 @@ _ROLE_LABEL_ALIASES: dict[str, tuple[str, ...]] = {
     "stuck": ("status:stuck",),
     "implement-r1": ("round:1",),
     "implement-r1-heavy": ("round:1:heavy", "round:1"),
+    "implement-r1-t0": ("round:1:t0", "round:1:heavy", "round:1"),
     "implement-r2": ("round:2",),
     "implement-r3": ("round:3",),
     # Reverse (label-aligned key -> legacy short name) for repos still using short names
@@ -605,6 +606,7 @@ _ROLE_LABEL_ALIASES: dict[str, tuple[str, ...]] = {
     "status:stuck": ("stuck",),
     "round:1": ("implement-r1",),
     "round:1:heavy": ("implement-r1-heavy", "round:1", "implement-r1"),
+    "round:1:t0": ("implement-r1-t0", "round:1:heavy", "implement-r1-heavy", "round:1", "implement-r1"),
     "round:2": ("implement-r2",),
     "round:3": ("implement-r3",),
 }

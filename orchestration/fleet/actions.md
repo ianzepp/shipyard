@@ -2,7 +2,7 @@
 
 This opt-in round-one path replaces the standalone picker for an installation. A single Shipyard deployment owns its database, model policy, private runner capacity, GitHub App identity and repository allowlist. Use separate installations for independent quota pools.
 
-Round one defaults to `round:1`. Apply `agent:t0` or `agent:t1` before claiming to request `round:1:heavy`. Priority, release blockers, language rulings, RSI and split labels do not request heavy work. Queue priority and eligibility checks still apply. Changing the selected role before redemption invalidates the pending handoff.
+Round one defaults to `round:1`. Apply `agent:t1` before claiming to request `round:1:heavy`, or `agent:t0` to request `round:1:t0` (falling back to `round:1:heavy` when `round:1:t0` is not configured). Priority, release blockers, language rulings, RSI and split labels do not request heavy work. Queue priority and eligibility checks still apply. Changing the selected role before redemption invalidates the pending handoff.
 
 ## Prepare the installation
 

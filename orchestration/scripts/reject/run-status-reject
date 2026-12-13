@@ -179,29 +179,52 @@ def has_open_blocking_deps() -> bool:
     return any(isinstance(b, dict) and b.get("state") == "open" for b in items)
 
 
+def _comment_kind(body: str) -> str:
+    """Classify a trusted thread comment mutually exclusively so quoting a marker inside a
+    rejection or review comment cannot forge or reset authority history."""
+    text = (body or "").strip()
+    if text.startswith(REJECT_REVIEW_MARK):
+        return "reject_review"
+    if text.startswith((AGENT_REJECT_MARK, "<!-- agent-outcome: no-change-open")):
+        return "agent_reject"
+    if text.startswith(("<!-- cto-opinion -->", "<!-- judge-verdict", "_CTO:")) or "<!-- cto-outcome:" in text:
+        return "authority"
+    return "other"
+
+
 def has_prior_authority(comments: list[dict]) -> bool:
-    return any((c.get("body") or "").strip().startswith(("<!-- cto-opinion -->", "<!-- judge-verdict", "_CTO:"))
-               or "<!-- cto-outcome:" in (c.get("body") or "") for c in comments)
+    return any(_comment_kind(c.get("body") or "") == "authority" for c in comments)
 
 
 def has_repeat_rejection_after_review(trusted_comments: list[dict]) -> bool:
-    """True if a prior `<!-- reject-review ... -->` or CTO/Judge pass ALREADY ran and was
-    followed by another `<!-- agent-rejected...` / `<!-- agent-outcome: no-change-open`."""
-    prior_review_key: tuple[str, int, int] = ("", -1, -1)
-    reject_key: tuple[str, int, int] = ("", -1, -1)
+    """True if a prior `<!-- reject-review ... -->` ran AFTER the latest CTO/Judge authority
+    comment (if any) and was followed by another `<!-- agent-rejected...` / `no-change-open`.
+
+    A fresh CTO/Judge decision resets the rejection cycle so the first post-CTO zero-change
+    hand-off still receives a real verification pass (preventing a lazy worker fold from
+    mechanically parking for CEO without review), while a second post-CTO rejection still
+    short-circuits instead of looping.
+    """
+    latest_authority_key: tuple[str, int, int] = ("", -1, -1)
+    latest_review_key: tuple[str, int, int] = ("", -1, -1)
+    latest_reject_key: tuple[str, int, int] = ("", -1, -1)
     for idx, c in enumerate(trusted_comments):
-        body = (c.get("body") or "").strip()
+        kind = _comment_kind(c.get("body") or "")
         key = (c.get("created_at") or "", int(c.get("id") or 0), idx)
-        if (
-            body.startswith((REJECT_REVIEW_MARK, "<!-- cto-opinion -->", "<!-- judge-verdict", "_CTO:"))
-            or "<!-- cto-outcome:" in body
-        ):
-            if key > prior_review_key:
-                prior_review_key = key
-        if body.startswith((AGENT_REJECT_MARK, "<!-- agent-outcome: no-change-open")):
-            if key > reject_key:
-                reject_key = key
-    return prior_review_key[2] >= 0 and reject_key > prior_review_key
+        if kind == "authority":
+            if key > latest_authority_key:
+                latest_authority_key = key
+        elif kind == "reject_review":
+            if key > latest_review_key:
+                latest_review_key = key
+        elif kind == "agent_reject":
+            if key > latest_reject_key:
+                latest_reject_key = key
+    if latest_review_key[2] < 0:
+        return False
+    if latest_authority_key[2] >= 0 and latest_review_key <= latest_authority_key:
+        return False
+    return latest_reject_key > latest_review_key
 
 
 def parse_decision(raw: dict) -> dict:
@@ -434,10 +457,17 @@ def main() -> int:
             return post_infra_failure("could not read the issue thread.")
         issue_md = r_thread.stdout
 
+        authority_note = (
+            "\n**Post-CTO/Judge review:** A binding CTO/Judge decision already exists on this thread. "
+            "Do NOT return `needs-human` (which parks for CEO) merely because an implementer folded or failed to make edits; "
+            "only return `needs-human` if the agent surfaced a genuinely new design, scope, or impossibility conflict backed by code evidence.\n"
+            if prior_authority
+            else ""
+        )
         prompt = f"""You are reviewing an **agent zero-change hand-off** (`status:reject`) on `{REPO}` issue #{ISSUE} at commit `{sha}` (`main`).
 An implementer agent ended its round with `no-change-open` — either because it judged it could not satisfy the request, stopped without writing `.done-when`, or claimed every requirement is already satisfied on `main`. Implementers never auto-close issues directly; you are the verification gate.
 You have read-only tools (`read`, `grep`, `find`, `ls`) in `{REPO}` at `main` (`{sha}`). Do NOT run builds or mutate git.
-
+{authority_note}
 # Your mandate
 1. Read the agent's note and inspect the live tree at `{sha}` to determine whether the work is **already complete**, **genuinely blocked**, or a **premature punt** by the implementer. Never trust an unverified "already done" claim or a missing `.done-when`.
 2. Check every item in the issue body's `Done when` section against the actual capabilities and configured restrictions of the agent lane, including whether approved verification can occur after merge.

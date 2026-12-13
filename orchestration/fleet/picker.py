@@ -30,6 +30,8 @@ def github(path, *, data=None, pages=False, delete=False):
 
 
 def role_for(labels):
+    if "agent:t0" in labels:
+        return "round:1:t0"
     return "round:1:heavy" if lifecycle.heavy_round_one(labels) else "round:1"
 
 

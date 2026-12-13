@@ -22,7 +22,7 @@
 # The job is a worker: it never changes labels, parks, starts rounds or merges. It ends by writing
 # an outcome marker into the status comment (`<!-- agent-outcome: <kind> run:<id> -->`), and the
 # reconciler (the writer of labels, rounds, parks and merges) decides what comes next from it.
-# decides what comes next from it. Kinds: pr, no-change-open, cut-off, proof-failed,
+# decides what comes next from it. Kinds: pr, no-change-open, early-fold, cut-off, proof-failed,
 # no-message, bad-done-when, provider-error, failed.
 #
 # The brief is a plan with clock times (first edit by a quarter of the budget, hand-in by three
@@ -285,9 +285,15 @@ end_round() {  # $1 = what ended this round, $2 = the outcome kind, $3 = feedbac
   say "$1"
   save_wip
   OUTCOME=$2
-  NEXT_FEEDBACK="The last run was stopped before it handed in: $1. Its work is restored in this checkout as uncommitted changes (\`git diff\`): finish it, run the proof, and write \`.commit-message\` and \`.done-when\`. Do not explore again.${3:+
+  if [ -n "$WIP_SAVED" ]; then
+    NEXT_FEEDBACK="The last run was stopped before it handed in: $1. Its work is restored in this checkout as uncommitted changes (\`git diff\`): finish it, run the proof, and write \`.commit-message\` and \`.done-when\`. Do not explore again.${3:+
 
 $3}"
+  else
+    NEXT_FEEDBACK="The last run was stopped before it handed in: $1.${3:+
+
+$3}"
+  fi
   status "round ended" "**Round $ROUND ended:** $1$( [ -n "$WIP_SAVED" ] && printf '\n\nThe work so far is saved as `%s`; %s.' "$WIP_SAVED" "$WIP_RESUMES" )"
   exit 1
 }
@@ -529,7 +535,7 @@ approved plan below also governs the plan.
 
 \`status:ignore\` is operator-only: never add or remove it, and do not process or mutate an issue carrying it.
 
-$( [ -n "$PLAN" ] && [ "$MODE" != discovery ] && printf '## The approved plan\n\nThis issue was planned and the plan passed its review. Follow it. Where the code proves a step wrong, do what is right instead and say so, with the reason, in .commit-message.\n\n%s\n\n' "$PLAN" )
+$( [ -n "$PLAN" ] && [ "$MODE" != discovery ] && printf '## The approved plan\n\nThis issue was planned and the plan passed its review. Follow it. Follow any stated defaults in `Clarifications & Boundaries` unless explicitly overruled by a later comment, and ignore non-blocking `Residual Questions` (they are post-merge follow-ups, not blockers). Where the code proves a step wrong, do what is right instead and say so, with the reason, in .commit-message.\n\n%s\n\n' "$PLAN" )
 $( [ -n "$BUNDLED_BRIEF" ] && printf '%s\n\n' "$BUNDLED_BRIEF" )
 ${RULED_NOTE}$( [ -n "$WIP_FROM" ] && printf '## An earlier run was cut off\n\nThe uncommitted changes in this checkout (`git status`, `git diff`) are an earlier run'"'"'s unfinished work on this issue. Read them first and carry on from them; do not start over or explore again.\n\n' )
 $( [ -n "$FEEDBACK" ] && [ "$MODE" != discovery ] && [ "$MODE" != part ] && printf '## Round %s: the last round came back with this. Fix it\n\nThis branch already carries the earlier rounds'"'"' work: keep it and fix only what is below.\n\n%s\n\n' "$ROUND" "$FEEDBACK" )
@@ -597,14 +603,21 @@ a few minutes) just because a partial hand-in is permitted.
 
 A partial (\`Refs\`) hand-in is a **last resort**, allowed ONLY when (a) $HANDIN_BY UTC is
 approaching after substantial, cohesive progress, (b) specific items are genuinely blocked
-outside this lane (an operator ruling, unavailable hardware, or another repository), or (c)
+outside this lane (an operator ruling, unavailable hardware, or another repository), (c)
 finishing all remaining edits would exceed the repository's configured PR diff cap without
 \`allow-large-diff\` — and even then, finish **all** unblocked in-lane items that fit cleanly
-within the cap. Checks you can satisfy must pass,
+within the cap, or (d) a binding CTO decision (\`<!-- cto-opinion -->\`) explicitly defines
+numbered implementation stages for a multi-crate issue — in which case landing the earliest
+unfinished stage cleanly (\`Refs #$ISSUE\`, all tests green, nothing half-built) is explicitly
+authorized rather than stalling on total scope. Checks you can satisfy must pass,
 every existing test must still pass, nothing half-built may be left behind, and \`.done-when\`
 must say honestly which items are met and what is left. Never hand in premature micro-slices or
 zero-progress PRs (unwired dead code, test-only bug-pinning scratchpads with no production fix,
-or duplicate test padding). An item that needs a person (an operator's ruling or unavailable
+or duplicate test padding). **Never exit with zero edits solely because the feature is not
+implemented yet or spans multiple crates** — a zero-change exit is valid ONLY when every
+requirement is already satisfied on \`main\` or when a concrete external blocker (missing ruling,
+unavailable hardware/toolchain, prohibited action, or external repo) prevents in-lane progress.
+An item that needs a person (an operator's ruling or unavailable
 hardware) is not met until that has happened: say so and leave it open. A review checks every
 claim and rejects busywork or premature partials.
 
@@ -693,11 +706,13 @@ TIMEOUT_BIN=$(command -v gtimeout || command -v timeout || true)
 [ -n "$TIMEOUT_BIN" ] || fail "neither gtimeout nor timeout found on PATH" provider-error
 SKIP_DIFF_LIMITS=0
 [ "$MODE" = merge ] && SKIP_DIFF_LIMITS=1
+AGENT_START=$(date +%s)
 ISSUE="$ISSUE" ROUND="$ROUND" MODE="$MODE" PI_THINKING="$PI_THINKING" PI_TIER="$AGENT" \
   SHIPYARD_ALLOW_LARGE_DIFF="$ALLOW_LARGE_DIFF" SHIPYARD_SKIP_DIFF_LIMITS="$SKIP_DIFF_LIMITS" \
   SHIPYARD_MAX_CHANGED_FILES="$DIFF_MAX_FILES" SHIPYARD_MAX_DIFF_LINES="$DIFF_MAX_LINES" \
   "$TIMEOUT_BIN" -k 30 "$BUDGET_S" env -u SHIPYARD_API_TOKEN -u GH_TOKEN -u GITHUB_TOKEN -u GH_READ_TOKEN -u APP_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN -u DISPATCH_TOKEN -u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0 python3 "$HERE/run-driver" "$RUNNER_TEMP/driver-$ISSUE.json" "$BRIEF" "$ACTIONS" "$FINAL" "$USAGE_REC"
 RC=$?
+AGENT_ELAPSED=$(( $(date +%s) - AGENT_START ))
 rm -f "$RUNNER_TEMP/driver-$ISSUE.json"
 AGENT_RAN=1
 # Up to 30 s for a refresh in flight to finish (a hung gh call must not hold the job), then forced.
@@ -802,12 +817,35 @@ $REPLY"
   # A .done-when the checker refuses (malformed, or an after-merge command hub cannot run) ends the
   # round so review does not read an account nobody can check.
   CHECK=""
+  CHECK_STATUS="missing"
+  DW_ARG=""
   if [ -f .done-when ]; then
     CHECK=$(python3 "$HERE/done-when" .done-when 2>"$RUNNER_TEMP/done-when.err") \
       || end_round "the agent wrote no valid .done-when ($(cat "$RUNNER_TEMP/done-when.err"))" bad-done-when
+    DW_ARG=".done-when"
+    if [ "$(printf '%s\n' "$CHECK" | head -n 1)" = partial ]; then
+      CHECK_STATUS="partial"
+    else
+      CHECK_STATUS="all"
+    fi
+  fi
+  if [ "$CHECK_STATUS" != all ]; then
+    ACTION_COUNT="${AGENT_ACTION_COUNT:-}"
+    if [ -z "$ACTION_COUNT" ] && [ -n "${ACTIONS:-}" ] && [ -f "${ACTIONS:-}" ]; then
+      ACTION_COUNT=$(wc -l < "$ACTIONS" 2>/dev/null | tr -d ' ')
+    fi
+    ZERO_CLASS=$(python3 "$HERE/classify-zero-change" \
+      --elapsed "${AGENT_ELAPSED:-}" \
+      --actions "${ACTION_COUNT:-}" \
+      --check-status "$CHECK_STATUS" \
+      --final "$FINAL" \
+      --done-when "$DW_ARG" 2>/dev/null || echo "no-change-open")
+    if [ "$ZERO_CLASS" = early-fold ]; then
+      end_round "the agent folded after ${AGENT_ELAPSED}s (${ACTION_COUNT} actions) with zero edits and no cited external blocker" early-fold "The previous run exited immediately without editing any files or citing a concrete external blocker. Do NOT exit with zero changes just because the feature is not implemented yet or spans multiple crates. Start editing code and tests directly; if a CTO opinion defines numbered stages, land the earliest unfinished stage cleanly with green tests (Refs #${ISSUE:-})."
+    fi
   fi
   OUTCOME=no-change-open
-  if [ ! -f .done-when ]; then
+  if [ "$CHECK_STATUS" = missing ]; then
     status "no changes and no .done-when; awaiting review" "The agent finished without changing anything and did not write a \`.done-when\` account proving the issue is already complete on \`main\`.
 
 Its reasoning:
@@ -817,7 +855,7 @@ $REPLY"
     say "no change without .done-when: routed to review"
     exit 0
   fi
-  if [ "$(printf '%s\n' "$CHECK" | head -n 1)" = partial ]; then
+  if [ "$CHECK_STATUS" = partial ]; then
     status "nothing to change; items left for review" "The agent changed nothing, and these \"done when\" items are not met:
 
 $(printf '%s\n' "$CHECK" | tail -n +2 | grep -F -- '- [ ]' | grep -vF -- ' — after merge: ')
