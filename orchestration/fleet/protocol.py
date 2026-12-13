@@ -80,9 +80,15 @@ def chunks(stream, responses, usage):
         if "error" in event:
             raise ValueError("provider error")
         if not responses:
-            for k, v in (event.get("usage") or {}).items():
-                if isinstance(v, int):
-                    usage[k] = v
+            raw_usage = event.get("usage")
+            if isinstance(raw_usage, dict):
+                for k, v in raw_usage.items():
+                    if isinstance(v, int) and not isinstance(v, bool):
+                        usage[k] = v
+                    elif k in ("prompt_tokens_details", "completion_tokens_details") and isinstance(v, dict):
+                        details = {dk: dv for dk, dv in v.items() if isinstance(dv, int) and not isinstance(dv, bool)}
+                        if details:
+                            usage.setdefault(k, {}).update(details)
             choices = event["choices"]
             finished |= any(c.get("finish_reason") is not None for c in choices)
             yield {"model": "default", "object": "chat.completion.chunk",
@@ -105,9 +111,19 @@ def chunks(stream, responses, usage):
                                     "function": {"arguments": event["delta"]}}]
         elif kind == "response.completed":
             info = event["response"].get("usage") or {}
-            usage.update(prompt_tokens=info.get("input_tokens", 0),
-                         completion_tokens=info.get("output_tokens", 0),
-                         total_tokens=info.get("total_tokens", 0))
+            usage.update(prompt_tokens=info.get("input_tokens") or 0,
+                         completion_tokens=info.get("output_tokens") or 0,
+                         total_tokens=info.get("total_tokens") or 0)
+            in_details = info.get("input_tokens_details") or {}
+            if isinstance(in_details, dict):
+                cached = in_details.get("cached_tokens")
+                if isinstance(cached, int) and not isinstance(cached, bool):
+                    usage["prompt_tokens_details"] = {"cached_tokens": cached}
+            out_details = info.get("output_tokens_details") or {}
+            if isinstance(out_details, dict):
+                reasoning = out_details.get("reasoning_tokens")
+                if isinstance(reasoning, int) and not isinstance(reasoning, bool):
+                    usage["completion_tokens_details"] = {"reasoning_tokens": reasoning}
             reason = "tool_calls" if calls else "stop"
         elif kind in ("response.failed", "response.incomplete"):
             raise ValueError("provider failed")

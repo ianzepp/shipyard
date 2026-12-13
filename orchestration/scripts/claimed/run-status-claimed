@@ -452,7 +452,8 @@ def main() -> int:
         # (e.g. glm-5.4 in both t0 and t1) stay in the issue's actual tier for flow checks.
         tier = explicit_tier or (concrete_tier(cfg, concrete) if concrete else None) or issue_tier(existing, tiers)
         is_heavy = lifecycle.heavy_round_one(existing)
-        r1_role = models.implement_round_role(raw_cfg, tier if cfg_tiers else None, round_num=1, mode="implement", heavy=is_heavy)
+        r1_tier = explicit_tier or (tier if cfg_tiers else None)
+        r1_role = models.implement_round_role(raw_cfg, r1_tier, round_num=1, mode="implement", heavy=is_heavy)
         if (cfg_tiers or not r1_role) and not flows.get(tier, True):
             print(f"{tier} flow is paused in models.toml; releasing status:claimed")
             delete_label(LABEL)

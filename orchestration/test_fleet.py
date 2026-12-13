@@ -416,3 +416,67 @@ models = {{ backup = "chat-api-model" }}
             {"type":"message_delta", "delta":{"stop_reason":"tool_use"}, "usage":{"output_tokens":5}},
             {"type":"message_stop"}], {}))
         self.assertEqual(result[2]["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"], "{}")
+
+    def test_usage_details_preserved_across_protocols(self):
+        from fleet import messages
+
+        # 1) OpenAI Responses -> Chat Completions SSE preserves cached_tokens + reasoning_tokens
+        resp_stream = io.BytesIO(sse(
+            {"type": "response.created"},
+            {"type": "response.output_text.delta", "delta": "ok"},
+            {"type": "response.completed", "response": {"usage": {
+                "input_tokens": 1200,
+                "output_tokens": 350,
+                "total_tokens": 1550,
+                "input_tokens_details": {"cached_tokens": 900},
+                "output_tokens_details": {"reasoning_tokens": 280},
+            }}},
+        ))
+        resp_usage = {}
+        resp_chunks = list(chunks(resp_stream, True, resp_usage))
+        self.assertEqual(resp_usage["prompt_tokens"], 1200)
+        self.assertEqual(resp_usage["completion_tokens"], 350)
+        self.assertEqual(resp_usage["prompt_tokens_details"], {"cached_tokens": 900})
+        self.assertEqual(resp_usage["completion_tokens_details"], {"reasoning_tokens": 280})
+        self.assertEqual(resp_chunks[-1]["usage"]["completion_tokens_details"], {"reasoning_tokens": 280})
+
+        # 2) OpenAI Chat Completions passthrough preserves prompt/completion token details
+        chat_stream = io.BytesIO(sse(
+            {"model": "m", "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": "stop"}],
+             "usage": {
+                 "prompt_tokens": 500, "completion_tokens": 120, "total_tokens": 620,
+                 "prompt_tokens_details": {"cached_tokens": 400},
+                 "completion_tokens_details": {"reasoning_tokens": 80},
+             }},
+        ) + b"data: [DONE]\n\n")
+        chat_usage = {}
+        list(chunks(chat_stream, False, chat_usage))
+        self.assertEqual(chat_usage["prompt_tokens_details"], {"cached_tokens": 400})
+        self.assertEqual(chat_usage["completion_tokens_details"], {"reasoning_tokens": 80})
+
+        # 3) Anthropic Messages preserves cache_read_input_tokens and cache_creation_input_tokens
+        msg_usage = {}
+        list(messages.chunks([
+            {"type": "message_start", "message": {"usage": {
+                "input_tokens": 100, "cache_read_input_tokens": 75, "cache_creation_input_tokens": 25,
+            }}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ok"}},
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 20}},
+            {"type": "message_stop"},
+        ], msg_usage))
+        self.assertEqual(msg_usage["prompt_tokens"], 200)
+        self.assertEqual(msg_usage["prompt_tokens_details"], {"cached_tokens": 75, "cache_write_tokens": 25})
+
+    def test_standalone_overlay_omitting_round_1_t0_uses_installation_policy(self):
+        cfg = tomllib.loads(
+            self.config
+            + '\n"round:1:heavy" = ["second/backup:medium"]\n'
+            + '"round:1:t0" = ["first/primary:high"]\n'
+        )
+        overlay = tomllib.loads(
+            self.config
+            + '\n"round:1:heavy" = ["second/backup:medium"]\n'
+        )
+        reg = Registry(self.root / "t0-overlay", cfg)
+        routes = reg.routes("round:1:t0", cfg, overlay)
+        self.assertEqual([(c.provider, c.model, c.reasoning) for c in routes], [("first", "primary", "high")])

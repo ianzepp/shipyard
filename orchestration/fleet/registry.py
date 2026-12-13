@@ -99,6 +99,11 @@ class Registry:
         chain = self.candidates(role, config)
         if overlay is None:
             return chain
+        # If the installation configures an optional role (e.g. `round:1:t0`) that a standalone
+        # repo overlay omits, fall back to the installation's approved chain rather than rejecting
+        # the overlay's alias fallback (`round:1:heavy`) as outside installation policy.
+        if role in models.configured_roles(config) and role not in models.configured_roles(overlay):
+            return chain
         # Repository policy can reorder or narrow the installation's approved
         # candidates. Never copy upstream settings or credentials from GitHub.
         approved = {(c.provider, c.model, c.reasoning): c for c in chain}

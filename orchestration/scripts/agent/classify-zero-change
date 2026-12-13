@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""classify-zero-change: distinguish a zero-effort early fold from a substantiated no-change-open.
+
+Outputs one line on stdout:
+  - `early-fold`: zero-diff run ended quickly (< 180s and < 10 actions) with unmet/missing
+    `.done-when` items and no cited external, governance, hardware, or premise blocker.
+  - `no-change-open`: any run claiming all items are already satisfied, any run that spent real
+    investigation effort, or any run citing a concrete external/premise blocker.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+
+EARLY_FOLD_MAX_SECONDS = 180
+EARLY_FOLD_MAX_ACTIONS = 10
+
+# Concrete external, governance, hardware, toolchain, or premise blockers that legitimately
+# justify routing a fast zero-change hand-off to `status:reject` rather than retrying as a fold.
+# Deliberately avoids bare domain words (`operator`, `metal`, `cuda`, `gpu`, `ruling`,
+# `dependency`, `conflict`, `duplicate`, `language:ruled`) that routinely appear in compiler or
+# package summaries when no external blocker exists.
+BLOCKER_RE = re.compile(
+    r"(?i)(?:"
+    r"(?<!\w)\.github/workflows(?:/|\b)"
+    r"|\b(?:"
+    r"needs:human|needs:cuda|needs:metal|other-repo|external\s+repo|"
+    r"outside\s+this\s+(?:repo|repository|lane)|"
+    r"workflow(?:s)?\s+permission|prohibited|"
+    r"unruled\s+language|"
+    r"(?:needs?|requires?|awaiting|missing|without)\s+(?:an?\s+)?(?:operator|human|language)\s+(?:ruling|decision|sign-?off|approval)|"
+    r"(?:operator|human|language)\s+(?:ruling|decision)\s+(?:is\s+)?(?:required|needed|missing|pending)|"
+    r"(?:cuda|metal|gpu|hardware|toolchain|binary|compiler)\s+(?:is\s+)?(?:unavailable|not\s+available|missing|unsupported|required\s+on\s+this\s+lane)|"
+    r"(?:no|without|lacks?)\s+(?:cuda|metal|gpu)\s+(?:hardware|device|runner|support\s+on\s+this\s+lane)|"
+    r"unavailable|not\s+installed|missing\s+tool|cannot\s+run|"
+    r"blocked\s+by|blocking\s+(?:prerequisite|dependency|issue)|"
+    r"unresolved\s+(?:prerequisite|dependency|open\s+question)|open\s+question|"
+    r"impossible|contradict(?:s|ion)?|mutually\s+exclusive|"
+    r"conflicting\s+(?:requirements?|specs?)|ambiguous|underspecified|"
+    r"already\s+(?:implemented|fixed|landed|present|satisfied|done|complete)|"
+    r"superseded|duplicate\s+of|stale\s+premise|invalid\s+premise"
+    r")\b)"
+)
+
+
+def _extract_done_when_text(path: Path) -> str:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return ""
+    items = data.get("items") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        return ""
+    parts: list[str] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        ev = item.get("evidence")
+        if isinstance(ev, str) and ev.strip():
+            parts.append(ev.strip())
+    return "\n".join(parts)
+
+
+def classify(
+    *,
+    elapsed_s: int | None,
+    actions: int | None,
+    check_status: str,
+    final_text: str,
+    done_when_text: str = "",
+) -> str:
+    if check_status not in ("missing", "partial"):
+        return "no-change-open"
+    if elapsed_s is None or elapsed_s < 0 or actions is None or actions < 0:
+        return "no-change-open"
+    if elapsed_s >= EARLY_FOLD_MAX_SECONDS or actions >= EARLY_FOLD_MAX_ACTIONS:
+        return "no-change-open"
+    combined = f"{final_text}\n{done_when_text}"
+    if BLOCKER_RE.search(combined):
+        return "no-change-open"
+    return "early-fold"
+
+
+def _parse_optional_int(raw: str) -> int | None:
+    s = (raw or "").strip()
+    if not s:
+        return None
+    try:
+        return int(s)
+    except ValueError:
+        return None
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Classify zero-change agent hand-offs.")
+    parser.add_argument("--elapsed", default="", help="Elapsed wall seconds of the agent run")
+    parser.add_argument("--actions", default="", help="Number of recorded agent tool actions")
+    parser.add_argument("--check-status", required=True, choices=("missing", "partial", "all"))
+    parser.add_argument("--final", default="", help="Path to the agent final reply file")
+    parser.add_argument("--done-when", default="", help="Path to .done-when JSON if present")
+    args = parser.parse_args(argv)
+
+    final_text = ""
+    if args.final:
+        try:
+            final_text = Path(args.final).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            final_text = ""
+    done_when_text = _extract_done_when_text(Path(args.done_when)) if args.done_when else ""
+
+    verdict = classify(
+        elapsed_s=_parse_optional_int(args.elapsed),
+        actions=_parse_optional_int(args.actions),
+        check_status=args.check_status,
+        final_text=final_text,
+        done_when_text=done_when_text,
+    )
+    print(verdict)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

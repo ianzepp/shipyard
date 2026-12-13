@@ -64,6 +64,15 @@ def chunks(events, usage):
             stats = event["message"]["usage"]
             usage["prompt_tokens"] = sum(stats.get(k, 0) for k in (
                 "input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
+            prompt_details = {}
+            cached = stats.get("cache_read_input_tokens")
+            if isinstance(cached, int) and not isinstance(cached, bool):
+                prompt_details["cached_tokens"] = cached
+            cache_write = stats.get("cache_creation_input_tokens")
+            if isinstance(cache_write, int) and not isinstance(cache_write, bool):
+                prompt_details["cache_write_tokens"] = cache_write
+            if prompt_details:
+                usage["prompt_tokens_details"] = prompt_details
             delta["role"] = "assistant"
         elif kind == "content_block_start":
             item = event["content_block"]

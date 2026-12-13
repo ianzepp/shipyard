@@ -151,9 +151,11 @@ class FleetActions(unittest.TestCase):
         ordinary = {"release-blocker", "priority:p0", "priority:p1", "remediate:p0",
                     "remediate:p1", "rsi", "split", "language:ruled", "agent:t2", "agent:t3"}
         self.assertEqual(role_for(ordinary), "round:1")
-        for hint in ("agent:t0", "agent:t1"):
-            self.assertEqual(role_for({hint}), "round:1:heavy")
-            self.assertEqual(role_for(ordinary | {hint}), "round:1:heavy")
+        self.assertEqual(role_for({"agent:t1"}), "round:1:heavy")
+        self.assertEqual(role_for(ordinary | {"agent:t1"}), "round:1:heavy")
+        self.assertEqual(role_for({"agent:t0"}), "round:1:t0")
+        self.assertEqual(role_for(ordinary | {"agent:t0"}), "round:1:t0")
+        self.assertEqual(role_for({"agent:t0", "agent:t1"}), "round:1:t0")
 
     def test_priority_preserved_and_opt_in_rechecked_at_redemption(self):
         self.labels += ["priority:p1"]
@@ -164,16 +166,29 @@ class FleetActions(unittest.TestCase):
             self.broker.exchange("identity")
 
     def test_heavy_reservation_redeems_only_with_opt_in(self):
+        # When round:1:t0 is absent from config, agent:t0 cleanly falls back to round:1:heavy candidates.
         self.registry.source.write_text(CONFIG.replace("PORT", "8119") +
                                         '\n"round:1:heavy" = ["second/backup:medium"]\n')
         self.labels += ["agent:t0"]
-        self.assertEqual(self.pick()[0]["role"], "round:1:heavy")
+        self.assertEqual(self.pick()[0]["role"], "round:1:t0")
         self.labels.remove("agent:t0")
         with self.assertRaises(PermissionError):
             self.broker.exchange("identity")
         self.labels.append("agent:t0")
         grant = self.broker.exchange("identity")
         self.assertEqual(self.registry.begin(grant["token"])[1].reasoning, "medium")
+
+    def test_t0_role_uses_dedicated_t0_chain_when_configured(self):
+        self.registry.source.write_text(
+            CONFIG.replace("PORT", "8119")
+            + '\n"round:1:heavy" = ["second/backup:medium"]\n'
+            + '"round:1:t0" = ["first/primary:high"]\n'
+        )
+        self.labels += ["agent:t0"]
+        decision = self.pick()[0]
+        self.assertEqual((decision["role"], decision["model"]), ("round:1:t0", "primary"))
+        grant = self.broker.exchange("identity")
+        self.assertEqual(self.registry.begin(grant["token"])[1].reasoning, "high")
 
     def test_claim_to_gateway(self):
         self.assertFalse(self.pick(False)[0]["applied"])

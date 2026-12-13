@@ -358,6 +358,7 @@ the original description.
 - **CTO rulings (`_CTO:` / `<!-- cto-opinion -->`) are binding technical authority.** Never override or reopen a settled CTO decision.
 - {plan_rule}
 - **No ambiguous escape-hatch `OR` clauses in Done when:** Never write *"implement feature/fix X OR mass-annotate/skip/weaken tests"* in `Done when` without an explicit ruling or CTO decision settling which branch is wanted. If that trade-off is unsettled and blocks safe implementation, put it in `blocking_questions` (`route: "operator"` or `"cto"`).
+- **Defaults belong in `Clarifications & Boundaries`, never `Open Questions`:** If you state an actionable default the implementer should follow unless overruled (e.g. *"Default to same-width unsigned"*), put it under `**Clarifications & Boundaries**` and NEVER in `blocking_questions` or `**Open Questions**`.
 - **Routing `blocking_questions`:**
   - `route: "language"` — ONLY when an unruled language/design gate ruling (`{GATE_LABEL}`) is required before implementation.
   - `route: "cto"` — technical/architectural ambiguity that the CTO can settle from the codebase without waking the operator.

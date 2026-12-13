@@ -17,6 +17,8 @@ class NoChangeOutcomeTest(unittest.TestCase):
         final_text: str,
         done_when_content: str | None = None,
         dropped: str = "",
+        elapsed_s: int | None = None,
+        action_count: int | None = None,
     ) -> subprocess.CompletedProcess:
         script = SCRIPT.read_text(encoding="utf-8")
         start = script.index('# It also needs the agent\'s reply:')
@@ -32,14 +34,20 @@ class NoChangeOutcomeTest(unittest.TestCase):
             if done_when_content is not None:
                 (repo / ".done-when").write_text(done_when_content, encoding="utf-8")
 
+            elapsed_line = f'AGENT_ELAPSED="{elapsed_s}"' if elapsed_s is not None else 'AGENT_ELAPSED=""'
+            actions_line = f'AGENT_ACTION_COUNT="{action_count}"' if action_count is not None else 'AGENT_ACTION_COUNT=""'
             harness = f"""
 set -u
 cd "{repo}"
 MODE=new
+ISSUE=14842
 MAIN=abc1234
 HERE="{AGENT_DIR}"
 RUNNER_TEMP="{td_path}"
 FINAL="{final}"
+ACTIONS=""
+{elapsed_line}
+{actions_line}
 DROPPED={json.dumps(dropped)}
 DROPPED_REF=""
 OUTCOME=""
@@ -130,6 +138,90 @@ status() {{
         self.assertIn("OUTCOME=no-change-open\n", res.stdout)
         self.assertNotIn("OUTCOME=inspected", res.stdout)
         self.assertNotIn("DROP_WIP", res.stdout)
+
+    def test_zero_effort_early_fold_routes_to_retryable_end_round_not_no_change_open(self) -> None:
+        dw = json.dumps({
+            "items": [
+                {"item": "Implement seven bit methods", "met": False, "evidence": "Not implemented; lowering remains open."},
+            ]
+        })
+        res = self._run_zero_change_block(
+            final_text="No implementation changes were made; all done-when items remain open.\n",
+            done_when_content=dw,
+            elapsed_s=74,
+            action_count=6,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("END_ROUND:early-fold:", res.stdout)
+        self.assertNotIn("OUTCOME=no-change-open", res.stdout)
+
+    def test_fast_zero_change_with_substantiated_blocker_stays_no_change_open(self) -> None:
+        dw = json.dumps({
+            "items": [
+                {"item": "Run CUDA verify", "met": False, "evidence": "Blocked: GPU hardware unavailable on this lane."},
+            ]
+        })
+        res = self._run_zero_change_block(
+            final_text="Cannot complete without CUDA hardware.\n",
+            done_when_content=dw,
+            elapsed_s=45,
+            action_count=3,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("OUTCOME=no-change-open\n", res.stdout)
+        self.assertNotIn("END_ROUND:early-fold:", res.stdout)
+
+        # Leading-dot `.github/workflows/...` path is recognized as a real blocker (not an early-fold)
+        res_wf = self._run_zero_change_block(
+            final_text="Cannot edit `.github/workflows/ci.yml` from this lane.\n",
+            done_when_content=json.dumps({"items": [{"item": "Edit CI", "met": False, "evidence": "Requires .github/workflows/ci.yml"}]}),
+            elapsed_s=35,
+            action_count=2,
+        )
+        self.assertIn("OUTCOME=no-change-open\n", res_wf.stdout)
+        self.assertNotIn("END_ROUND:early-fold:", res_wf.stdout)
+
+        # Bare compiler/GPU domain words (metal, operator, ruling, dependency, language:ruled)
+        # do NOT mask a zero-effort fold when no actual external blocker is cited.
+        res_domain = self._run_zero_change_block(
+            final_text="No edits made; Metal operator lowering and dependency resolution remain unimplemented despite language:ruled.\n",
+            done_when_content=json.dumps({"items": [{"item": "Lower operator", "met": False, "evidence": "Per the ruling, Metal lowering is not implemented yet."}]}),
+            elapsed_s=60,
+            action_count=5,
+        )
+        self.assertIn("END_ROUND:early-fold:", res_domain.stdout)
+        self.assertNotIn("OUTCOME=no-change-open", res_domain.stdout)
+
+    def test_long_investigation_or_claimed_complete_never_classified_as_early_fold(self) -> None:
+        dw_partial = json.dumps({
+            "items": [{"item": "Implement", "met": False, "evidence": "Not implemented."}]
+        })
+        res_long = self._run_zero_change_block(
+            final_text="No changes made.\n",
+            done_when_content=dw_partial,
+            elapsed_s=240,
+            action_count=4,
+        )
+        self.assertIn("OUTCOME=no-change-open\n", res_long.stdout)
+        self.assertNotIn("END_ROUND:early-fold:", res_long.stdout)
+
+        dw_all = json.dumps({
+            "items": [{"item": "Already done", "met": True, "evidence": "Present in src/lib.rs"}]
+        })
+        res_all = self._run_zero_change_block(
+            final_text="Present on main.\n",
+            done_when_content=dw_all,
+            elapsed_s=30,
+            action_count=2,
+        )
+        self.assertIn("OUTCOME=no-change-open\n", res_all.stdout)
+        self.assertNotIn("END_ROUND:early-fold:", res_all.stdout)
+
+    def test_run_agent_brief_authorizes_cto_stages_and_plan_defaults(self) -> None:
+        text = SCRIPT.read_text(encoding="utf-8")
+        self.assertIn("Follow any stated defaults in `Clarifications & Boundaries`", text)
+        self.assertIn("explicitly defines\nnumbered implementation stages", text)
+        self.assertIn("Never exit with zero edits solely because", text)
 
 
 if __name__ == "__main__":

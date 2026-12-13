@@ -584,6 +584,86 @@ class RunStatusRejectTests(unittest.TestCase):
         with mock.patch.object(self.mod, "gh_json", return_value={"permission": "none"}):
             self.assertFalse(self.mod.is_trusted(untrusted_comment))
 
+        # 5) First rejection after a fresh CTO decision does NOT mechanically short-circuit;
+        # a second rejection after a post-CTO reject-review DOES short-circuit.
+        first_post_cto = [
+            {"id": 100, "created_at": "2026-12-05T01:00:00Z", "body": "<!-- reject-review run:1 outcome:pick -->\nRetry."},
+            {"id": 101, "created_at": "2026-12-05T01:10:00Z", "body": "<!-- agent-rejected run:2 -->\nFolded."},
+            {"id": 102, "created_at": "2026-12-05T01:15:00Z", "body": "<!-- cto-opinion -->\nFull spec.\n<!-- cto-outcome: ready -->"},
+            {"id": 103, "created_at": "2026-12-05T01:25:00Z", "body": "<!-- agent-rejected run:3 -->\nFolded again."},
+        ]
+        self.assertFalse(self.mod.has_repeat_rejection_after_review(first_post_cto))
+
+        second_post_cto = first_post_cto + [
+            {"id": 104, "created_at": "2026-12-05T01:30:00Z", "body": "<!-- reject-review run:4 outcome:pick -->\nRetry Stage 1."},
+            {"id": 105, "created_at": "2026-12-05T01:40:00Z", "body": "<!-- agent-rejected run:5 -->\nStill stuck."},
+        ]
+        self.assertTrue(self.mod.has_repeat_rejection_after_review(second_post_cto))
+
+        # 6) Quoting `<!-- cto-outcome:` inside a reject-review or agent-rejected comment
+        # must NOT forge authority or reset the repeat-rejection guard.
+        quoted_marker = [
+            {"id": 100, "created_at": "2026-12-05T01:00:00Z", "body": "<!-- reject-review run:1 outcome:pick -->\nSaw no <!-- cto-outcome: ready --> yet."},
+            {"id": 101, "created_at": "2026-12-05T01:10:00Z", "body": "<!-- agent-rejected run:2 -->\nQuoted <!-- cto-outcome: ready --> in log."},
+        ]
+        self.assertFalse(self.mod.has_prior_authority(quoted_marker))
+        self.assertTrue(self.mod.has_repeat_rejection_after_review(quoted_marker))
+
+    def test_first_post_cto_rejection_runs_llm_with_authority_note_instead_of_auto_parking(self):
+        issue = {
+            "number": 10115, "state": "open", "title": "Post-CTO test",
+            "body": "### Done when\n- Implement Stage 1.\n",
+            "labels": [{"name": "status:reject"}],
+            "sub_issues_summary": {"total": 0, "completed": 0},
+            "user": {"login": "owner"}, "author_association": "OWNER",
+        }
+        comments = [
+            {"id": 10, "created_at": "2026-12-05T01:00:00Z", "user": {"login": "shipyard-bot[bot]"},
+             "author_association": "NONE", "body": "<!-- cto-opinion -->\nSpec.\n<!-- cto-outcome: ready -->"},
+            {"id": 11, "created_at": "2026-12-05T01:10:00Z", "user": {"login": "shipyard-bot[bot]"},
+             "author_association": "NONE", "body": "<!-- agent-rejected run:1 -->\nFolded."},
+        ]
+        calls = []
+        captured_prompts = []
+
+        def fake_gh(*args, check=True, inp=None):
+            calls.append(args)
+            if args == ("api", "repos/example/app"):
+                return json.dumps({"private": True})
+            if args == ("api", "repos/example/app/issues/10115"):
+                return json.dumps(issue)
+            if args == ("api", "--paginate", "--slurp", "repos/example/app/issues/10115/comments"):
+                return json.dumps([comments])
+            if "--slurp" in args:
+                return json.dumps([[]])
+            return "{}"
+
+        def fake_run(cmd, **kw):
+            if "issue-thread" in str(cmd[1]):
+                return mock.Mock(returncode=0, stdout="# Issue\n", stderr="")
+            captured_prompts.append(Path(cmd[-3]).read_text())
+            Path(cmd[-1]).write_text(json.dumps({
+                "structured_output": {
+                    "outcome": "pick", "escalate_tier": "none",
+                    "summary": "Worker folded without citing a conflict with the CTO spec.",
+                    "guidance": "Implement Stage 1 from the CTO decision.",
+                    "illegal_done_when": [],
+                }
+            }))
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(self.mod, "flow_enabled", return_value=True), \
+             mock.patch.object(self.mod, "gh", side_effect=fake_gh), \
+             mock.patch.object(self.mod.subprocess, "check_output", return_value="abc1234\n"), \
+             mock.patch.object(self.mod.subprocess, "run", side_effect=fake_run):
+            rc = self.mod.main()
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(captured_prompts), 1)
+        self.assertIn("Post-CTO/Judge review", captured_prompts[0])
+        self.assertTrue(any("labels[]=status:pick" in a for a in calls))
+        self.assertFalse(any("post-authority-park" in " ".join(a) for a in calls))
+
     def test_status_claimed_routes_no_change_open_to_status_reject(self):
         loader = importlib.machinery.SourceFileLoader(
             "run_status_claimed_mod", str(HERE.parent / "claimed" / "run-status-claimed")
