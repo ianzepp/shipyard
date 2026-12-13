@@ -1645,6 +1645,8 @@ def build_board_prompt(
     implement_enabled = bool(state["implement_enabled"]) if "implement_enabled" in state else shipyard_config.implement_enabled()
     pick_headroom = 0 if not implement_enabled else max(0, PICK_WATERMARK - m["unblocked_pick"])
     special_pick_headroom = 0 if not implement_enabled else MAX_SPECIAL_PICK_PER_CYCLE
+    if state.get("picker_owns_promotions"):
+        pick_headroom = special_pick_headroom = 0
     triage_headroom = max(0, min(MAX_TRIAGE_PER_CYCLE, MAX_ACTIVE_TRIAGE_TOTAL - m["active_triage_labels"]))
 
     special_lines = []
@@ -1755,10 +1757,17 @@ def build_board_prompt(
 
     body_excerpt = (ceo_issue.get("body") or "")[:6000]
 
+    if state.get("picker_owns_promotions"):
+        special_strategy = "0. Resolve blockers on special epics without promoting their leaves."
+        pick_strategy = ("4. Leave all queue promotions to the deterministic picker. Do not promote "
+                         "ready issues directly or via priority changes or status:auto, including special epics.")
+    else:
+        special_strategy = f"""0. **Shepherd `special` epics FIRST:** For every open `special` epic, check its open descendants and open blockers. Promote unblocked `status:ready` leaves (including `(audited-parent-ready)`) to `status:pick` + `priority:p1` (removing `status:ready`/`status:auto`), add `priority:p1` to unblocked `status:pick` leaves lacking `priority:p0`/`priority:p1`, route stuck/parked/unlabeled unblocked leaves or root blockers to `status:triage`/`status:plan`/`needs:cto`/`needs:judge` (with `status:auto` + `priority:p1` so cleared work enters `status:pick` right away), use `reopen_ops` if notes/CTO rulings/compaction hints prove a prerequisite was falsely closed without landing on `main`, and verify/close 100%-done sub-parents/epics. Never add `special` to children."""
+        pick_strategy = f"""4. **Top up `status:pick` up to watermark ({PICK_WATERMARK}):** Promote highest-leverage `actionable_ready` items — including `(audited-parent-ready)` items whose remaining work was confirmed by triage (`priority:p0`/`priority:p1`/highest `unblocks`/`language:ruled`/`priority:p2`) — by adding `status:pick` and removing `status:ready`/`status:auto` (stay within headroom `{pick_headroom}`)."""
     return f"""You are the **CEO** for `{REPO}` (checked out read-only at `main` `{sha_main}`).
 Never add or remove `status:ignore`; it is operator-only, and issues carrying it are entirely hands-off.
 
-Your job is **proactive repo-wide process orchestration** — you NEVER write code or implement fixes yourself; instead, you **fix the process**: unblocking dependency chains, relabeling, unassigning non-human owners, posting concise coordination comments, promoting ready work, demoting human-blocked non-P0/P1 picks, re-triggering stalled workflows, closing verified duplicates/obsolete issues, reopening falsely closed dependencies when CTO/compaction evidence proves they never landed, wiring missing `blocked_by` edges, and resolving stuck managed PRs.
+Your job is **proactive repo-wide process orchestration** — you NEVER write code or implement fixes yourself; instead, you **fix the process**: unblocking dependency chains, relabeling, unassigning non-human owners, posting concise coordination comments, demoting human-blocked non-P0/P1 picks, re-triggering stalled workflows, closing verified duplicates/obsolete issues, reopening falsely closed dependencies when CTO/compaction evidence proves they never landed, wiring missing `blocked_by` edges, and resolving stuck managed PRs.
 
 # Bias Toward Process Action (Never Just Complain)
 - **Fix process problems directly using your structured ops instead of writing complaints about them.** Do NOT note a solvable process problem in `diagnosis` or `next_focus` (a stuck managed PR, a stalled `status:triage` issue, an already-audited parent, a falsely closed prerequisite cited by a CTO/compaction note, a duplicate follow-up, a stale claim, an unassigned/misrouted blocker, or a non-P0/P1 pick permanently blocked behind `needs:human`) and leave it untouched.
@@ -1846,11 +1855,11 @@ Decide whether to add `needs:human`, re-scope, or close each issue.
 {chr(10).join(fmt_issue_line(it) for it in state['unlabeled_leaf'][:25]) or '  (none)'}
 
 # Action Strategy (Priority Order)
-0. **Shepherd `special` epics FIRST:** For every open `special` epic, check its open descendants and open blockers. Promote unblocked `status:ready` leaves (including `(audited-parent-ready)`) to `status:pick` + `priority:p1` (removing `status:ready`/`status:auto`), add `priority:p1` to unblocked `status:pick` leaves lacking `priority:p0`/`priority:p1`, route stuck/parked/unlabeled unblocked leaves or root blockers to `status:triage`/`status:plan`/`needs:cto`/`needs:judge` (with `status:auto` + `priority:p1` so cleared work enters `status:pick` right away), use `reopen_ops` if notes/CTO rulings/compaction hints prove a prerequisite was falsely closed without landing on `main`, and verify/close 100%-done sub-parents/epics. Never add `special` to children.
+{special_strategy}
 1. **Resolve every stuck managed PR (`pr_ops`):** Do not leave stuck PRs rotting across cycles. Squash-merge all-green `MERGEABLE`/`CLEAN` orphaned PRs whose linked issue closed (unless superseded); close conflicting, failing, obsolete, or superseded stuck PRs whose linked issue is closed or no longer in `status:pick` (and fix any broken labels on the linked issue if still open).
 2. **Unblock stranded `status:pick` and `status:ready` chains:** Route non-human root blockers (or open sub-issues of `status:split` roots) using `status:auto` + the right stage (`needs:judge` for failed PR review/idiom/static-gates/HW disputes, `needs:cto` for agent no-op/technical deadlocks/`MAX_PARTS`, `status:plan` for missing PR / unclear spec; `reopen_ops` for falsely closed dependencies; `wire_blocked_by_ops` for missing dependency edges; `close_ops` for verified duplicates/obsolete issues). Demote non-P0/P1 `status:pick` issues blocked solely on `needs:human`/unruled `language` back to `status:ready`.
 3. **Clean mechanical hygiene:** Strip stale `status:claimed`, re-trigger stalled `status:triage` issues (`remove: ["status:triage"], add: ["status:triage"]`), unassign non-`needs:human` issues, and send only *unaudited* 100%-done parents (Section 4) to `status:triage` (never re-triage `(audited-parent-ready)` issues from Section 5).
-4. **Top up `status:pick` up to watermark ({PICK_WATERMARK}):** Promote highest-leverage `actionable_ready` items — including `(audited-parent-ready)` items whose remaining work was confirmed by triage (`priority:p0`/`priority:p1`/highest `unblocks`/`language:ruled`/`priority:p2`) — by adding `status:pick` and removing `status:ready`/`status:auto` (stay within headroom `{pick_headroom}`).
+{pick_strategy}
 5. **Keep triage steadily draining intake & backlog:** Never send post-authority parks back to triage; decide them explicitly. Send a paced batch (up to headroom `{triage_headroom}`) of suitable legacy `status:parked` (no `needs:human`) and unassigned unlabeled leaf issues to `status:triage` (WITHOUT `status:auto`, removing `status:parked` if present); route clear language-design questions to `language`, close obvious duplicates via `close_ops`, and route operator-only notes to `status:parked` + `needs:human` so they don't keep waking intake.
 
 Return ONLY valid JSON matching the required schema.
@@ -2035,6 +2044,8 @@ def execute_plan(plan: dict, state: dict, *, dry_run: bool = False) -> tuple[lis
             or (not is_pick_demotion and "status:ready" in after and bool(after & auto_prom_set) and (is_reopen or bool(add_s & auto_prom_set) or "status:ready" in add_s))
         )
         if promotes_pick:
+            if state.get("picker_owns_promotions"):
+                return "scheduled promotions belong to the deterministic picker"
             if not implement_enabled:
                 return "draining (implement = false): new status:pick promotions are disabled"
             if is_special_item:
@@ -2782,6 +2793,7 @@ def main() -> int:
         return 0
 
     state = collect_repo_state(ceo_issue, is_public, flows)
+    state["picker_owns_promotions"] = scheduled and flows.get("picker") is True
     m = state["metrics"]
 
     # 1. Extensible fail-fast check BEFORE invoking LLM
