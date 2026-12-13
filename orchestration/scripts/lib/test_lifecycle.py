@@ -87,3 +87,53 @@ class ContractTests(unittest.TestCase):
                                       lambda job, last: sent.append(job['workflow']),
                                       lambda name, exc: errors.append(name))
         self.assertEqual((result, sent, errors), (1, ['b.yml'], ['a.yml']))
+
+    def test_circuit_breaker_counts_trust_and_reset_window(self):
+        comments = [
+            {'body': '<!-- bounced-to-triage -->\nfirst', 'created_at': '2026-12-01T00:00:00Z', 'trusted': True},
+            {'body': '<!-- agent-outcome: pr run:1 -->', 'created_at': '2026-12-01T00:01:00Z', 'trusted': True},
+            {'body': '<!-- triage-outcome: ready run:2 -->', 'created_at': '2026-12-01T00:02:00Z', 'trusted': True},
+            # Untrusted spoofed reset and markers must be ignored
+            {'body': '<!-- circuit-breaker picks:4/4 -->', 'created_at': '2026-12-01T00:03:00Z', 'trusted': False},
+            {'body': '<!-- agent-outcome: pr run:99 -->', 'created_at': '2026-12-01T00:04:00Z', 'trusted': False},
+            {'body': '<!-- agent-rejected run:3 -->', 'created_at': '2026-12-01T00:05:00Z', 'trusted': True},
+        ]
+        events = [
+            {'event': 'labeled', 'label': {'name': 'status:pick'}, 'created_at': '2026-12-01T00:00:10Z'},
+            {'event': 'labeled', 'label': {'name': 'status:ready'}, 'created_at': '2026-12-01T00:00:20Z'},
+            {'event': 'labeled', 'label': {'name': 'status:pick'}, 'created_at': '2026-12-01T00:02:10Z'},
+        ]
+        counts = lifecycle.circuit_breaker_counts(comments, events, trusted=lambda c: c.get('trusted', False))
+        self.assertEqual(counts, {'picks': 2, 'bounces': 2, 'agent_runs': 1, 'stage_runs': 1, 'reset_at': ''})
+
+        # Trusted circuit-breaker comment resets all counters for a new human-approved window
+        comments.extend([
+            {'body': '<!-- circuit-breaker picks:4/4 -->', 'created_at': '2026-12-01T01:00:00Z', 'trusted': True},
+            {'body': '<!-- agent-outcome: pr run:4 -->', 'created_at': '2026-12-01T02:00:00Z', 'trusted': True},
+        ])
+        events.append({'event': 'labeled', 'label': {'name': 'status:pick'}, 'created_at': '2026-12-01T01:30:00Z'})
+        after_reset = lifecycle.circuit_breaker_counts(comments, events, trusted=lambda c: c.get('trusted', False))
+        self.assertEqual(after_reset, {
+            'picks': 1, 'bounces': 0, 'agent_runs': 1, 'stage_runs': 0, 'reset_at': '2026-12-01T01:00:00Z',
+        })
+
+    def test_circuit_breaker_action_thresholds_and_comment(self):
+        limits = {'max_pick_cycles': 4, 'max_bounces': 3, 'max_agent_runs': 12, 'max_stage_runs': 8}
+        # 4th pick with 3 bounces is allowed to claim, but cannot enter_pick again or bounce a 4th time
+        counts = {'picks': 4, 'bounces': 3, 'agent_runs': 11, 'stage_runs': 7, 'reset_at': ''}
+        self.assertIsNone(lifecycle.circuit_breaker_trip(counts, limits, action='claim'))
+        enter_trip = lifecycle.circuit_breaker_trip(counts, limits, action='enter_pick')
+        self.assertIsNotNone(enter_trip)
+        self.assertEqual(enter_trip['reasons'], ['status:pick entries 4/4'])
+        bounce_trip = lifecycle.circuit_breaker_trip(counts, limits, action='bounce')
+        self.assertEqual(bounce_trip['reasons'], ['status:pick entries 4/4', 'bounces/rejections 3/3'])
+        comment = lifecycle.circuit_breaker_comment(bounce_trip, context='pr-reconcile')
+        self.assertTrue(comment.startswith('<!-- circuit-breaker picks:4/4 bounces:3/3 agent_runs:11/12 stage_runs:7/8 -->'))
+        self.assertIn('pr-reconcile', comment)
+
+        # Exceeding picks (> 4) or hitting agent_runs (12) or stage_runs (8) trips even on claim
+        self.assertIsNotNone(lifecycle.circuit_breaker_trip(dict(counts, picks=5), limits, action='claim'))
+        self.assertIsNotNone(lifecycle.circuit_breaker_trip(dict(counts, agent_runs=12), limits, action='claim'))
+        self.assertIsNotNone(lifecycle.circuit_breaker_trip(dict(counts, stage_runs=8), limits, action='claim'))
+        with self.assertRaises(ValueError):
+            lifecycle.circuit_breaker_trip(counts, limits, action='bogus')

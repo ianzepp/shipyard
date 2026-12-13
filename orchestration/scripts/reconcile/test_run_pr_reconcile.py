@@ -25,6 +25,7 @@ class ReconcileTest(unittest.TestCase):
                    'head': {'ref': 'shipyard/issue-4', 'sha': SHA, 'repo': {'full_name': 'org/repo'}}}
         self.issue = {'number': 4, 'state': 'open', 'assignees': [], 'labels': [{'name': 'status:pick'}]}
         self.issue_comments = [self.comment('<!-- agent-outcome: pr run:1 -->')]
+        self.issue_events = []
         self.pr_comments = []
         self.checks = [{'name': 'pr-review / pr-review', 'status': 'completed', 'conclusion': 'success', 'id': 1}]
         self.statuses = []
@@ -97,6 +98,7 @@ class ReconcileTest(unittest.TestCase):
         elif suffix == '/issues/4': result = self.issue
         elif suffix == '/issues/4/parent': raise RuntimeError('HTTP 404')
         elif suffix.startswith('/issues/4/comments?'): result = [self.issue_comments]
+        elif suffix.startswith('/issues/4/events?'): result = [self.issue_events]
         elif suffix.startswith('/issues/9/comments?'): result = [self.pr_comments]
         elif suffix.startswith('/actions/runs?'): result = [{'workflow_runs': self.runs}]
         elif suffix.startswith('/actions/runs/'): result = {'status': self.run_status}
@@ -617,6 +619,31 @@ class ReconcileTest(unittest.TestCase):
         dispatch = self.writes('/actions/workflows/agent.yml/dispatches')
         self.assertEqual(dispatch[-1][1]['inputs']['agent'], 't0')
         self.assertEqual(dispatch[-1][1]['inputs']['round'], '2')
+
+    def test_circuit_breaker_parks_instead_of_bouncing_or_fixing(self):
+        # 3 prior bounces + round 3 failure -> bounce trips circuit breaker instead of re-entering triage
+        self.checks[0]['conclusion'] = 'failure'
+        self.issue_comments = [
+            self.comment('<!-- agent-bounced -->\n1'),
+            self.comment('<!-- agent-bounced -->\n2'),
+            self.comment('<!-- agent-bounced -->\n3'),
+            self.comment('<!-- agent-outcome: pr run:10 --> round 3/3'),
+        ]
+        self.run_pr()
+        self.assertIn(('repos/org/repo/issues/4/labels', {'labels': ['status:parked', 'needs:human']}),
+                      [(p, d) for p, m, d in self.calls if m == 'POST' and p.endswith('/labels')])
+        self.assertFalse(any(d == {'labels': ['status:triage', 'status:auto']}
+                             for p, m, d in self.calls if m == 'POST' and p.endswith('/labels')))
+        self.assertTrue(self.issue_comments[-1]['body'].startswith('<!-- circuit-breaker'))
+
+        # Excessive agent runs -> trips circuit breaker before dispatching another fix round
+        self.calls.clear()
+        self.issue_comments = [self.comment(f'<!-- agent-outcome: pr run:{i} --> round 1/3') for i in range(12)]
+        self.run_pr()
+        self.assertFalse(self.writes('/actions/workflows/agent.yml/dispatches'))
+        self.assertIn(('repos/org/repo/issues/4/labels', {'labels': ['status:parked', 'needs:human']}),
+                      [(p, d) for p, m, d in self.calls if m == 'POST' and p.endswith('/labels')])
+        self.assertTrue(self.issue_comments[-1]['body'].startswith('<!-- circuit-breaker'))
 
 
 if __name__ == '__main__':

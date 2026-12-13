@@ -838,6 +838,23 @@ def reconcile_limits(repo_root: str | Path | None = None, *, cfg: dict | None = 
     return limits
 
 
+DEFAULT_CIRCUIT_BREAKER_LIMITS = {
+    "max_pick_cycles": 4,
+    "max_bounces": 3,
+    "max_agent_runs": 12,
+    "max_stage_runs": 8,
+}
+
+
+def circuit_breaker_limits(repo_root: str | Path | None = None, *, cfg: dict | None = None) -> dict[str, int]:
+    """Return per-issue automation loop caps from [repo] with built-in defaults."""
+    repo = _reconcile_repo(repo_root, cfg)
+    limits = {key: repo.get(key, default) for key, default in DEFAULT_CIRCUIT_BREAKER_LIMITS.items()}
+    if any(type(value) is not int or value <= 0 for value in limits.values()):
+        raise ValueError("circuit breaker limits must be positive integers")
+    return limits
+
+
 def trusted_bots(repo_root: str | Path | None = None, *, cfg: dict | None = None) -> set[str]:
     """Return trusted automation bot logins from defaults + env + repo config."""
     bots = set(DEFAULT_TRUSTED_BOTS)

@@ -72,3 +72,41 @@ class PlanDiscoveryTests(unittest.TestCase):
                     if mode != "ordinary":
                         self.assertIn("reproducible measurements", prompt)
                         self.assertIn("never PRs or committed code", prompt)
+
+    def test_circuit_breaker_fast_fails_before_llm(self):
+        os.environ.setdefault("SHIPYARD_ORG_CONFIG_DIR", tempfile.gettempdir())
+        os.environ.setdefault("REPO", "example/app")
+        os.environ.setdefault("ISSUE", "1")
+        loader = importlib.machinery.SourceFileLoader("plan_breaker_test", str(HERE / "run-status-plan"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        issue = {"number": 1, "state": "open", "body": "", "labels": [{"name": "status:plan"}]}
+        pick_events = [
+            {"event": "labeled", "label": {"name": "status:pick"}, "created_at": f"2026-12-01T0{i}:00:00Z"}
+            for i in range(4)
+        ]
+        added = []
+        removed = []
+        posted = []
+        def gh_json(*args, **kwargs):
+            path = args[-1]
+            if path == "repos/example/app":
+                return {"private": True}
+            if "/comments?" in path:
+                return [[]]
+            if "/events?" in path:
+                return [pick_events]
+            return issue
+        with mock.patch.object(mod, "REPO", "example/app"), mock.patch.object(mod, "ISSUE", 1), \
+             mock.patch.object(mod, "EVENT_NAME", "issues"), mock.patch.object(mod, "MODELS_TOML", Path("/nonexistent-models-toml")), \
+             mock.patch.object(mod, "gh_json", side_effect=gh_json), mock.patch.object(mod, "has_open_pr", return_value=False), \
+             mock.patch.object(mod, "add_labels", side_effect=lambda lbs, ex: (added.extend(lbs), ex.update(lbs))), \
+             mock.patch.object(mod, "remove_labels", side_effect=lambda lbs, ex: removed.extend(lbs)), \
+             mock.patch.object(mod, "gh", side_effect=lambda *a, **k: (posted.append(a), "")[1]), \
+             mock.patch.object(mod.subprocess, "run") as run:
+            self.assertEqual(mod.main(), 0)
+            run.assert_not_called()
+        self.assertEqual(added, ["status:parked", "needs:human"])
+        self.assertIn("status:plan", removed)
+        self.assertTrue(any(any("<!-- circuit-breaker" in x for x in c) for c in posted))

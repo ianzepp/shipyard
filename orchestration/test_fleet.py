@@ -276,7 +276,7 @@ class TestFleet(unittest.TestCase):
             loader = importlib.machinery.SourceFileLoader("session_claim", str(HERE / "scripts/claimed/run-status-claimed"))
             claimed = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
             loader.exec_module(claimed)
-            with (patch.object(claimed, "gh_json", side_effect=[{"private": True}, issue, issue, issue]),
+            with (patch.object(claimed, "gh_json", side_effect=[{"private": True}, issue, [[]], [[]], issue, issue]),
                   patch.object(claimed.discovery, "is_discovery", return_value=False),
                   patch.object(claimed, "has_open_pr", return_value=False),
                   patch.object(claimed, "active_runs_in_repo", return_value=(set(), {"first": 99}, {})),

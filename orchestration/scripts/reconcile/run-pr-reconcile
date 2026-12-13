@@ -58,6 +58,7 @@ class Reconciler:
         self.gate, self.ruled = config.gate_labels(cfg=cfg)
         self.checks = config.required_checks(cfg=cfg)
         self.limits = config.reconcile_limits(cfg=cfg)
+        self.breaker_limits = config.circuit_breaker_limits(cfg=cfg)
         self.trust_cache = {}
 
     def trusted(self, login):
@@ -78,6 +79,20 @@ class Reconciler:
     def comments(self, number):
         comments = pages(f'{self.base}/issues/{number}/comments?per_page=100')
         return [c for c in comments if self.trusted((c.get('user') or {}).get('login', ''))]
+
+    def events(self, number):
+        return pages(f'{self.base}/issues/{number}/events?per_page=100')
+
+    def trip_circuit_breaker(self, pr, issue, trip, reason=''):
+        api(f'{self.base}/pulls/{pr}', 'PATCH', {'state': 'closed'})
+        api(f'{self.base}/issues/{issue}/labels', 'POST', {'labels': ['status:parked', 'needs:human']})
+        for label in lifecycle.AUTOMATION_LABELS:
+            try:
+                api(f'{self.base}/issues/{issue}/labels/{quote(label, safe="")}', 'DELETE')
+            except RuntimeError as exc:
+                if '404' not in str(exc):
+                    raise
+        self.post_comment(issue, lifecycle.circuit_breaker_comment(trip, context=reason or 'pr-reconcile'))
 
     def branch_issue(self, pr):
         head = pr.get('head') or {}
@@ -135,7 +150,13 @@ class Reconciler:
             'ref': 'main', 'inputs': {'issue': str(issue), 'agent': agent, 'round': str(round_),
                                      'mode': mode, 'branch': branch, 'feedback': feedback[:3000]}})
 
-    def bounce(self, pr, issue, reason):
+    def bounce(self, pr, issue, reason, *, issue_comments=None):
+        all_comments = self.comments(issue) if issue_comments is None else issue_comments
+        counts = lifecycle.circuit_breaker_counts(all_comments, self.events(issue))
+        trip = lifecycle.circuit_breaker_trip(counts, self.breaker_limits, action='bounce')
+        if trip:
+            self.trip_circuit_breaker(pr, issue, trip, reason)
+            return
         api(f'{self.base}/pulls/{pr}', 'PATCH', {'state': 'closed'})
         self.post_comment(issue, '<!-- agent-bounced -->\n' + reason)
         for label in ('status:pick', 'status:claimed'):
@@ -297,7 +318,10 @@ class Reconciler:
         if self.active(branch, issue):
             print(f'PR {number}: active run, waiting')
             return
-        issue_comments = lifecycle.current_cycle(self.comments(issue), pr.get('created_at'))
+        all_issue_comments = self.comments(issue)
+        issue_comments = lifecycle.current_cycle(all_issue_comments, pr.get('created_at'))
+        breaker_counts = lifecycle.circuit_breaker_counts(all_issue_comments)
+        breaker_trip = lifecycle.circuit_breaker_trip(breaker_counts, self.breaker_limits, action='claim')
         outcome_bodies = [c.get('body') or '' for c in issue_comments
                           if re.search(r'<!--\s*agent-outcome:', c.get('body') or '')]
         # Merge recovery also posts an outcome, but retains its current round.
@@ -323,7 +347,10 @@ class Reconciler:
             if (sha, main) in markers or not unchanged():
                 return
             if len(markers) >= self.limits['max_merge_rounds']:
-                self.bounce(number, issue, 'Merge conflict recovery limit reached.')
+                self.bounce(number, issue, 'Merge conflict recovery limit reached.', issue_comments=all_issue_comments)
+                return
+            if breaker_trip:
+                self.trip_circuit_breaker(number, issue, breaker_trip, 'merge conflict recovery')
                 return
             self.marked_dispatch(number, f'<!-- pr-reconcile-merge sha:{sha} main:{main} -->',
                                  issue, branch, 't1', round_, 'merge',
@@ -363,7 +390,12 @@ class Reconciler:
         if action == 'bounce':
             if not unchanged():
                 return
-            self.bounce(number, issue, 'Required checks failed and the agent round limit was reached.')
+            self.bounce(number, issue, 'Required checks failed and the agent round limit was reached.', issue_comments=all_issue_comments)
+            return
+        if breaker_trip:
+            if not unchanged():
+                return
+            self.trip_circuit_breaker(number, issue, breaker_trip, 'pr-reconcile fix round')
             return
         feedback = 'Failing required checks: ' + ', '.join(failed)
         if any(name == 'pr-review' or name.endswith(' / pr-review') for name in failed):

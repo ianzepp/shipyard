@@ -53,6 +53,11 @@ class FleetActions(unittest.TestCase):
         self.labels = ["status:pick"]
         self.settings = SETTINGS
         self.writes = []
+        self.label_writes = []
+        self.deleted = []
+        self.posted_comments = []
+        self.issue_comments = []
+        self.issue_events = []
         self.runs = []
         self.fail_write = False
         self.verify = Mock(return_value=CLAIMS)
@@ -63,15 +68,23 @@ class FleetActions(unittest.TestCase):
                     issue_dependencies_summary=dict(blocked_by=0, blocking=0),
                     labels=[dict(name=n) for n in self.labels])
 
-    def api(self, path, *, pages=False, data=None):
+    def api(self, path, *, pages=False, data=None, delete=False):
+        if delete:
+            self.deleted.append(path)
+            return None
         if data:
-            self.assertEqual(path, "repos/example/app/issues/55/labels")
-            self.assertEqual(data, {"labels": ["status:claimed"]})
-            self.assertEqual(self.registry.status()[0]["job"], "example/app#55@pending")
+            if path.endswith("/comments"):
+                self.posted_comments.append((path, data["body"]))
+                return {}
             if self.fail_write:
                 raise RuntimeError("forge unavailable")
-            self.writes.append(path)
-            self.labels.append("status:claimed")
+            if data == {"labels": ["status:claimed"]}:
+                self.assertEqual(path, "repos/example/app/issues/55/labels")
+                self.assertEqual(self.registry.status()[0]["job"], "example/app#55@pending")
+                self.labels.append("status:claimed")
+                self.writes.append(path)
+            else:
+                self.label_writes.append((path, data))
             return []
         if "workflows/" in path:
             return [dict(workflow_runs=self.runs)]
@@ -90,6 +103,10 @@ class FleetActions(unittest.TestCase):
             return [[]]
         if "labels=status%3Apick" in path:
             return [[self.item()]]
+        if "/comments?" in path:
+            return [self.issue_comments]
+        if "/events?" in path:
+            return [self.issue_events]
         if path.endswith("issues/55"):
             return self.item()
         raise AssertionError(path)
@@ -421,6 +438,31 @@ implement = true
         from fleet.picker import trusted
         with self.assertRaisesRegex(RuntimeError, "HTTP 503"):
             trusted(REPO, {"user":{"login":"visitor"}}, {}, Mock(side_effect=RuntimeError("HTTP 503")))
+
+    def test_circuit_breaker_trips_in_fleet_picker_without_allocating(self):
+        self.issue_events = [
+            {"event": "labeled", "label": {"name": "status:pick"}, "created_at": f"2026-12-01T0{i}:00:00Z"}
+            for i in range(5)
+        ]
+        dry = self.pick(apply=False)
+        self.assertEqual(len(dry), 1)
+        self.assertIn("circuit_breaker", dry[0])
+        self.assertFalse(dry[0]["applied"])
+        self.assertEqual(self.writes, [])
+        self.assertEqual(self.label_writes, [])
+        self.assertEqual(self.posted_comments, [])
+        self.assertEqual(self.registry.status(), [])
+
+        applied = self.pick(apply=True)
+        self.assertEqual(len(applied), 1)
+        self.assertIn("circuit_breaker", applied[0])
+        self.assertTrue(applied[0]["applied"])
+        self.assertEqual(self.writes, [])
+        self.assertEqual(self.registry.status(), [])
+        self.assertIn(("repos/example/app/issues/55/labels", {"labels": ["status:parked", "needs:human"]}), self.label_writes)
+        self.assertIn("repos/example/app/issues/55/labels/status%3Apick", self.deleted)
+        self.assertEqual(len(self.posted_comments), 1)
+        self.assertTrue(self.posted_comments[0][1].startswith("<!-- circuit-breaker"))
 
 class InstallationTests(unittest.TestCase):
     def test_listener_requires_tls_on_private_interface(self):

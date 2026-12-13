@@ -34,6 +34,7 @@ from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import config as shipyard_config
+import lifecycle
 import prompts
 
 REPO = os.environ.get("REPO", "")
@@ -1931,6 +1932,28 @@ def _is_pr_all_green(
     return True, "all checks green and CLEAN"
 
 
+def _paginate_issue_list(path: str) -> list[dict]:
+    pages = gh_json("api", "--paginate", "--slurp", path, check=False) or []
+    return [item for pg in pages for item in (pg if isinstance(pg, list) else [pg]) if isinstance(item, dict)]
+
+
+def check_issue_circuit_breaker(issue_num: int, *, limits: dict[str, int] | None = None) -> dict | None:
+    """Return circuit-breaker trip details if `issue_num` exceeded automation loop caps."""
+    lim = limits if limits is not None else shipyard_config.circuit_breaker_limits()
+    comments = _paginate_issue_list(f"repos/{REPO}/issues/{issue_num}/comments?per_page=100")
+    events = _paginate_issue_list(f"repos/{REPO}/issues/{issue_num}/events?per_page=100")
+    counts = lifecycle.circuit_breaker_counts(comments, events, trusted=is_trusted)
+    return lifecycle.circuit_breaker_trip(counts, lim, action="enter_pick")
+
+
+def trip_issue_circuit_breaker(issue_num: int, existing: set[str], trip: dict) -> None:
+    add_labels(issue_num, ["status:parked", "needs:human"], existing)
+    for lb in lifecycle.AUTOMATION_LABELS:
+        delete_label(issue_num, lb, existing)
+    body = lifecycle.circuit_breaker_comment(trip, context="needs-ceo")
+    gh("api", f"repos/{REPO}/issues/{issue_num}/comments", "-f", f"body={body}")
+
+
 def execute_plan(plan: dict, state: dict, *, dry_run: bool = False) -> tuple[list[str], list[str]]:
     """Validate and execute the CEO's structured action plan with hard guardrails.
     Returns (executed_lines, rejected_lines)."""
@@ -2060,6 +2083,16 @@ def execute_plan(plan: dict, state: dict, *, dry_run: bool = False) -> tuple[lis
                     return "issue carries non-workable label for status:pick"
                 if has_open_sub_issues(it):
                     return "cannot promote parent issue with open sub-issues to status:pick"
+        requeue_labels = {"status:pick", "status:ready", "status:plan", "status:triage"}
+        requeues = bool(add_s & requeue_labels) or (
+            "status:parked" in existing and "status:parked" not in after
+        )
+        if issue_num is not None and requeues and not is_pick_demotion:
+            trip = check_issue_circuit_breaker(issue_num)
+            if trip:
+                if not dry_run and "needs:human" not in existing:
+                    trip_issue_circuit_breaker(issue_num, set(existing), trip)
+                return f"circuit breaker tripped ({'; '.join(trip['reasons'])})"
         return None
 
     def record_caps_for_add(

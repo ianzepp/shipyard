@@ -30,6 +30,7 @@ from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import config as shipyard_config
+import lifecycle
 import prompts
 import done_when
 import gh_tokens
@@ -297,6 +298,29 @@ def resolve_disposition(fresh: dict, outcome: str) -> str:
     return outcome
 
 
+def _paginate(path: str) -> list[dict]:
+    pages = gh_json("api", "--paginate", "--slurp", path, check=False) or []
+    return [item for pg in pages for item in (pg if isinstance(pg, list) else [pg]) if isinstance(item, dict)]
+
+
+def check_circuit_breaker(comments: list[dict] | None = None, *, events: list[dict] | None = None) -> dict | None:
+    limits = shipyard_config.circuit_breaker_limits()
+    if comments is None:
+        comments = _paginate(f"repos/{REPO}/issues/{ISSUE}/comments?per_page=100")
+    if events is None:
+        events = _paginate(f"repos/{REPO}/issues/{ISSUE}/events?per_page=100")
+    counts = lifecycle.circuit_breaker_counts(comments, events, trusted=is_trusted)
+    return lifecycle.circuit_breaker_trip(counts, limits, action="enter_pick")
+
+
+def trip_circuit_breaker(existing: set[str], trip: dict, *, context: str = "status-reject") -> None:
+    add_labels(["status:parked", "needs:human"], existing)
+    remove_labels(lifecycle.AUTOMATION_LABELS, existing)
+    body = lifecycle.circuit_breaker_comment(trip, context=context)
+    gh("api", f"repos/{REPO}/issues/{ISSUE}/comments", "-f", f"body={body}")
+    print(f"status-reject: circuit breaker tripped on {REPO}#{ISSUE}: {'; '.join(trip['reasons'])}")
+
+
 def apply_disposition(fresh: dict, outcome: str, escalate: str, *, resolved: bool = False, prior_authority: bool = False) -> str:
     existing = {lb["name"] for lb in (fresh.get("labels") or [])}
     if not resolved:
@@ -388,6 +412,12 @@ def main() -> int:
         gh("api", f"repos/{REPO}/issues/{ISSUE}/comments", "-f", f"body={note}")
         apply_disposition(iss, "needs-human", "none", prior_authority=prior_authority)
         print(f"status-reject: #{ISSUE} repeat rejection after prior review -> needs-human")
+        return 0
+
+    events = _paginate(f"repos/{REPO}/issues/{ISSUE}/events?per_page=100")
+    trip = check_circuit_breaker(comments=comments, events=events)
+    if trip:
+        trip_circuit_breaker(existing, trip, context="status-reject")
         return 0
 
     issue_thread = ORG_TOOLS / "agent" / "issue-thread"
@@ -482,6 +512,11 @@ Be terse, factual, and grounded in exact file paths and SHAs.
                 print(f"status-reject: #{ISSUE} scrubbed {len(scrubbed)} illegal Done-when item(s) (emptied={emptied})")
 
         applied = resolve_disposition(fresh, outcome)
+        if applied in ("pick", "ready", "plan"):
+            post_trip = check_circuit_breaker(comments=comments, events=events)
+            if post_trip:
+                trip_circuit_breaker(fresh_labels, post_trip, context=f"status-reject outcome {applied}")
+                return 0
         eff_esc = effective_escalation(escalate, fresh_labels) if applied in ("pick", "ready") else None
         tier_note = f" (escalated to `{eff_esc}`)" if eff_esc else ""
         comment_parts = [

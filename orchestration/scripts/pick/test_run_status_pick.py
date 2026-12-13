@@ -57,6 +57,10 @@ class StatusPickTest(unittest.TestCase):
         self.claimed = []
         self.pick = []
         self.details = {}
+        self.comments = {}
+        self.events = {}
+        self.deleted_labels = []
+        self.posted_comments = []
         self.permissions = {'writer': 'write', 'reader': 'read', 'outsider': 'none'}
         self.writes = []
         self.patch = mock.patch.object(runner.gh_tokens, 'run_gh', side_effect=self.gh)
@@ -94,6 +98,18 @@ class StatusPickTest(unittest.TestCase):
         if method == 'POST' and suffix.endswith('/labels'):
             self.writes.append((int(suffix.split('/')[2]), data['labels']))
             return '{}'
+        if method == 'DELETE' and '/labels/' in suffix:
+            self.deleted_labels.append((int(suffix.split('/')[2]), suffix.rsplit('/labels/', 1)[1]))
+            return '{}'
+        if method == 'POST' and suffix.endswith('/comments'):
+            self.posted_comments.append((int(suffix.split('/')[2]), data['body']))
+            return '{}'
+        if method == 'GET' and suffix.startswith('/issues/') and '/comments?' in suffix:
+            number = int(suffix.split('/')[2])
+            return json.dumps([self.comments.get(number, [])])
+        if method == 'GET' and suffix.startswith('/issues/') and '/events?' in suffix:
+            number = int(suffix.split('/')[2])
+            return json.dumps([self.events.get(number, [])])
         if method == 'GET' and suffix.startswith('/issues/'):
             number = int(suffix.rsplit('/', 1)[-1])
             if number in self.details:
@@ -269,6 +285,44 @@ class StatusPickTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             runner.main()
         self.assertEqual(self.claimed_writes(), [])
+
+    def test_circuit_breaker_parks_looping_candidate_and_claims_healthy_one(self):
+        self.toml = b'[repo]\nmax_concurrent_prs = 1\nmax_pick_cycles = 2\n'
+        self.pick = [
+            issue(10, ['status:pick', 'priority:p0']),
+            issue(11, ['status:pick', 'priority:p1']),
+        ]
+        self.events[10] = [
+            {'event': 'labeled', 'label': {'name': 'status:pick'}, 'created_at': f'2026-12-01T0{i}:00:00Z'}
+            for i in range(3)
+        ]
+        self.events[11] = [
+            {'event': 'labeled', 'label': {'name': 'status:pick'}, 'created_at': '2026-12-01T00:00:00Z'},
+        ]
+        runner.main()
+        self.assertIn((10, ['status:parked', 'needs:human']), self.writes)
+        self.assertIn((11, ['agent:t2', 'status:claimed']), self.writes)
+        self.assertEqual(len(self.posted_comments), 1)
+        self.assertEqual(self.posted_comments[0][0], 10)
+        self.assertTrue(self.posted_comments[0][1].startswith('<!-- circuit-breaker'))
+        self.assertIn((10, 'status%3Apick'), self.deleted_labels)
+
+    def test_circuit_breaker_reset_comment_allows_fresh_window(self):
+        self.toml = b'[repo]\nmax_concurrent_prs = 1\nmax_pick_cycles = 2\n'
+        self.pick = [issue(12, ['status:pick', 'priority:p0'])]
+        self.comments[12] = [
+            {'body': '<!-- circuit-breaker picks:2/2 -->', 'created_at': '2026-12-01T05:00:00Z',
+             'author_association': 'NONE', 'user': {'login': 'github-actions[bot]'}},
+        ]
+        self.events[12] = [
+            {'event': 'labeled', 'label': {'name': 'status:pick'}, 'created_at': '2026-12-01T01:00:00Z'},
+            {'event': 'labeled', 'label': {'name': 'status:pick'}, 'created_at': '2026-12-01T02:00:00Z'},
+            {'event': 'labeled', 'label': {'name': 'status:pick'}, 'created_at': '2026-12-01T03:00:00Z'},
+            {'event': 'labeled', 'label': {'name': 'status:pick'}, 'created_at': '2026-12-01T06:00:00Z'},
+        ]
+        runner.main()
+        self.assertEqual(self.claimed_writes(), [(12, ['agent:t2', 'status:claimed'])])
+        self.assertEqual(self.posted_comments, [])
 
 
 if __name__ == '__main__':

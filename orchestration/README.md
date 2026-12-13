@@ -379,6 +379,10 @@ max_rounds = 3                  # fix rounds dispatched for failing required che
 max_merge_rounds = 3            # merge-conflict recovery dispatches before bouncing
 max_concurrent_prs = 4     # active managed PRs + claimed issues without a PR
 default_tier = "t2"        # agent:<tier> applied to newly claimed issues
+max_pick_cycles = 4        # circuit breaker: max status:pick entries per window before parking
+max_bounces = 3            # circuit breaker: max bounce/reject transitions per window
+max_agent_runs = 12        # circuit breaker: max agent-outcome runs per window
+max_stage_runs = 8         # circuit breaker: max triage/plan/reject reviews per window
 
 [prompts]
 # Inline text or repo-relative path (also auto-loads .github/shipyard/prompts/<stage>.md)
@@ -390,7 +394,7 @@ plan = ".github/shipyard/prompts/plan.md"
 
 Shipyard creates `shipyard/issue-<n>` branches by default. `[repo].branch_prefix` takes precedence over `SHIPYARD_BRANCH_PREFIX`; existing `agent/` branches remain recognized during migration.
 
-`[repo].required_checks`, `[repo].max_rounds`, and `[repo].max_merge_rounds` drive PR reconciliation (see [PR reconciliation](#pr-reconciliation)); values must be a non-empty list of non-empty strings and positive integers respectively, and reconciliation refuses to act while any required check is pending. Set `[repo].implement = false` (default `true`; also supported per-repo in `clock`'s `repos.toml`) to enter **drain mode**: open PRs and already-claimed items continue running to completion and merging, while `status-pick`, `clock` pick-recovery dispatches, and CEO pick promotions stop claiming new picks (`status:ready` + `status:auto` items may still queue in unclaimed `status:pick` so restoring `implement = true` resumes cleanly).
+`[repo].required_checks`, `[repo].max_rounds`, and `[repo].max_merge_rounds` drive PR reconciliation (see [PR reconciliation](#pr-reconciliation)); values must be a non-empty list of non-empty strings and positive integers respectively, and reconciliation refuses to act while any required check is pending. `[repo].max_pick_cycles` (default `4`), `[repo].max_bounces` (default `3`), `[repo].max_agent_runs` (default `12`), and `[repo].max_stage_runs` (default `8`) enforce a per-issue automation **circuit breaker** across `status-ready`, `status-pick`, `fleet pick`, `status-claimed`, `status-triage`, `status-plan`, `status-reject`, `pr-reconcile`, and `needs-ceo`: when an issue exceeds any cap, automation posts a `<!-- circuit-breaker ... -->` comment, strips automation labels, and parks the issue with `status:parked` + `needs:human` until an operator intervenes (removing `needs:human` and re-queuing starts a fresh window after the breaker comment). Set `[repo].implement = false` (default `true`; also supported per-repo in `clock`'s `repos.toml`) to enter **drain mode**: open PRs and already-claimed items continue running to completion and merging, while `status-pick`, `clock` pick-recovery dispatches, and CEO pick promotions stop claiming new picks (`status:ready` + `status:auto` items may still queue in unclaimed `status:pick` so restoring `implement = true` resumes cleanly).
 
 If an executable `.github/shipyard/check-changed` exists in the repository, `run-agent` delegates local hand-in verification to it automatically.
 
