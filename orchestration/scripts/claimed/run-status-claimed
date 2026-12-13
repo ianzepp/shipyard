@@ -136,6 +136,34 @@ def run_ended_no_change_open() -> bool:
     return any(isinstance(c, dict) and is_trusted(c) and marker in (c.get("body") or "") for c in comments)
 
 
+def _paginate(path: str) -> list[dict]:
+    pages = gh_json("api", "--paginate", "--slurp", path, check=False) or []
+    return [item for pg in pages for item in (pg if isinstance(pg, list) else [pg]) if isinstance(item, dict)]
+
+
+def check_circuit_breaker(action: str) -> dict | None:
+    limits = shipyard_config.circuit_breaker_limits()
+    comments = _paginate(f"repos/{REPO}/issues/{ISSUE}/comments?per_page=100")
+    events = _paginate(f"repos/{REPO}/issues/{ISSUE}/events?per_page=100")
+    counts = lifecycle.circuit_breaker_counts(comments, events, trusted=is_trusted)
+    return lifecycle.circuit_breaker_trip(counts, limits, action=action)
+
+
+def trip_circuit_breaker(existing: set[str], trip: dict, *, context: str = "status-claimed") -> None:
+    add = [lb for lb in ("status:parked", "needs:human") if lb not in existing]
+    if add:
+        args = ["api", f"repos/{REPO}/issues/{ISSUE}/labels"]
+        for lb in add:
+            args += ["-f", f"labels[]={lb}"]
+        gh(*args)
+    for lb in lifecycle.AUTOMATION_LABELS:
+        if lb in existing:
+            delete_label(lb)
+    body = lifecycle.circuit_breaker_comment(trip, context=context)
+    gh("api", f"repos/{REPO}/issues/{ISSUE}/comments", "-f", f"body={body}")
+    print(f"status-claimed: circuit breaker tripped on {REPO}#{ISSUE}: {'; '.join(trip['reasons'])}")
+
+
 def maybe_route_rejection(flows: dict) -> bool:
     """When round 1 finishes with `no-change-open` and no open PR, hand off directly to
     `status:reject` (if enabled and `status-reject.yml` is active on this repo) so the
@@ -153,6 +181,10 @@ def maybe_route_rejection(flows: dict) -> bool:
     fresh_labels = {lb["name"] for lb in (fresh.get("labels") or []) if isinstance(lb, dict) and lb.get("name")}
     if never_worked(fresh_labels) or bool((HOLD_LABELS - {"status:reject"}) & fresh_labels) or has_open_pr():
         return False
+    trip = check_circuit_breaker("bounce")
+    if trip:
+        trip_circuit_breaker(fresh_labels, trip, context="status-claimed rejection")
+        return True
     note = (
         f"<!-- agent-rejected run:{RUN_ID} -->\n"
         f"**Rejected by agent:** round 1 ended with `no-change-open` ([run]({RUN_URL}))."
@@ -396,6 +428,10 @@ def main() -> int:
     if never_worked(existing):
         print(f"skipping {REPO}#{ISSUE}: never-worked label present; releasing status:claimed")
         delete_label(LABEL)
+        return 0
+    trip = check_circuit_breaker("claim")
+    if trip:
+        trip_circuit_breaker(existing, trip, context="status-claimed")
         return 0
 
     try:

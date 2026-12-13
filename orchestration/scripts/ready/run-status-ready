@@ -120,6 +120,30 @@ def has_open_pr() -> bool:
     return False
 
 
+def _paginate(path: str) -> list[dict]:
+    pages = gh_json("api", "--paginate", "--slurp", path, check=True) or []
+    return [item for pg in pages for item in (pg if isinstance(pg, list) else [pg]) if isinstance(item, dict)]
+
+
+def trip_circuit_breaker(existing: set[str], trip: dict) -> None:
+    add = [lb for lb in ("status:parked", "needs:human") if lb not in existing]
+    if add:
+        args = ["api", f"repos/{REPO}/issues/{ISSUE}/labels"]
+        for lb in add:
+            args += ["-f", f"labels[]={lb}"]
+        gh(*args)
+    for lb in lifecycle.AUTOMATION_LABELS:
+        if lb in existing:
+            delete_label(lb)
+    body = lifecycle.circuit_breaker_comment(trip, context="status-ready")
+    gh("api", f"repos/{REPO}/issues/{ISSUE}/comments", "-f", f"body={body}")
+    print(f"status-ready: circuit breaker tripped on {REPO}#{ISSUE}: {'; '.join(trip['reasons'])}")
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a") as sf:
+            sf.write(f"**Status Ready #{ISSUE}:** circuit breaker tripped ({'; '.join(trip['reasons'])}) → `status:parked` + `needs:human`\n")
+
+
 def main() -> int:
     repo_info = gh_json("api", f"repos/{REPO}") or {}
     is_public = not bool(repo_info.get("private", False))
@@ -161,6 +185,15 @@ def main() -> int:
         return 0
     if has_open_pr():
         print(f"skipping {REPO}#{ISSUE}: issue already has an open PR")
+        return 0
+
+    limits = shipyard_config.circuit_breaker_limits()
+    comments = _paginate(f"repos/{REPO}/issues/{ISSUE}/comments?per_page=100")
+    events = _paginate(f"repos/{REPO}/issues/{ISSUE}/events?per_page=100")
+    counts = lifecycle.circuit_breaker_counts(comments, events, trusted=is_trusted)
+    trip = lifecycle.circuit_breaker_trip(counts, limits, action="enter_pick")
+    if trip:
+        trip_circuit_breaker(existing, trip)
         return 0
 
     added_pick = PICK not in existing

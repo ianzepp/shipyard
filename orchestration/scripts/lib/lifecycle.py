@@ -122,3 +122,121 @@ def verification_action(issue, failed, owns_close):
     if failed and issue.get('state') == 'closed' and owns_close():
         return 'reopen'
     return 'comment'
+
+
+CIRCUIT_BREAKER_MARK = '<!-- circuit-breaker'
+AUTOMATION_LABELS = (
+    'status:pick', 'status:claimed', 'status:ready', 'status:auto',
+    'status:triage', 'status:plan', 'status:plan-review', 'status:reject',
+)
+_BOUNCE_MARKS = ('<!-- bounced-to-triage -->', '<!-- agent-bounced -->', '<!-- agent-rejected')
+_AGENT_OUTCOME_MARK = '<!-- agent-outcome:'
+_STAGE_RUN_MARKS = ('<!-- triage-outcome:', '<!-- agent-plan', '<!-- reject-review')
+
+
+def circuit_breaker_counts(comments, events=None, *, trusted=None):
+    """Count automation loop iterations since the latest trusted circuit-breaker reset."""
+    bounces = 0
+    agent_runs = 0
+    stage_runs = 0
+    reset_at = ''
+    for comment in comments or ():
+        if not isinstance(comment, dict):
+            continue
+        if trusted is not None and not trusted(comment):
+            continue
+        body = (comment.get('body') or '').lstrip()
+        if body.startswith(CIRCUIT_BREAKER_MARK):
+            bounces = 0
+            agent_runs = 0
+            stage_runs = 0
+            reset_at = comment.get('created_at') or ''
+            continue
+        if body.startswith(_BOUNCE_MARKS):
+            bounces += 1
+        elif body.startswith(_AGENT_OUTCOME_MARK):
+            agent_runs += 1
+        elif body.startswith(_STAGE_RUN_MARKS):
+            stage_runs += 1
+
+    picks = 0
+    if events is not None:
+        for event in events:
+            if not isinstance(event, dict) or event.get('event') != 'labeled':
+                continue
+            label = (event.get('label') or {}).get('name')
+            if label != 'status:pick':
+                continue
+            created = event.get('created_at') or ''
+            if reset_at and (not created or created <= reset_at):
+                continue
+            picks += 1
+
+    return {
+        'picks': picks,
+        'bounces': bounces,
+        'agent_runs': agent_runs,
+        'stage_runs': stage_runs,
+        'reset_at': reset_at,
+    }
+
+
+def circuit_breaker_trip(counts, limits, *, action='enter_pick'):
+    """Return trip details if the issue exceeded any automation loop cap, else None.
+
+    Actions:
+      - 'enter_pick': promoting or routing an issue into/toward `status:pick`
+      - 'claim': claiming or running an agent on an issue already in `status:pick`
+      - 'bounce': recording a new bounce/rejection back into triage or reject
+    """
+    if action not in ('enter_pick', 'claim', 'bounce'):
+        raise ValueError(f'unknown circuit breaker action: {action!r}')
+    reasons = []
+    picks = counts.get('picks', 0)
+    bounces = counts.get('bounces', 0)
+    agent_runs = counts.get('agent_runs', 0)
+    stage_runs = counts.get('stage_runs', 0)
+
+    max_picks = limits['max_pick_cycles']
+    max_bounces = limits['max_bounces']
+    max_agent_runs = limits['max_agent_runs']
+    max_stage_runs = limits['max_stage_runs']
+
+    if (picks > max_picks) if action == 'claim' else (picks >= max_picks):
+        reasons.append(f'status:pick entries {picks}/{max_picks}')
+    if (bounces >= max_bounces) if action == 'bounce' else (bounces > max_bounces):
+        reasons.append(f'bounces/rejections {bounces}/{max_bounces}')
+    if agent_runs >= max_agent_runs:
+        reasons.append(f'agent runs {agent_runs}/{max_agent_runs}')
+    if stage_runs >= max_stage_runs:
+        reasons.append(f'stage cycles {stage_runs}/{max_stage_runs}')
+
+    if not reasons:
+        return None
+    return {
+        'action': action,
+        'reasons': reasons,
+        'counts': dict(counts),
+        'limits': dict(limits),
+    }
+
+
+def circuit_breaker_comment(trip, *, context=''):
+    """Format the canonical machine-readable circuit-breaker comment."""
+    c = trip['counts']
+    lim = trip['limits']
+    marker = (
+        f"{CIRCUIT_BREAKER_MARK} "
+        f"picks:{c['picks']}/{lim['max_pick_cycles']} "
+        f"bounces:{c['bounces']}/{lim['max_bounces']} "
+        f"agent_runs:{c['agent_runs']}/{lim['max_agent_runs']} "
+        f"stage_runs:{c['stage_runs']}/{lim['max_stage_runs']} -->"
+    )
+    summary = '; '.join(trip['reasons'])
+    extra = f' ({context})' if context else ''
+    return (
+        f"{marker}\n"
+        f"**Circuit breaker tripped:** automated retries stopped to prevent an unbounded loop ({summary}){extra}.\n\n"
+        f"**Next step:** inspect the thread, fix or split the scope, then remove `needs:human` and `status:parked` "
+        f"before re-queuing (which starts a fresh circuit-breaker window)."
+    )

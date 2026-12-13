@@ -51,6 +51,29 @@ class ConfigTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             config.required_checks(cfg={"repo": []})
 
+    def test_circuit_breaker_settings(self):
+        self.assertEqual(
+            config.circuit_breaker_limits(cfg={}),
+            {"max_pick_cycles": 4, "max_bounces": 3, "max_agent_runs": 12, "max_stage_runs": 8},
+        )
+        cfg = {"repo": {"max_pick_cycles": 5, "max_bounces": 2, "max_agent_runs": 9, "max_stage_runs": 6}}
+        self.assertEqual(
+            config.circuit_breaker_limits(cfg=cfg),
+            {"max_pick_cycles": 5, "max_bounces": 2, "max_agent_runs": 9, "max_stage_runs": 6},
+        )
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / ".github/shipyard/config.toml"
+            path.parent.mkdir(parents=True)
+            path.write_text("[repo]\nmax_pick_cycles = 3\nmax_bounces = 2\n")
+            limits = config.circuit_breaker_limits(td)
+            self.assertEqual(limits["max_pick_cycles"], 3)
+            self.assertEqual(limits["max_bounces"], 2)
+            self.assertEqual(limits["max_agent_runs"], 12)
+        for key in ("max_pick_cycles", "max_bounces", "max_agent_runs", "max_stage_runs"):
+            for bad in (0, -1, True, 1.5, "4", None):
+                with self.subTest(key=key, bad=bad), self.assertRaises(ValueError):
+                    config.circuit_breaker_limits(cfg={"repo": {key: bad}})
+
     def test_pick_slot_settings(self):
         self.assertEqual(config.max_concurrent_prs(cfg={}), 4)
         self.assertEqual(config.default_pick_tier(cfg={}), "t2")

@@ -987,6 +987,39 @@ class ScheduledCeoTests(unittest.TestCase):
         state["stuck_agent_prs"] = [{"number": 99}]
         self.assertIsNone(ceo.evaluate_fail_fast(state))
 
+    def test_ceo_refuses_unpark_or_requeue_when_circuit_breaker_tripped(self):
+        parked = _issue(707, ["status:parked"])
+        state = _base_state({707: parked})
+        plan = {
+            "label_ops": [
+                {"issue": 707, "add": ["status:plan"], "remove": ["status:parked"], "reason": "retry parked"},
+            ],
+        }
+        pick_events = [
+            {"event": "labeled", "label": {"name": "status:pick"}, "created_at": f"2026-12-01T0{i}:00:00Z"}
+            for i in range(4)
+        ]
+        added = []
+        posted = []
+        def gh_json(*args, **kwargs):
+            path = args[-1]
+            if "/comments?" in path:
+                return [[]]
+            if "/events?" in path:
+                return [pick_events]
+            return parked
+        with mock.patch.object(ceo, "REPO", "o/r"), mock.patch.object(ceo, "ISSUE", 11062), \
+             mock.patch.object(ceo, "gh_json", side_effect=gh_json), \
+             mock.patch.object(ceo, "add_labels", side_effect=lambda n, lbs, ex: added.append((n, lbs))), \
+             mock.patch.object(ceo, "delete_label"), \
+             mock.patch.object(ceo, "gh", side_effect=lambda *a, **k: (posted.append(a), "")[1]):
+            executed, rejected = ceo.execute_plan(plan, state, dry_run=False)
+        self.assertEqual(executed, [])
+        self.assertEqual(len(rejected), 1)
+        self.assertIn("circuit breaker tripped", rejected[0])
+        self.assertEqual(added, [(707, ["status:parked", "needs:human"])])
+        self.assertTrue(any(any("<!-- circuit-breaker" in x for x in c) for c in posted))
+
 
 if __name__ == "__main__":
     unittest.main()

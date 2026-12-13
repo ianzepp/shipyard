@@ -51,7 +51,7 @@ class NamespaceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"GH_TOKEN": "token", "RUNNER_TEMP": td}), \
              mock.patch.object(claimed, "MODELS_TOML", Path(td) / "absent"), \
              mock.patch.object(claimed, "AGENT_SCRIPT", SCRIPTS / "agent/run-agent"), \
-             mock.patch.object(claimed, "gh_json", side_effect=[{"private": True}, issue, issue, issue]), \
+             mock.patch.object(claimed, "gh_json", side_effect=[{"private": True}, issue, [[]], [[]], issue, issue]), \
              mock.patch.object(claimed.discovery, "is_discovery", return_value=False), \
              mock.patch.object(claimed, "has_open_pr", return_value=False), \
              mock.patch.object(claimed, "active_runs_in_repo", return_value=(set(), {}, {})), \

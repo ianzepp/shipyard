@@ -366,7 +366,7 @@ class TriageScrubIllegalDoneWhenTests(unittest.TestCase):
         # Applies agent:t2 when no explicit agent:t* label exists.
         added = []
         issue_no_tier = {"state": "open", "labels": [{"name": "status:triage"}], "sub_issues_summary": {"total": 0, "completed": 0}}
-        with mock.patch.object(self.mod, "gh_json", side_effect=[issue_no_tier, [], issue_no_tier]), \
+        with mock.patch.object(self.mod, "gh_json", side_effect=[issue_no_tier, [], [], issue_no_tier]), \
              mock.patch.object(self.mod, "add_labels", side_effect=lambda lbs, ex: (added.extend(lbs), ex.update(lbs))), \
              mock.patch.object(self.mod, "remove_labels"), \
              mock.patch.object(self.mod, "wire_blocked_by"):
@@ -377,7 +377,7 @@ class TriageScrubIllegalDoneWhenTests(unittest.TestCase):
         # Does NOT overwrite an existing explicit agent:t0 label.
         added.clear()
         issue_with_t0 = {"state": "open", "labels": [{"name": "status:triage"}, {"name": "agent:t0"}], "sub_issues_summary": {"total": 0, "completed": 0}}
-        with mock.patch.object(self.mod, "gh_json", side_effect=[issue_with_t0, [], issue_with_t0]), \
+        with mock.patch.object(self.mod, "gh_json", side_effect=[issue_with_t0, [], [], issue_with_t0]), \
              mock.patch.object(self.mod, "add_labels", side_effect=lambda lbs, ex: (added.extend(lbs), ex.update(lbs))), \
              mock.patch.object(self.mod, "remove_labels"), \
              mock.patch.object(self.mod, "wire_blocked_by"):
@@ -432,6 +432,43 @@ class TriageDiscoveryTests(unittest.TestCase):
                         self.assertIn('done_on_main: "yes"', prompt)
                         self.assertIn("evidence-backed comment", prompt)
                         self.assertIn("ready", prompt)
+
+    def test_circuit_breaker_fast_fails_before_llm(self):
+        from unittest import mock
+
+        os.environ.setdefault("REPO", "example/app")
+        os.environ.setdefault("ISSUE", "99")
+        self.enterContext(mock.patch.dict(os.environ, {"SHIPYARD_ORG_CONFIG_DIR": tempfile.gettempdir()}))
+        mod = load_module("triage_breaker_test", "run-status-triage")
+        issue = {"number": 99, "state": "open", "body": "", "labels": [{"name": "status:triage"}, {"name": "status:auto"}]}
+        stage_comments = [
+            {"author_association": "OWNER", "body": f"<!-- triage-outcome: plan run:{i} -->"}
+            for i in range(8)
+        ]
+        added = []
+        removed = []
+        comments_posted = []
+        def gh_json(*args, **kwargs):
+            path = args[-1]
+            if path == "repos/example/app":
+                return {"private": True}
+            if "/comments?" in path:
+                return [stage_comments]
+            if "/events?" in path:
+                return [[]]
+            return issue
+        with mock.patch.object(mod, "REPO", "example/app"), mock.patch.object(mod, "ISSUE", 99), \
+             mock.patch.object(mod, "EVENT_NAME", "issues"), mock.patch.object(mod, "MODELS_TOML", Path("/nonexistent-models-toml")), \
+             mock.patch.object(mod, "gh_json", side_effect=gh_json), mock.patch.object(mod, "has_open_pr", return_value=False), \
+             mock.patch.object(mod, "add_labels", side_effect=lambda lbs, ex: (added.extend(lbs), ex.update(lbs))), \
+             mock.patch.object(mod, "remove_labels", side_effect=lambda lbs, ex: removed.extend(lbs)), \
+             mock.patch.object(mod, "gh", side_effect=lambda *a, **k: (comments_posted.append(a), "")[1]), \
+             mock.patch.object(mod.subprocess, "run") as run:
+            self.assertEqual(mod.main(), 0)
+            run.assert_not_called()
+        self.assertEqual(added, ["status:parked", "needs:human"])
+        self.assertIn("status:triage", removed)
+        self.assertTrue(any(any("<!-- circuit-breaker" in x for x in c) for c in comments_posted))
 
 
 if __name__ == "__main__":

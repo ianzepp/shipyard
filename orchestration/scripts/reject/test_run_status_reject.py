@@ -619,6 +619,44 @@ class RunStatusRejectTests(unittest.TestCase):
         )):
             self.assertFalse(claimed.maybe_route_rejection({"status_reject": True}))
 
+    def test_circuit_breaker_fast_fails_before_llm(self):
+        issue = {
+            "number": 10115,
+            "state": "open",
+            "labels": [{"name": "status:reject"}],
+            "assignees": [],
+            "author_association": "OWNER",
+            "user": {"login": "owner"},
+        }
+        pick_events = [
+            {"event": "labeled", "label": {"name": "status:pick"}, "created_at": f"2026-12-01T0{i}:00:00Z"}
+            for i in range(4)
+        ]
+        added = []
+        removed = []
+        posted = []
+        def gh_json(*args, **kwargs):
+            path = args[-1]
+            if path == "repos/example/app":
+                return {"private": True}
+            if "/comments" in path:
+                return [[]]
+            if "/events?" in path:
+                return [pick_events]
+            return issue
+        with mock.patch.object(self.mod, "flow_enabled", return_value=True), \
+             mock.patch.object(self.mod, "gh_json", side_effect=gh_json), \
+             mock.patch.object(self.mod, "has_open_pr", return_value=False), \
+             mock.patch.object(self.mod, "add_labels", side_effect=lambda lbs, ex: (added.extend(lbs), ex.update(lbs))), \
+             mock.patch.object(self.mod, "remove_labels", side_effect=lambda lbs, ex: removed.extend(lbs)), \
+             mock.patch.object(self.mod, "gh", side_effect=lambda *a, **k: (posted.append(a), "")[1]), \
+             mock.patch.object(self.mod.subprocess, "run") as run:
+            self.assertEqual(self.mod.main(), 0)
+            run.assert_not_called()
+        self.assertEqual(added, ["status:parked", "needs:human"])
+        self.assertIn("status:reject", removed)
+        self.assertTrue(any(any("<!-- circuit-breaker" in x for x in c) for c in posted))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -160,11 +160,36 @@ def post_infra_failure(reason: str) -> int:
     return 2
 
 
+def _paginate(path: str) -> list[dict]:
+    pages = gh_json("api", "--paginate", "--slurp", path, check=False) or []
+    return [item for pg in pages for item in (pg if isinstance(pg, list) else [pg]) if isinstance(item, dict)]
+
+
+def check_circuit_breaker() -> dict | None:
+    limits = shipyard_config.circuit_breaker_limits()
+    comments = _paginate(f"repos/{REPO}/issues/{ISSUE}/comments?per_page=100")
+    events = _paginate(f"repos/{REPO}/issues/{ISSUE}/events?per_page=100")
+    counts = lifecycle.circuit_breaker_counts(comments, events, trusted=is_trusted)
+    return lifecycle.circuit_breaker_trip(counts, limits, action="enter_pick")
+
+
+def trip_circuit_breaker(existing: set[str], trip: dict, *, context: str = "status-plan") -> None:
+    add_labels(["status:parked", "needs:human"], existing)
+    remove_labels(lifecycle.AUTOMATION_LABELS, existing)
+    body = lifecycle.circuit_breaker_comment(trip, context=context)
+    gh("api", f"repos/{REPO}/issues/{ISSUE}/comments", "-f", f"body={body}")
+    print(f"status-plan: circuit breaker tripped on {REPO}#{ISSUE}: {'; '.join(trip['reasons'])}")
+
+
 def apply_labels() -> str:
     fresh = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
     if lifecycle.protected(fresh) or fresh.get("state", "open") != "open":
         return "held"
     existing = {lb["name"] for lb in (fresh.get("labels") or [])}
+    trip = check_circuit_breaker()
+    if trip:
+        trip_circuit_breaker(existing, trip, context="status-plan")
+        return "parked (circuit breaker)"
     if GATE_LABEL in existing and GATE_RULED_LABEL not in existing:
         add_labels(["status:parked"], existing)
         remove_labels((LABEL, "status:reject", "status:plan-review", "status:auto", "status:ready", "status:pick", "status:claimed"), existing)
@@ -237,6 +262,11 @@ def main() -> int:
 
     if has_open_pr():
         print(f"skipping {REPO}#{ISSUE}: issue has an open PR")
+        return 0
+
+    trip = check_circuit_breaker()
+    if trip:
+        trip_circuit_breaker(existing, trip, context="status-plan")
         return 0
 
     try:

@@ -66,6 +66,27 @@ def trusted(repo, item, cfg, read):
     return perm.get("permission") in {"admin", "maintain", "write"}
 
 
+def trusted_comment(repo, item, cfg, read):
+    if item.get("author_association") in {"OWNER", "MEMBER", "COLLABORATOR"}:
+        return True
+    return trusted(repo, item, cfg, read)
+
+
+def trip_circuit_breaker(api, repo, num, names, trip):
+    base = f"repos/{repo}/issues/{num}"
+    add = [lb for lb in ("status:parked", "needs:human") if lb not in names]
+    if add:
+        api(base + "/labels", data={"labels": add})
+    for lb in lifecycle.AUTOMATION_LABELS:
+        if lb in names:
+            try:
+                api(f"{base}/labels/{quote(lb, safe='')}", delete=True)
+            except RuntimeError as error:
+                if "404" not in str(error):
+                    raise
+    api(base + "/comments", data={"body": lifecycle.circuit_breaker_comment(trip, context="fleet-pick")})
+
+
 def all_items(api, path):
     return [item for page in api(path, pages=True) for item in page]
 
@@ -186,9 +207,10 @@ def tick(registry, path, apply, api=github):
                 rows, free[repo], private[repo] = snapshot(api, repo, entry, settings)
                 candidates.extend(rows)
         decisions = []
+        claimed_count = 0
         for priority, bucket in allocation.order_candidates(candidates, set()):
             for repo, num, original, *_ in bucket:
-                if len(decisions) >= settings["batch"]:
+                if claimed_count >= settings["batch"]:
                     return decisions
                 if not free[repo] or any(owner == repo and issue == num
                                          for (owner, _), issue in external.items()):
@@ -204,6 +226,17 @@ def tick(registry, path, apply, api=github):
                         or item["updated_at"] != original["updated_at"]
                         or lifecycle.names(item) != lifecycle.names(original)
                         or not private[repo] and not trusted(repo, item, cfg, api)):
+                    continue
+                limits = config.circuit_breaker_limits(cfg=cfg)
+                comments = all_items(api, f"repos/{repo}/issues/{num}/comments?per_page=100")
+                events = all_items(api, f"repos/{repo}/issues/{num}/events?per_page=100")
+                counts = lifecycle.circuit_breaker_counts(
+                    comments, events, trusted=lambda c: trusted_comment(repo, c, cfg, api))
+                trip = lifecycle.circuit_breaker_trip(counts, limits, action="claim")
+                if trip:
+                    if apply:
+                        trip_circuit_breaker(api, repo, num, lifecycle.names(item), trip)
+                    decisions.append(dict(repo=repo, issue=num, circuit_breaker=trip["reasons"], applied=apply))
                     continue
                 role = role_for(lifecycle.names(item))
                 overlay = config.load_remote_models_config(repo, cfg, api, runner=registry.source)
@@ -227,5 +260,6 @@ def tick(registry, path, apply, api=github):
                     provider, model = db.execute("SELECT provider,model FROM sessions WHERE id=?", (sid,)).fetchone()
                 decisions.append(dict(repo=repo, issue=num, role=role, provider=provider, model=model,
                                       priority=priority, applied=apply))
+                claimed_count += 1
                 free[repo] -= 1
         return decisions

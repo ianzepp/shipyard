@@ -87,6 +87,12 @@ def is_trusted(item):
     return has_write_access(login)
 
 
+def is_trusted_comment(item):
+    if item.get("author_association") in ("OWNER", "MEMBER", "COLLABORATOR"):
+        return True
+    return is_trusted(item)
+
+
 def issue_of(branch, prefixes):
     for prefix in prefixes:
         match = re.fullmatch(
@@ -181,6 +187,22 @@ def claim(issue, names, tier):
     print(f"status-pick: claimed {REPO}#{issue['number']} with {', '.join(add)}")
 
 
+def trip_circuit_breaker(number, names, trip):
+    add = [lb for lb in ("status:parked", "needs:human") if lb not in names]
+    if add:
+        api(f"repos/{REPO}/issues/{number}/labels", "POST", {"labels": add})
+    for lb in lifecycle.AUTOMATION_LABELS:
+        if lb in names:
+            try:
+                api(f"repos/{REPO}/issues/{number}/labels/{quote(lb, safe='')}", "DELETE")
+            except RuntimeError as exc:
+                if "404" not in str(exc):
+                    raise
+    body = lifecycle.circuit_breaker_comment(trip, context="status-pick")
+    api(f"repos/{REPO}/issues/{number}/comments", "POST", {"body": body})
+    print(f"status-pick: circuit breaker tripped on {REPO}#{number}: {'; '.join(trip['reasons'])}")
+
+
 def main():
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", REPO):
         raise ValueError("invalid REPO")
@@ -201,6 +223,7 @@ def main():
     skips = config.skip_labels(cfg=cfg)
     low_priority = config.low_priority_labels(cfg=cfg)
     gate, ruled = config.gate_labels(cfg=cfg)
+    breaker_limits = config.circuit_breaker_limits(cfg=cfg)
     public = not bool((api(f"repos/{REPO}") or {}).get("private", False))
 
     if public and EVENT_NAME == "workflow_dispatch" and not has_write_access(ACTOR):
@@ -230,6 +253,13 @@ def main():
         current = api(f"repos/{REPO}/issues/{number}")
         if (labels(current) != names or not eligible(current, names, public=public,
                 issues_with_pr=issues_with_pr, skips=skips, gate=gate, ruled=ruled)):
+            continue
+        comments = pages(f"repos/{REPO}/issues/{number}/comments?per_page=100")
+        events = pages(f"repos/{REPO}/issues/{number}/events?per_page=100")
+        counts = lifecycle.circuit_breaker_counts(comments, events, trusted=is_trusted_comment)
+        trip = lifecycle.circuit_breaker_trip(counts, breaker_limits, action="claim")
+        if trip:
+            trip_circuit_breaker(number, names, trip)
             continue
         claim(current, names, tier)
         free -= 1
