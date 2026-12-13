@@ -190,3 +190,8 @@ description = "Security finding"
 name = "discovery"
 color = "bfdadc"
 description = "Issue and descendants run in no-PR discovery mode and report findings via comments"
+
+[[labels]]
+name = "allow-large-diff"
+color = "fbca04"
+description = "Operator or CTO override permitting changes above the repository PR diff cap"

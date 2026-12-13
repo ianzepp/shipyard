@@ -44,6 +44,7 @@ VALID_OUTCOMES = {
     "ready", "plan", "close-completed", "close-not-planned",
     "needs-human", "needs-metal", "needs-cuda", "blocked", "triage",
 }
+VALID_CTO_GRANTS = frozenset({"allow-large-diff", "agent:t0"})
 _PERM_CACHE: dict[str, bool] = {}
 
 
@@ -191,7 +192,19 @@ def parse_unblock_verdict(opinion: str) -> str:
     return "needs-human"
 
 
-def apply_labels(verdict: str | None) -> str:
+def parse_cto_grants(opinion: str) -> list[str]:
+    """Parse optional allowlisted label grants on standalone lines outside fenced code blocks."""
+    stripped = re.sub(r"(?ms)^[ \t]*(?:```|~~~).*?^[ \t]*(?:```|~~~)[ \t]*$", "", opinion)
+    grants: list[str] = []
+    for raw in re.findall(r"(?im)^[ \t]*<!--\s*cto-grant:\s*([^>]+?)\s*-->[ \t]*$", stripped):
+        for tok in re.split(r"[\s,]+", raw.strip()):
+            lb = tok.strip().lower()
+            if lb in VALID_CTO_GRANTS and lb not in grants:
+                grants.append(lb)
+    return grants
+
+
+def apply_labels(verdict: str | None, grants: list[str] | tuple[str, ...] = ()) -> str:
     if not verdict or verdict not in VALID_OUTCOMES:
         clear_label()
         return verdict or "none"
@@ -200,6 +213,16 @@ def apply_labels(verdict: str | None) -> str:
     if verdict == "ready" and GATE_LABEL in existing and GATE_RULED_LABEL not in existing:
         print(f"WARNING: {REPO}#{ISSUE} has unruled '{GATE_LABEL}' label; routing ready -> needs-human")
         verdict = "needs-human"
+
+    valid_grants = [lb for lb in grants if lb in VALID_CTO_GRANTS]
+    if valid_grants and verdict in ("ready", "plan", "triage"):
+        if "agent:t0" in valid_grants:
+            old_tiers = tuple(sorted(lb for lb in existing if lb.startswith("agent:") and lb != "agent:t0"))
+            remove_labels(old_tiers, existing)
+            for lb in old_tiers:
+                existing.discard(lb)
+        add_labels(valid_grants, existing)
+        existing.update(valid_grants)
 
     applied = verdict
     if verdict == "ready":
@@ -487,6 +510,9 @@ This issue is labeled `needs:cto` because it has named blockers, open architectu
    - State clearly whether the issue is now **UNBLOCKED** (`status:ready` or `status:plan`), **ALREADY LANDED / CLOSE**, **NEEDS HARDWARE RECEIPT** (`needs:metal` / `needs:cuda`), **STILL BLOCKED ON `#M`** (and why), or **NEEDS HUMAN** (only if irreducible — e.g. unruled `language` syntax/semantics or paid cloud spend).
    - Give concise, actionable next-step instructions so the next agent run can execute without re-debating the decision.
    - When prescribing verification commands, specify targeted test filters (leave unfiltered crate/workspace runs to CI). Never prescribe prohibited product builds, external-toolchain/equipped-CI execution receipts, artifact uploads, cross-issue comments, or `.github/workflows/*` edits for an agent PR (implementer agents have no GitHub credentials and the GitHub App token lacks `workflows` permission).
+   - **Optional machine-readable grants (only when genuinely needed for `ready`/`plan`/`triage`):**
+     - `<!-- cto-grant: allow-large-diff -->` when the work legitimately requires exceeding the repository's default PR diff cap.
+     - `<!-- cto-grant: agent:t0 -->` when the work requires a tier-0 implementer model (independent of priority).
    - **Required machine-readable directive:** on the final line of your response, emit EXACTLY ONE tag:
      `<!-- cto-outcome: ready | plan | close-completed | close-not-planned | needs-human | needs-metal | needs-cuda | blocked | triage -->`
 
@@ -533,6 +559,7 @@ Labels: {lbls or '(none)'}
 
         opinion = out_path.read_text().strip()
         verdict = parse_unblock_verdict(opinion)
+        grants = parse_cto_grants(opinion)
         if len(opinion) > 60000:
             opinion = opinion[:59800] + f"\n\n[...truncated]\n<!-- cto-outcome: {verdict} -->"
         body = (
@@ -541,7 +568,7 @@ Labels: {lbls or '(none)'}
             f"{opinion}\n"
         )
         gh("api", f"repos/{REPO}/issues/{ISSUE}/comments", "-f", f"body={body}")
-        applied = apply_labels(verdict)
+        applied = apply_labels(verdict, grants) if grants else apply_labels(verdict)
         summary = os.environ.get("GITHUB_STEP_SUMMARY")
         if summary:
             with open(summary, "a") as sf:

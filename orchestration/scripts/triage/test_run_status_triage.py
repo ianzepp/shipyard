@@ -283,7 +283,10 @@ class TriageScrubIllegalDoneWhenTests(unittest.TestCase):
             "corpus/reference/operator-group/modulus-u64/u64-host-jit-miscompile.fab",
             "corpus/reference/operator-group/modulus-u64/wrapping-xor-then-multiply.fab",
             "corpus/behavior/borrow-alias/case/main.fab",
+            "corpus/behavior/ad-activation/air-sigmoid/main.fab",
+            "corpus/behavior/glyph-binary/extrema-mixed-literals/case.toml",
             "corpus/product/demo/main.fab",
+            "corpus/product/demo/faber.toml",
         }
         text = (
             "### Cases\n"
@@ -291,6 +294,8 @@ class TriageScrubIllegalDoneWhenTests(unittest.TestCase):
             "- `reference/operator-group/modulus-u64/wrapping-xor-then-multiply.fab`\n"
             "- `corpus/reference/operator-group/modulus-u64/u64-host-jit-miscompile.fab` (dup)\n"
             "- `behavior/borrow-alias/case/main.fab`\n"
+            "- `behavior/ad-activation/air-sigmoid` (`fail`)\n"
+            "- `behavior/glyph-binary/extrema-mixed-literals` (`fail`)\n"
             "- `product/demo/main.fab`\n"
             "- `crates/foo/reference/not-a-corpus-case.fab`\n"
             "- `reference/does-not-exist/x.fab`\n"
@@ -302,9 +307,99 @@ class TriageScrubIllegalDoneWhenTests(unittest.TestCase):
                 "corpus/reference/operator-group/modulus-u64/u64-host-jit-miscompile.fab",
                 "corpus/reference/operator-group/modulus-u64/wrapping-xor-then-multiply.fab",
                 "corpus/behavior/borrow-alias/case/main.fab",
+                "corpus/behavior/ad-activation/air-sigmoid/main.fab",
+                "corpus/behavior/glyph-binary/extrema-mixed-literals",
                 "corpus/product/demo/main.fab",
             ],
         )
+
+    def test_triage_corpus_target_detection_binary_resolution_and_suite_cmd(self):
+        loader = importlib.machinery.SourceFileLoader("triage_post_target_mod", str(HERE / "triage-post"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        tp = importlib.util.module_from_spec(spec)
+        loader.exec_module(tp)
+
+        # Target detection from regression-cases marker, title, and default
+        self.assertEqual(
+            tp.detect_corpus_target('<!-- regression-cases {"target":"c","device":"cpu","cases":[]} -->', "Title"),
+            ("c", "cpu"),
+        )
+        self.assertEqual(
+            tp.detect_corpus_target("Some body", "Corpus target c: observed E1765 refusals"),
+            ("c", "cpu"),
+        )
+        self.assertEqual(tp.detect_corpus_target("Ordinary bug", "Fix parser"), ("clif-jit", "cpu"))
+
+        # Binary resolution prefers sibling full binary for non-clif-jit targets (including symlinks), or skips cleanly
+        lean = "/Volumes/Lanes/vivi/cache/faber-builds/lean/current/faber"
+        full = "/Volumes/Lanes/vivi/cache/faber-builds/full/current/faber"
+        sym = "/Users/dev/.faber/bin/faber"
+        from unittest import mock
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("FABER_FULL_BIN", None)
+            self.assertEqual(tp.resolve_faber_bin("clif-jit", lean, isfile=lambda p: p == lean), (lean, ""))
+            self.assertEqual(tp.resolve_faber_bin("c", lean, isfile=lambda p: p in (lean, full)), (full, ""))
+            self.assertEqual(
+                tp.resolve_faber_bin("c", sym, isfile=lambda p: p in (sym, full), realpath=lambda p: lean if p == sym else p),
+                (full, ""),
+            )
+            bin_path, reason = tp.resolve_faber_bin("c", sym, isfile=lambda p: p == sym, realpath=lambda p: lean if p == sym else p)
+            self.assertEqual(bin_path, "")
+            self.assertIn("requires full faber binary", reason)
+
+        # Suite-aware --case command building (including nested src/main.fab package roots)
+        files = {
+            "corpus/reference/corpus.toml",
+            "corpus/behavior/corpus.toml",
+            "corpus/behavior/import-declaration/mixed-library-aliases/faber.toml",
+            "corpus/product/corpus.toml",
+            "corpus/product/demo/faber.toml",
+        }
+        self.assertEqual(
+            tp.build_corpus_cmd(full, "corpus/reference/keyword/a.fab", target="c", isfile=lambda p: p in files),
+            [full, "corpus", "corpus/reference", "--target", "c", "--device", "cpu", "--case", "keyword/a.fab"],
+        )
+        self.assertEqual(
+            tp.build_corpus_cmd(lean, "corpus/behavior/ad-activation/air-sigmoid/main.fab", target="clif-jit", isfile=lambda p: p in files),
+            [lean, "corpus", "corpus/behavior", "--target", "clif-jit", "--device", "cpu", "--case", "ad-activation/air-sigmoid/main.fab"],
+        )
+        self.assertEqual(
+            tp.build_corpus_cmd(lean, "corpus/behavior/import-declaration/mixed-library-aliases/src/main.fab", target="clif-jit", isfile=lambda p: p in files),
+            [lean, "corpus", "corpus/behavior", "--target", "clif-jit", "--device", "cpu", "--case", "import-declaration/mixed-library-aliases"],
+        )
+        self.assertEqual(
+            tp.build_corpus_cmd(lean, "corpus/product/demo/main.fab", target="clif-jit", isfile=lambda p: p in files),
+            [lean, "corpus", "corpus/product", "--target", "clif-jit", "--device", "cpu", "--case", "demo"],
+        )
+
+    def test_triage_post_rejects_empty_tree_check_or_cross_check(self):
+        base = {
+            "asks": "Fix bug.",
+            "cto_close": "none",
+            "failed_pr_route": "none",
+            "done_on_main": "no",
+            "done_evidence": "",
+            "premise_valid": True,
+            "premise_note": "",
+            "language_change": False,
+            "ask_clear": True,
+            "how_clear": True,
+            "one_job": True,
+            "size": "s",
+            "prerequisites": [],
+            "operator_question": "",
+            "tree_check": "",
+            "cross_check": "none found",
+            "scope_note": "",
+            "refs": "",
+            "priority": "p2",
+            "p0": False,
+            "p0_reason": "",
+        }
+        proc_empty, _, _ = self._run_record({"structured_output": base})
+        self.assertNotEqual(proc_empty.returncode, 0)
+        proc_ws, _, _ = self._run_record({"structured_output": dict(base, tree_check="   ")})
+        self.assertNotEqual(proc_ws.returncode, 0)
 
     def test_open_followup_pr_guard_defers_triage_and_preserves_label(self):
         from unittest import mock
@@ -383,6 +478,100 @@ class TriageScrubIllegalDoneWhenTests(unittest.TestCase):
              mock.patch.object(self.mod, "wire_blocked_by"):
             self.mod.apply_verdict("ready", [], False, priority="p2", agent_tier="t2")
         self.assertNotIn("agent:t2", added)
+
+    def test_priority_downgrades_bot_label_but_preserves_human_priority(self):
+        from unittest import mock
+
+        # 1) Bot-applied priority:p1 + status:auto downgraded to p2 removes priority:p1 and status:auto
+        bot_issue = {
+            "state": "open",
+            "labels": [{"name": "status:triage"}, {"name": "priority:p1"}, {"name": "status:auto"}],
+            "sub_issues_summary": {"total": 0, "completed": 0},
+        }
+        bot_events = [
+            {"event": "labeled", "label": {"name": "priority:p1"}, "actor": {"login": "shipyard-agents[bot]", "type": "Bot"}},
+            {"event": "labeled", "label": {"name": "status:auto"}, "actor": {"login": "shipyard-agents[bot]", "type": "Bot"}},
+        ]
+        bot_issue_after = {
+            "state": "open",
+            "labels": [{"name": "status:triage"}, {"name": "priority:p2"}, {"name": "agent:t2"}],
+            "sub_issues_summary": {"total": 0, "completed": 0},
+        }
+        added, removed = [], []
+        with mock.patch.object(self.mod, "gh_json", side_effect=[bot_issue, [], [bot_events], bot_issue_after]), \
+             mock.patch.object(self.mod, "add_labels", side_effect=lambda lbs, ex: (added.extend(lbs), ex.update(lbs))), \
+             mock.patch.object(self.mod, "remove_labels", side_effect=lambda lbs, ex: removed.extend(lbs)), \
+             mock.patch.object(self.mod, "wire_blocked_by"):
+            self.mod.apply_verdict("ready", [], False, priority="p2", agent_tier="t2")
+        self.assertIn("priority:p2", added)
+        self.assertNotIn("status:auto", added)
+        self.assertIn("priority:p1", removed)
+        self.assertIn("status:auto", removed)
+
+        # 2) Human-applied priority:p1 is preserved even when triage suggests p3
+        human_issue = {
+            "state": "open",
+            "labels": [{"name": "status:triage"}, {"name": "priority:p1"}],
+            "sub_issues_summary": {"total": 0, "completed": 0},
+        }
+        human_events = [
+            {"event": "labeled", "label": {"name": "priority:p1"}, "actor": {"login": "ianzepp", "type": "User"}},
+        ]
+        added.clear()
+        removed.clear()
+        with mock.patch.object(self.mod, "gh_json", side_effect=[human_issue, [], [human_events], human_issue]), \
+             mock.patch.object(self.mod, "add_labels", side_effect=lambda lbs, ex: (added.extend(lbs), ex.update(lbs))), \
+             mock.patch.object(self.mod, "remove_labels", side_effect=lambda lbs, ex: removed.extend(lbs)), \
+             mock.patch.object(self.mod, "trigger_label"), \
+             mock.patch.object(self.mod, "wire_blocked_by"):
+            self.mod.apply_verdict("ready", [], False, priority="p3", agent_tier="t2")
+        self.assertNotIn("priority:p3", added)
+        self.assertNotIn("priority:p1", removed)
+        self.assertIn("status:auto", added)
+
+        # 3) Human-applied priority:p3 is NOT overwritten by default p2
+        human_p3 = {
+            "state": "open",
+            "labels": [{"name": "status:triage"}, {"name": "priority:p3"}],
+            "sub_issues_summary": {"total": 0, "completed": 0},
+        }
+        human_p3_events = [
+            {"event": "labeled", "label": {"name": "priority:p3"}, "actor": {"login": "ianzepp", "type": "User"}},
+        ]
+        added.clear()
+        removed.clear()
+        with mock.patch.object(self.mod, "gh_json", side_effect=[human_p3, [], [human_p3_events], human_p3]), \
+             mock.patch.object(self.mod, "add_labels", side_effect=lambda lbs, ex: (added.extend(lbs), ex.update(lbs))), \
+             mock.patch.object(self.mod, "remove_labels", side_effect=lambda lbs, ex: removed.extend(lbs)), \
+             mock.patch.object(self.mod, "wire_blocked_by"):
+            self.mod.apply_verdict("ready", [], False, priority="p2", agent_tier="t2")
+        self.assertNotIn("priority:p2", added)
+        self.assertNotIn("priority:p3", removed)
+
+        # 4) Existing priority:p3 + bot-applied status:auto strips status:auto when triage confirms p3
+        bounced_p3 = {
+            "state": "open",
+            "labels": [{"name": "status:triage"}, {"name": "priority:p3"}, {"name": "status:auto"}],
+            "sub_issues_summary": {"total": 0, "completed": 0},
+        }
+        bounced_p3_after = {
+            "state": "open",
+            "labels": [{"name": "status:triage"}, {"name": "priority:p3"}, {"name": "agent:t2"}],
+            "sub_issues_summary": {"total": 0, "completed": 0},
+        }
+        bounced_events = [
+            {"event": "labeled", "label": {"name": "priority:p3"}, "actor": {"login": "shipyard-agents[bot]", "type": "Bot"}},
+            {"event": "labeled", "label": {"name": "status:auto"}, "actor": {"login": "shipyard-agents[bot]", "type": "Bot"}},
+        ]
+        added.clear()
+        removed.clear()
+        with mock.patch.object(self.mod, "gh_json", side_effect=[bounced_p3, [], [bounced_events], bounced_p3_after]), \
+             mock.patch.object(self.mod, "add_labels", side_effect=lambda lbs, ex: (added.extend(lbs), ex.update(lbs))), \
+             mock.patch.object(self.mod, "remove_labels", side_effect=lambda lbs, ex: removed.extend(lbs)), \
+             mock.patch.object(self.mod, "wire_blocked_by"):
+            self.mod.apply_verdict("ready", [], False, priority="p3", agent_tier="t2")
+        self.assertIn("status:auto", removed)
+        self.assertNotIn("status:auto", added)
 
 
 class TriageDiscoveryTests(unittest.TestCase):

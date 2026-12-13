@@ -34,16 +34,115 @@ VERDICTS = ("ready", "plan", "judge", "cto", "close-completed", "close-not-plann
 # The Build faber lane's lean binary on this studio (built from main every 30 min, alternating studios;
 # a periodic run never compiles faber). The per-commit debug build this used to take retired 11-24.
 FABER = os.environ.get("FABER_BIN") or ""
+ALLOWED_CORPUS_TARGETS = frozenset({"clif-jit", "c", "go", "python", "rust", "swift", "ts", "wasm", "canonical", "sexp", "mir"})
+REG_CASES_RE = re.compile(r"<!--\s*regression-cases\s+(\{.*?\})\s*-->", re.S)
+CORPUS_TARGET_HINT_RE = re.compile(
+    r"(?:\bCorpus\s+target\s+`?|(?:--target|-t)(?:\s+|=)`?|\bedge-)(clif-jit|rust|go|ts|python|swift|c|wasm|canonical|sexp|mir)\b",
+    re.I,
+)
 CASE_RE = re.compile(
     r"(?:(?<![\w/.-])|/(?:blob|tree)/[\w.-]+/)((?:corpus/|(?:reference|behavior|product)/)[\w./@+-]+?\.fab)\b"
+)
+CASE_DIR_RE = re.compile(
+    r"(?:(?<![\w/.-])|/(?:blob|tree)/[\w.-]+/)((?:corpus/)?(?:behavior|product)/[\w./@+-]+)"
 )
 
 
 def extract_cited_cases(text, isfile=os.path.isfile):
-    """Extract repo-relative corpus/*.fab paths from issue text, resolving short suite-relative
-    forms (`reference/...`, `behavior/...`, `product/...`) under `corpus/`."""
-    norm = [c if c.startswith("corpus/") else f"corpus/{c}" for c in CASE_RE.findall(text or "")]
-    return [c for c in dict.fromkeys(norm) if isfile(c)]
+    """Extract repo-relative corpus case paths from issue text, resolving both `.fab` files and
+    directory-style `behavior/<group>/<case>` / `product/<pkg>` IDs under `corpus/`."""
+    src = text or ""
+    matches = []
+    for m in CASE_RE.finditer(src):
+        raw = m.group(1)
+        norm = raw if raw.startswith("corpus/") else f"corpus/{raw}"
+        if isfile(norm):
+            matches.append((m.start(), norm))
+    for m in CASE_DIR_RE.finditer(src):
+        raw = m.group(1).rstrip(".,:;)`'\"/")
+        if not raw or raw.endswith(".fab"):
+            continue
+        norm = raw if raw.startswith("corpus/") else f"corpus/{raw}"
+        if isfile(f"{norm}/main.fab"):
+            matches.append((m.start(), f"{norm}/main.fab"))
+        elif isfile(f"{norm}/case.toml") or isfile(f"{norm}/faber.toml"):
+            matches.append((m.start(), norm))
+    matches.sort(key=lambda item: item[0])
+    return list(dict.fromkeys(path for _, path in matches))
+
+
+def detect_corpus_target(text, title=""):
+    """Detect `(target, device)` for cited corpus smoke tests from structured markers or text."""
+    for src in (text or "", title or ""):
+        m = REG_CASES_RE.search(src)
+        if m:
+            try:
+                meta = json.loads(m.group(1))
+            except ValueError:
+                meta = None
+            if isinstance(meta, dict):
+                t = str(meta.get("target") or "").strip().lower()
+                d = str(meta.get("device") or "cpu").strip().lower() or "cpu"
+                if t in ALLOWED_CORPUS_TARGETS:
+                    return t, d
+    for src in (title or "", text or ""):
+        hits = list(dict.fromkeys(h.lower() for h in CORPUS_TARGET_HINT_RE.findall(src)))
+        if len(hits) == 1:
+            return hits[0], "cpu"
+    return "clif-jit", "cpu"
+
+
+def resolve_faber_bin(target, faber_bin=None, isfile=os.path.isfile, realpath=os.path.realpath):
+    """Resolve the right faber binary for `target`, or return a skip reason instead of running the wrong target."""
+    bin_path = FABER if faber_bin is None else (faber_bin or "")
+    if target == "clif-jit":
+        return (bin_path, "") if bin_path else ("", "no faber binary configured")
+    full_env = (os.environ.get("FABER_FULL_BIN") or "").strip()
+    if full_env and isfile(full_env):
+        return full_env, ""
+    resolved = realpath(bin_path) if bin_path else ""
+    lean_source = bin_path if "/faber-builds/lean/" in bin_path else (resolved if "/faber-builds/lean/" in resolved else "")
+    if lean_source:
+        full_cand = lean_source.replace("/faber-builds/lean/", "/faber-builds/full/", 1)
+        if isfile(full_cand):
+            return full_cand, ""
+        return "", f"target '{target}' requires full faber binary (only lean binary available)"
+    if bin_path:
+        return bin_path, ""
+    return "", f"no faber binary configured for target '{target}'"
+
+
+def build_corpus_cmd(faber_bin, case_path, target="clif-jit", device="cpu", isfile=os.path.isfile):
+    """Build a `faber corpus` command, running suite-scoped cases via `--case` when a parent `corpus.toml` exists."""
+    d = os.path.dirname(case_path) if case_path.endswith(".fab") else case_path
+    suite_root = ""
+    while d and d not in (".", "/"):
+        if isfile(os.path.join(d, "corpus.toml")):
+            suite_root = d
+            break
+        parent = os.path.dirname(d)
+        if parent == d:
+            break
+        d = parent
+    if suite_root:
+        # Walk up to suite_root (exclusive) and choose the outermost package/manifest dir
+        # (`case.toml` / `faber.toml`) matching `faber corpus` discovery semantics.
+        start_dir = os.path.dirname(case_path) if case_path.endswith(".fab") else case_path
+        outermost_pkg = ""
+        cur = start_dir
+        while cur and cur != suite_root and cur not in (".", "/"):
+            if isfile(os.path.join(cur, "case.toml")) or isfile(os.path.join(cur, "faber.toml")):
+                outermost_pkg = cur
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+        if outermost_pkg:
+            case_id = os.path.relpath(outermost_pkg, suite_root).replace("\\", "/")
+        else:
+            case_id = os.path.relpath(case_path, suite_root).replace("\\", "/")
+        return [faber_bin, "corpus", suite_root, "--target", target, "--device", device, "--case", case_id]
+    return [faber_bin, "corpus", case_path, "--target", target, "--device", device]
 CASES_MAX, CASES_BUDGET_S, CASE_TIMEOUT_S = 12, 600, 180  # under the job's 45 min; above faber's own 120 s case timeout
 NON_ANSWERS = {"", "none", "n/a", "na", "no", "-", "none.", "no question"}
 TOP = r"(?:crates|corpus|corpus-suites|lib|scripta|runtime|grammar|locale|docs|performance|skills|packaging|\.github)"
@@ -183,10 +282,13 @@ def material(d):
         fp_lines.append("(no closed unmerged agent PRs found)")
     with open(f"{d}/failed-prs.md", "w") as f:
         f.write("\n".join(fp_lines) + "\n")
+    corpus_target, corpus_device = detect_corpus_target(text, me.get("title") or "")
     with open(f"{d}/meta.json", "w") as f:
         json.dump({
             "has_failed_pr": has_unadjudicated_failed_pr,
             "failed_after_judge_or_cto": failed_after_judge_or_cto,
+            "corpus_target": corpus_target,
+            "corpus_device": corpus_device,
         }, f)
     # In the order the issue cites them (the body first), not alphabetically, when there are many.
     cited = extract_cited_cases(text)
@@ -210,35 +312,29 @@ def material(d):
                 git("show", "--stat", "--date=short", "--format=%h %ad %s", s)[:3000], ""]
     with open(f"{d}/history.md", "w") as f:
         f.write("\n".join(out))
-    # The corpus cases the issue cites, run now with the studio's faber (clif-jit, cpu; never the
-    # interpreter; the default target is clif-jit, and naming it asks for a suite recipe):
-    # "is it already done?" is answered from results, not guessed. Bounded in count and time; each
-    # case in its own process group (faber spawns a child), killed whole on a timeout. A case inside
-    # a suite (a case.toml or corpus.toml above it) needs the suite's context and is not run alone.
-    def in_suite(c):
-        d_ = os.path.dirname(c)
-        while d_ and d_ != "corpus":
-            if os.path.exists(os.path.join(d_, "case.toml")) or os.path.exists(os.path.join(d_, "corpus.toml")):
-                return True
-            d_ = os.path.dirname(d_)
-        return False
-    # `cited` was already extracted and normalized above via extract_cited_cases(text).
+    # The corpus cases the issue cites, run on the detected target via the suite's corpus.toml
+    # (`--case`) when inside a suite so suite context/recipes are preserved. Never run the wrong
+    # target when the required binary or GPU device is unavailable.
+    faber_bin, skip_reason = resolve_faber_bin(corpus_target)
+    if corpus_device != "cpu":
+        skip_reason = f"requires --device {corpus_device} (triage runs cpu only)"
     try:  # the build's own record of the commit it built
-        rev = json.load(open(os.path.join(os.path.dirname(os.path.realpath(FABER)), "meta.json"))).get("sha", "")
+        rev = json.load(open(os.path.join(os.path.dirname(os.path.realpath(faber_bin)), "meta.json"))).get("sha", "") if faber_bin else ""
     except (OSError, ValueError):
         rev = ""
     behind = git("rev-list", "--count", f"{rev}..HEAD") if rev and git("cat-file", "-t", rev) == "commit" else "?"
-    rows = [f"# The cited corpus cases, run now (faber built from main {rev[:10] or '?'}, {behind} commits behind this checkout; clif-jit, cpu: CPU results say nothing about device execution)", ""]
+    rows = [f"# The cited corpus cases, run now (faber built from main {rev[:10] or '?'}, {behind} commits behind this checkout; {corpus_target}, {corpus_device}: CPU results say nothing about device execution)", ""]
     t0 = time.time()
     for c in cited[:CASES_MAX]:
-        if in_suite(c):
-            rows.append(f"- `{c}`: not run (inside a suite; needs the suite's context)")
+        if skip_reason:
+            rows.append(f"- `{c}`: not run ({skip_reason})")
             continue
         if time.time() - t0 > CASES_BUDGET_S:
             rows.append(f"- `{c}`: not run (time budget spent)")
             continue
         try:
-            pr = subprocess.Popen([FABER, "corpus", c], stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+            cmd = build_corpus_cmd(faber_bin, c, target=corpus_target, device=corpus_device)
+            pr = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
             try:
                 out, err = pr.communicate(timeout=CASE_TIMEOUT_S)
             except subprocess.TimeoutExpired:
@@ -249,11 +345,15 @@ def material(d):
             out = out.decode("utf-8", "replace")
             res = next((json.loads(l) for l in out.splitlines() if l.startswith("{") and '"type":"case"' in l), None)
             if res and res.get("status"):
-                rows.append(f"- `{c}`: **{res['status']}**" + (f" ({str(res.get('reason'))[:300]})" if res.get("reason") else ""))
+                status = res["status"]
+                if status == "refused" and res.get("refusal") == "designed":
+                    rows.append(f"- `{c}`: **pass** (designed refusal)")
+                else:
+                    rows.append(f"- `{c}`: **{status}**" + (f" ({str(res.get('reason'))[:300]})" if res.get("reason") else ""))
             else:
                 rows.append(f"- `{c}`: no result ({(err.decode('utf-8', 'replace') or out).strip()[-200:]})")
         except OSError as e:  # no faber on this host: the cases are unknown, not failed
-            rows.append(f"- `{c}`: could not be run ({e.strerror}: {FABER})")
+            rows.append(f"- `{c}`: could not be run ({e.strerror}: {faber_bin})")
         except Exception as e:  # one odd case never fails the whole triage
             rows.append(f"- `{c}`: could not be read ({e.__class__.__name__})")
     if len(cited) > CASES_MAX:
@@ -324,6 +424,8 @@ def record(path):
         validate_schema(a, schema)
     except ValueError as exc:
         sys.exit(f"the triage gave no valid answer ({exc})")
+    if not a["tree_check"].strip() or not a["cross_check"].strip():
+        sys.exit("the triage gave no valid answer (tree_check and cross_check must be non-empty)")
     illegal_raw = a["illegal_done_when"]
     agent_tier = a["agent_tier"]
     keys = ("asks", "done_evidence", "premise_note", "operator_question", "tree_check", "cross_check")
@@ -380,7 +482,9 @@ def record(path):
         lines += [f"**For the operator:** {a['operator_question'].strip() or 'what should this issue deliver? (the ask is not clear enough to work)'}", ""]
     if cases:  # what the job ran, so a reader sees the evidence the answers rest on
         passed = sum(1 for l in cases if "**pass**" in l)
-        lines += [f"**Cited cases run** (studio faber, clif-jit, cpu): {passed} of {len(cases)} pass" +
+        c_target = meta.get("corpus_target") or "clif-jit"
+        c_device = meta.get("corpus_device") or "cpu"
+        lines += [f"**Cited cases run** (studio faber, {c_target}, {c_device}): {passed} of {len(cases)} pass" +
                   (":" if passed < len(cases) else ".")] + [l.rstrip() for l in unproven][:15] + [""]
     lines += [f"**Live tree:** {a['tree_check'].strip()}", "", f"**Cross-check:** {a['cross_check'].strip()}"]
     if (a.get("scope_note") or "").strip():

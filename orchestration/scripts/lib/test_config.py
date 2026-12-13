@@ -74,6 +74,22 @@ class ConfigTest(unittest.TestCase):
                 with self.subTest(key=key, bad=bad), self.assertRaises(ValueError):
                     config.circuit_breaker_limits(cfg={"repo": {key: bad}})
 
+    def test_agent_diff_limits(self):
+        self.assertEqual(
+            config.agent_diff_limits(cfg={}),
+            {"max_changed_files": 100, "max_diff_lines": 5000},
+        )
+        self.assertEqual(
+            config.agent_diff_limits(cfg={"agent": {"max_changed_files": 0, "max_diff_lines": 2500}}),
+            {"max_changed_files": 0, "max_diff_lines": 2500},
+        )
+        for key in ("max_changed_files", "max_diff_lines"):
+            for bad in (-1, True, 1.5, "100", None):
+                with self.subTest(key=key, bad=bad), self.assertRaises(ValueError):
+                    config.agent_diff_limits(cfg={"agent": {key: bad}})
+        with self.assertRaises(ValueError):
+            config.agent_diff_limits(cfg={"agent": []})
+
     def test_pick_slot_settings(self):
         self.assertEqual(config.max_concurrent_prs(cfg={}), 4)
         self.assertEqual(config.default_pick_tier(cfg={}), "t2")

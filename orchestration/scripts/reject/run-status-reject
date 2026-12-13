@@ -6,7 +6,7 @@ agent ends a round with `no-change-open` because it believes it cannot satisfy t
 
 Reads the full issue thread and checked-out `main` repository via `pi-json --role cto`, evaluates
 whether the agent's rejection is valid, scrubs any unexecutable agent-lane `Done when` items,
-optionally escalates the implementer tier (`agent:t1` / `agent:t0`), and applies the binding
+optionally escalates the implementer tier up to `agent:t1`, and applies the binding
 disposition (`close-completed`, `close-not-planned`, `pick`, `ready`, `plan`, `blocked`, or
 `needs-human`).
 
@@ -264,9 +264,11 @@ def post_infra_failure(reason: str) -> int:
 def effective_escalation(escalate: str, existing: set[str]) -> str | None:
     if escalate not in ("t1", "t0"):
         return None
-    if escalate == "t1" and "agent:t0" in existing:
+    # Auto-escalation from status:reject is capped at t1 (independent of priority);
+    # agent:t0 is reserved for explicit operator or needs:cto grants.
+    if "agent:t0" in existing or "agent:t1" in existing:
         return None
-    return f"agent:{escalate}"
+    return "agent:t1"
 
 
 def apply_escalation(escalate: str, existing: set[str]) -> str | None:
@@ -444,7 +446,7 @@ You have read-only tools (`read`, `grep`, `find`, `ls`) in `{REPO}` at `main` (`
 3. Choose the binding `outcome`:
    - `close-completed`: all legal code/test requirements are already landed on `main` after scrubbing unexecutable receipt/build/workflow items (cite concrete landing SHAs in `summary` — do NOT loop implementers for receipts or workflow pushes they cannot deliver).
    - `close-not-planned`: premise is invalid, superseded, or impossible as written (cite SHAs/evidence).
-   - `pick`: valid remaining in-lane work is clear and ready for immediate retry (e.g. after scrubbing illegal `Done when` items or escalating tier when a lower tier punted). Set `escalate_tier` to `"t1"` or `"t0"` if the prior agent gave up prematurely on solvable work.
+   - `pick`: valid remaining in-lane work is clear and ready for immediate retry (e.g. after scrubbing illegal `Done when` items or escalating tier when a lower tier punted). Set `escalate_tier` to `"t1"` if a lower tier gave up prematurely on solvable work (`agent:t0` requires operator or `needs:cto` sign-off).
    - `ready`: valid remaining work ready for backlog (without immediate pick).
    - `plan`: the spec itself has an unresolved technical design ambiguity or needs legal `Done when` criteria authored.
    - `blocked`: genuinely blocked on an external/dependency prerequisite.

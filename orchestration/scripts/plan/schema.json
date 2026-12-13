@@ -1,0 +1,45 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["plan", "blocking_questions", "residual_questions"],
+  "properties": {
+    "plan": {
+      "type": "string",
+      "minLength": 40,
+      "description": "Concise Markdown specification delta placed inside <!-- plan --> (Corrections, Clarifications & Boundaries, Done when). Omit empty sections. Do not include an Open Questions section in this field; put questions in blocking_questions or residual_questions instead."
+    },
+    "blocking_questions": {
+      "type": "array",
+      "maxItems": 6,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["question", "route"],
+        "properties": {
+          "question": {
+            "type": "string",
+            "minLength": 5,
+            "maxLength": 600,
+            "description": "A question that genuinely blocks safe implementation (e.g., missing language/design ruling, unsettled product/scope fork like implementing a feature vs. mass-annotating tests, or unresolved architectural contradiction)."
+          },
+          "route": {
+            "type": "string",
+            "enum": ["operator", "language", "cto"],
+            "description": "Who must answer: 'language' for an unruled language/design gate ruling, 'cto' for a technical/architectural ambiguity resolvable from the codebase, 'operator' for a genuine human product/policy choice."
+          }
+        }
+      },
+      "description": "Questions that BLOCK implementation from starting safely. Leave empty [] unless the core work genuinely cannot proceed without an answer."
+    },
+    "residual_questions": {
+      "type": "array",
+      "maxItems": 6,
+      "items": {
+        "type": "string",
+        "minLength": 5,
+        "maxLength": 600
+      },
+      "description": "Non-blocking residual or follow-up questions that do NOT block implementing the core ask (handled as notes or follow-ups, just like non-blocking PR review feedback). Leave empty [] when none."
+    }
+  }
+}

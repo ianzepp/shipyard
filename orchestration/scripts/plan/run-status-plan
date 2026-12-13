@@ -165,12 +165,22 @@ def _paginate(path: str) -> list[dict]:
     return [item for pg in pages for item in (pg if isinstance(pg, list) else [pg]) if isinstance(item, dict)]
 
 
-def check_circuit_breaker() -> dict | None:
+def check_circuit_breaker(comments: list[dict] | None = None, *, events: list[dict] | None = None) -> dict | None:
     limits = shipyard_config.circuit_breaker_limits()
-    comments = _paginate(f"repos/{REPO}/issues/{ISSUE}/comments?per_page=100")
-    events = _paginate(f"repos/{REPO}/issues/{ISSUE}/events?per_page=100")
+    if comments is None:
+        comments = _paginate(f"repos/{REPO}/issues/{ISSUE}/comments?per_page=100")
+    if events is None:
+        events = _paginate(f"repos/{REPO}/issues/{ISSUE}/events?per_page=100")
     counts = lifecycle.circuit_breaker_counts(comments, events, trusted=is_trusted)
     return lifecycle.circuit_breaker_trip(counts, limits, action="enter_pick")
+
+
+def has_prior_cto(trusted_comments: list[dict]) -> bool:
+    return any(
+        (c.get("body") or "").strip().startswith(("<!-- cto-opinion -->", "_CTO:"))
+        or "<!-- cto-outcome:" in (c.get("body") or "")
+        for c in trusted_comments
+    )
 
 
 def trip_circuit_breaker(existing: set[str], trip: dict, *, context: str = "status-plan") -> None:
@@ -181,12 +191,13 @@ def trip_circuit_breaker(existing: set[str], trip: dict, *, context: str = "stat
     print(f"status-plan: circuit breaker tripped on {REPO}#{ISSUE}: {'; '.join(trip['reasons'])}")
 
 
-def apply_labels() -> str:
+def apply_labels(blocking_questions: list[dict] | None = None) -> str:
     fresh = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
     if lifecycle.protected(fresh) or fresh.get("state", "open") != "open":
         return "held"
     existing = {lb["name"] for lb in (fresh.get("labels") or [])}
-    trip = check_circuit_breaker()
+    comments = _paginate(f"repos/{REPO}/issues/{ISSUE}/comments?per_page=100")
+    trip = check_circuit_breaker(comments=comments)
     if trip:
         trip_circuit_breaker(existing, trip, context="status-plan")
         return "parked (circuit breaker)"
@@ -194,6 +205,26 @@ def apply_labels() -> str:
         add_labels(["status:parked"], existing)
         remove_labels((LABEL, "status:reject", "status:plan-review", "status:auto", "status:ready", "status:pick", "status:claimed"), existing)
         return f"parked (unruled {GATE_LABEL})"
+
+    if blocking_questions:
+        routes = {q.get("route") for q in blocking_questions if isinstance(q, dict)}
+        if "language" in routes and GATE_RULED_LABEL not in existing:
+            add_labels([GATE_LABEL], existing)
+            remove_labels((LABEL, "status:reject", "status:plan-review", "status:auto", "status:ready", "status:pick", "status:claimed"), existing)
+            return f"blocked ({GATE_LABEL})"
+        if "operator" in routes or "language" in routes:
+            add_labels(["status:parked", "needs:human"], existing)
+            remove_labels((LABEL, "status:reject", "status:plan-review", "status:auto", "status:ready", "status:pick", "status:claimed"), existing)
+            return "parked (blocking open questions)"
+        # Remaining blocking route is "cto": route to needs:cto unless a prior CTO pass already ran.
+        trusted_comments = [c for c in comments if is_trusted(c)]
+        if has_prior_cto(trusted_comments):
+            add_labels(["status:parked", "needs:human"], existing)
+            remove_labels((LABEL, "status:reject", "status:plan-review", "status:auto", "status:ready", "status:pick", "status:claimed"), existing)
+            return "parked (blocking CTO questions after prior CTO)"
+        remove_labels((LABEL, "status:reject", "status:plan-review", "status:parked", "status:ready", "status:pick", "status:claimed", "needs:human", "needs-human"), existing)
+        trigger_label("needs:cto", existing)
+        return "needs:cto (blocking technical questions)"
 
     drop = (LABEL, "status:plan-review", "status:parked", "status:reject", "needs:human", "needs-human", "status:triage", "status:pick", "status:claimed")
     if lifecycle.auto_ready(existing):
@@ -279,6 +310,7 @@ def main() -> int:
     ruling_script = ORG_TOOLS / "agent" / "ruling"
     pi_json = ORG_TOOLS / "agent" / "pi-json"
     plan_post = ORG_TOOLS / "plan" / "plan-post"
+    schema_path = ORG_TOOLS / "plan" / "schema.json"
 
     with tempfile.TemporaryDirectory(prefix=f"status-plan-{ISSUE}-", dir=os.environ.get("RUNNER_TEMP") or None) as td:
         out = Path(td)
@@ -294,18 +326,22 @@ def main() -> int:
             ruling_body = r_ruling.stdout.strip() or "(No comment begins with Ruling: the issue body is what was ruled.)"
             plan_rule = (
                 f"This issue carries `{GATE_RULED_LABEL}`: the operator has ruled on its design change (below). "
-                "Treat the ruling as settled; only note questions the ruling explicitly leaves open.\n\n"
+                "Treat the ruling as settled; only emit a blocking question if the ruling explicitly leaves a core requirement open.\n\n"
                 "The operator's ruling on this language change (it governs the issue body where they differ):\n\n"
                 f"{ruling_body}\n"
             )
         else:
-            plan_rule = "If a design/policy decision requires the operator, list it under Open Questions instead of settling it."
+            plan_rule = (
+                "Distinguish **blocking** questions from **residual** questions (the same way PR review separates blocking findings from follow-ups): "
+                "only put a question in `blocking_questions` when safe implementation genuinely cannot start without an answer; "
+                "put minor follow-up or edge-case questions that can be resolved after shipping in `residual_questions` (they will NOT block implementation)."
+            )
 
         plan_addendum = prompts.compose_role_overlay("plan")
         addendum_line = f"\n- Repository-specific rules:\n{plan_addendum}" if plan_addendum else ""
         discovery_note = ("\n**Discovery mode:** Frame Done when as concrete answered questions, reproducible measurements or evidence, or verified hypotheses reported as comments — never PRs or committed code changes.\n" if discovery_mode else "")
         prompt = f"""You clarify the specification for one GitHub issue in repository "{REPO}" at commit `{sha}` (`main`).
-Your output will be placed in a `## Plan` section at the bottom of the issue body right underneath
+Your `plan` Markdown will be placed in a `## Plan` section at the bottom of the issue body right underneath
 the original description.
 
 **Time & scope budget (CRITICAL):**
@@ -321,38 +357,45 @@ the original description.
 **Rules:**
 - **CTO rulings (`_CTO:` / `<!-- cto-opinion -->`) are binding technical authority.** Never override or reopen a settled CTO decision.
 - {plan_rule}
-- Only include verifiable, in-lane executable code/test acceptance criteria in Done when. Never require prohibited product builds, external-toolchain or equipped-CI execution receipts, artifact uploads, commenting/reporting on other issues, or `.github/workflows/*` edits (implementer agents have no GitHub credentials and the GitHub App token lacks `workflows` permission). Never scope or "authorize" `.github/workflows/*` edits for an agent PR; if workflow changes or human-only verification are needed, list them under Open Questions.{addendum_line}{discovery_note}
-- Output pure Markdown only (no preamble, no closing remarks, no `<!-- plan -->` wrapper — the wrapper is added automatically). Keep it under ~200 words.
+- **No ambiguous escape-hatch `OR` clauses in Done when:** Never write *"implement feature/fix X OR mass-annotate/skip/weaken tests"* in `Done when` without an explicit ruling or CTO decision settling which branch is wanted. If that trade-off is unsettled and blocks safe implementation, put it in `blocking_questions` (`route: "operator"` or `"cto"`).
+- **Routing `blocking_questions`:**
+  - `route: "language"` — ONLY when an unruled language/design gate ruling (`{GATE_LABEL}`) is required before implementation.
+  - `route: "cto"` — technical/architectural ambiguity that the CTO can settle from the codebase without waking the operator.
+  - `route: "operator"` — genuine human-only product/policy trade-off (e.g., funding a feature vs. accepting refusal annotations, workflow changes, external spend).
+  - Leave `blocking_questions: []` whenever the core ask is clear enough to implement safely; put non-blocking follow-up questions in `residual_questions`.
+- Only include verifiable, in-lane executable code/test acceptance criteria in Done when. Never require prohibited product builds, external-toolchain or equipped-CI execution receipts, artifact uploads, commenting/reporting on other issues, or `.github/workflows/*` edits (implementer agents have no GitHub credentials and the GitHub App token lacks `workflows` permission). Never scope or "authorize" `.github/workflows/*` edits for an agent PR; if workflow changes or human-only verification are needed to finish the core ask, list them in `blocking_questions` (`route: "operator"`).{addendum_line}{discovery_note}
+- Keep `plan` pure Markdown (no preamble, no closing remarks, no `<!-- plan -->` wrapper, no Open Questions section — use the structured question fields). Keep it under ~200 words.
 
-Use only the sections that actually add new information (omit empty sections):
+Use only the sections inside `plan` that actually add new information (omit empty sections):
 - **Corrections** — Only if the original description has a stale/wrong premise; one bullet each.
 - **Clarifications & Boundaries** — Ambiguities resolved, key edge cases, and what is explicitly out of scope (1–4 short bullets).
 - **Done when** — 1–4 crisp, observable acceptance checks (behavior or test outcomes, not file checklists).
-- **Open Questions** — Only if a genuine human-only product/language decision is missing; otherwise omit.
 
 {issue_md}
 """
         prompt_path = out / "plan-prompt.md"
-        plan_md_path = out / "plan.md"
         plan_json_path = out / "plan.json"
+        plan_meta_path = out / "plan-meta.json"
         validated_plan_path = out / "validated-plan.md"
         prompt_path.write_text(prompt)
 
         llm_env = gh_tokens.scrub_env()
         proc = subprocess.run(
-            ["python3", str(pi_json), "--max-seconds", "300", "--role", "plan", "--raw", str(prompt_path), str(plan_md_path)],
+            ["python3", str(pi_json), "--max-seconds", "300", "--role", "plan", str(prompt_path), str(schema_path), str(plan_json_path)],
             capture_output=True, text=True, env=llm_env,
         )
         if proc.stderr:
             print(proc.stderr[-1500:], file=sys.stderr)
-        if proc.returncode != 0 or not plan_md_path.exists():
+        if proc.returncode != 0 or not plan_json_path.exists():
             return post_infra_failure("the planner exited non-zero.")
 
-        plan_json_path.write_text(json.dumps({"structured_output": {"plan": plan_md_path.read_text()}}))
-        r_val = subprocess.run(["python3", str(plan_post), "plan", str(plan_json_path)], capture_output=True, text=True)
+        val_env = dict(os.environ, PLAN_META_FILE=str(plan_meta_path))
+        r_val = subprocess.run(["python3", str(plan_post), "plan", str(plan_json_path)], capture_output=True, text=True, env=val_env)
         if r_val.returncode != 0 or not r_val.stdout.strip():
             return post_infra_failure("the planner gave no valid plan.")
         validated_plan_path.write_text(r_val.stdout)
+        plan_meta = json.loads(plan_meta_path.read_text()) if plan_meta_path.exists() else {}
+        blocking_questions = plan_meta.get("blocking_questions") or []
 
         # Re-verify issue state/label and fetch fresh body right before mutating so concurrent edits or cancels win.
         fresh_iss = gh_json("api", f"repos/{REPO}/issues/{ISSUE}")
@@ -378,8 +421,11 @@ Use only the sections that actually add new information (omit empty sections):
         new_body_path.write_text(r_upd.stdout)
         gh("api", "-X", "PATCH", f"repos/{REPO}/issues/{ISSUE}", "-F", f"body=@{new_body_path}")
         marker_body = f"<!-- agent-plan run:{RUN_ID} round:1 -->\n_Plan section updated in issue body at `{sha}` ([run]({RUN_URL}))._"
+        if blocking_questions:
+            q_lines = "\n".join(f"- `[{q['route']}]` {q['question']}" for q in blocking_questions)
+            marker_body += f"\n\n**Held before `status:ready` (blocking questions):**\n{q_lines}"
         plan_url = gh("api", f"repos/{REPO}/issues/{ISSUE}/comments", "-f", f"body={marker_body}", "-q", ".html_url").strip()
-        outcome = apply_labels()
+        outcome = apply_labels(blocking_questions=blocking_questions)
         print(f"status-plan: #{ISSUE} updated issue body ({plan_url}) -> {outcome}")
         summary = os.environ.get("GITHUB_STEP_SUMMARY")
         if summary:

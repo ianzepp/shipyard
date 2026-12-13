@@ -10,8 +10,8 @@
     },
     "escalate_tier": {
       "type": "string",
-      "enum": ["none", "t1", "t0"],
-      "description": "When outcome is 'pick' or 'ready' and the previous agent punted prematurely or lacked capability (e.g. t2 gave up on valid remaining work), escalate to 't1' or 't0'; otherwise 'none'."
+      "enum": ["none", "t1"],
+      "description": "When outcome is 'pick' or 'ready' and a lower tier punted prematurely or lacked capability on solvable work, escalate to 't1'; otherwise 'none'. Never auto-escalate to 't0' (reserved for operator or needs:cto)."
     },
     "summary": {
       "type": "string",
