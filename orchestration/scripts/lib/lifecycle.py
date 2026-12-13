@@ -6,7 +6,8 @@ HOLDS = PROTECTED | {
     'status:parked', 'status:plan', 'status:plan-review', 'status:triage',
     'status:reject', 'status:bundled', 'status:split', 'status:stuck',
     'status:releasing', 'needs:judge', 'needs:cto', 'needs:mentat',
-    'needs:compact', 'needs:auditor', 'needs:metal', 'needs:cuda',
+    'needs:compact', 'needs:auditor', 'needs:close-check', 'close-check-report',
+    'needs:metal', 'needs:cuda',
 }
 
 

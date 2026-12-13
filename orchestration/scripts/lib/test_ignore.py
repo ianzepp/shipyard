@@ -97,6 +97,12 @@ class IgnoreTests(unittest.TestCase):
                  mock.patch.object(mentat, 'gh') as write:
                 self.assertEqual(mentat.main(), 0)
                 write.assert_not_called()
+            close_check = load('close_check/run-needs-close-check')
+            cc_issue = {'state': 'open', 'labels': [{'name': 'status:ignore'}, {'name': 'needs:close-check'}]}
+            with mock.patch.object(close_check, 'api', side_effect=[{'private': True}, cc_issue]), \
+                 mock.patch.object(close_check, 'gh') as write:
+                self.assertEqual(close_check.main(), 0)
+                write.assert_not_called()
 
     def test_pick_ignore_even_if_gate_configured_as_ignore(self):
         with mock.patch.dict(os.environ, {'REPO': 'org/repo'}):

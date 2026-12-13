@@ -273,9 +273,13 @@ def main():
 
     with open(prompt_file, encoding="utf-8", errors="replace") as pf:
         base_prompt = pf.read()
-    # Triage and plan must reject schema-invalid answers while correction and fallback are
+    # Triage, plan, and close-check must reject schema-invalid answers while correction and fallback are
     # still available. Other callers keep their existing required-key checks.
-    strict_schema = json.loads(schema_text) if role in ("triage", "plan") and not raw_mode else None
+    strict_schema = (
+        json.loads(schema_text)
+        if role in ("triage", "plan", "close-check", "needs:close-check") and not raw_mode
+        else None
+    )
     candidates, skipped_cooled = filter_cooled_candidates(candidates)
     for sc, rem_s in skipped_cooled:
         print(f"pi-json: skipping {sc.route}/{sc.model} (cooldown {rem_s}s remaining)", file=sys.stderr)
