@@ -15,9 +15,18 @@ import json
 import os
 import re
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+from output_schema import validate_schema
 
 VERDICTS = ("clear", "blocking", "split", "needs-operator")
 PLAN_BLOCK_RE = re.compile(r"<!--\s*plan\s*-->.*?<!--\s*/plan\s*-->", re.S)
+OPEN_QUESTIONS_SECTION_RE = re.compile(
+    r"(?:\n|^)(?:#{1,4}\s+|\*\*)Open Questions(?:\*\*:\s*|\*\*|:\*\*|:)?[ \t]*\n"
+    r".*?(?=\n(?:#{1,4}\s|\*\*(?:Corrections|Clarifications|Done when|Blocking|Residual)\b)|\Z)",
+    re.S | re.I,
+)
 
 
 def answer(path):
@@ -34,9 +43,54 @@ def answer(path):
 
 def plan(path):
     data = answer(path)
-    if not isinstance(data, dict) or not isinstance(data.get("plan"), str) or len(data["plan"].strip()) < 40:
-        sys.exit("the planner gave no valid plan")
-    print(data["plan"].strip())
+    schema = json.loads(Path(__file__).with_name("schema.json").read_text())
+    try:
+        validate_schema(data, schema)
+    except ValueError as exc:
+        sys.exit(f"the planner gave no valid plan ({exc})")
+
+    plan_md = data["plan"].strip()
+    if len(plan_md) < 40:
+        sys.exit("the planner gave no valid plan (plan too short)")
+
+    blocking = [
+        {"question": item["question"].strip(), "route": item["route"]}
+        for item in data["blocking_questions"]
+        if item["question"].strip()
+    ]
+    residual = [q.strip() for q in data["residual_questions"] if q.strip()]
+
+    # Strip any redundant Open Questions section the model also emitted inside `plan`
+    # when structured questions were provided, so the rendered block never duplicates them.
+    if blocking or residual:
+        cleaned = OPEN_QUESTIONS_SECTION_RE.sub("", plan_md).strip()
+        if len(cleaned) >= 40:
+            plan_md = cleaned
+
+    sections = [plan_md]
+    if blocking:
+        lines = ["**Blocking Questions**"]
+        for item in blocking:
+            lines.append(f"- ({item['route']}) {item['question']}")
+        sections.append("\n".join(lines))
+    if residual:
+        lines = ["**Residual Questions (non-blocking)**"]
+        for q in residual:
+            lines.append(f"- {q}")
+        sections.append("\n".join(lines))
+
+    meta_path = os.environ.get("PLAN_META_FILE", "").strip()
+    if meta_path:
+        with open(meta_path, "w") as mf:
+            json.dump(
+                {
+                    "blocking_questions": blocking,
+                    "residual_questions": residual,
+                },
+                mf,
+            )
+
+    print("\n\n".join(sections))
 
 
 def update_body(body_path, plan_path, sha):

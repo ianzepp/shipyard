@@ -14,6 +14,14 @@ main_ref="refs/remotes/origin/${1:-main}"
 root=$(git rev-parse --show-toplevel) || { echo "check-changed: not in a git tree"; exit 2; }
 cd "$root" || exit 2
 
+diff_ref="${VIVI_BASE:-$main_ref}"
+diff_base=$(git merge-base HEAD "$diff_ref" 2>/dev/null || printf '%s' "${VIVI_BASE:-}")
+if [ -n "$diff_base" ] && [ -z "${VIVI_HEAD:-}" ] && [ "${CHECK_CHANGED_DRY:-0}" != 1 ] \
+   && [ "${SHIPYARD_SKIP_DIFF_LIMITS:-0}" != 1 ] && [ "${SHIPYARD_ALLOW_LARGE_DIFF:-0}" != 1 ] \
+   && [ -f "$(dirname "$0")/check-diff-limits" ]; then
+  python3 "$(dirname "$0")/check-diff-limits" "$diff_base" || exit 1
+fi
+
 # Delegate to a repo-local proof script if present (and not ourselves).
 if [ -n "${SHIPYARD_CHECK_CHANGED:-}" ] && [ -x "$SHIPYARD_CHECK_CHANGED" ] && [ "${SHIPYARD_CHECK_CHANGED_DELEGATED:-0}" != 1 ]; then
   SHIPYARD_CHECK_CHANGED_DELEGATED=1 exec bash "$SHIPYARD_CHECK_CHANGED" "$@"

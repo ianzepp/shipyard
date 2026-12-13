@@ -72,12 +72,13 @@ FINAL=$RUNNER_TEMP/final-$ISSUE.txt
 T0=$(date +%s)
 PHASE="starting"; DETAIL=""; COMMENT_ID=""; FROM="?"; MAIN="?"; OUTCOME=""; NEXT_FEEDBACK=""
 MODE=${MODE:-implement}
-ROUND=${ROUND:-1}; FEEDBACK=${FEEDBACK:-}
+ROUND=${ROUND:-1}; FEEDBACK=${FEEDBACK:-}; ALLOW_LARGE_DIFF=0
 # Fail closed before comments or dispatch, including when an operator intervenes mid-run.
 guard_issue() {
   local issue_labels
   issue_labels=$("$SHIPYARD_CLI" api "repos/$REPO/issues/$ISSUE" -q 'if .state != "open" or ((.assignees // []) | length) > 0 then "status:ignore" else [.labels[].name] | join("\n") end') || { echo "discovery lookup failed; refusing to run" >&2; exit 2; }
   if printf '%s\n' "$issue_labels" | grep -Exq "status:ignore|needs:human|needs-human"; then exit 0; fi
+  if printf '%s\n' "$issue_labels" | grep -Fxq "allow-large-diff"; then ALLOW_LARGE_DIFF=1; else ALLOW_LARGE_DIFF=0; fi
 }
 guard_issue
 # Independently enforce the no-PR boundary, including direct workflow dispatches.
@@ -396,6 +397,18 @@ if [ -f "$(git rev-parse --git-dir)/shallow" ]; then
 fi
 git fetch -q origin "+refs/heads/main:refs/remotes/origin/main" || fail "fetch main"
 MAIN=$(git rev-parse refs/remotes/origin/main)
+# Resolve diff caps once from trusted origin/main + org config while GH_TOKEN is still available,
+# so check-diff-limits never hits the network or reads untrusted working-tree config under scrubbed env.
+DIFF_LIMITS=$(python3 - "$RUNNER_TEMP/lib" "$WORK" "$MAIN" <<'INNER_LIMITS'
+import sys
+sys.path.insert(0, sys.argv[1])
+import config
+lim = config.agent_diff_limits(sys.argv[2], trusted_ref=sys.argv[3])
+print(f"{lim['max_changed_files']} {lim['max_diff_lines']}")
+INNER_LIMITS
+) || fail "resolve diff limits"
+DIFF_MAX_FILES=${DIFF_LIMITS%% *}
+DIFF_MAX_LINES=${DIFF_LIMITS#* }
 # The newest saved cut-off (run ids only grow) wins over the branch when its parent, where that
 # run started, is still the branch tip (or there is no branch yet). A branch moved since the
 # save (a push by hand) wins instead, and the ref stays for a person to look at.
@@ -520,7 +533,7 @@ $( [ -n "$PLAN" ] && [ "$MODE" != discovery ] && printf '## The approved plan\n\
 $( [ -n "$BUNDLED_BRIEF" ] && printf '%s\n\n' "$BUNDLED_BRIEF" )
 ${RULED_NOTE}$( [ -n "$WIP_FROM" ] && printf '## An earlier run was cut off\n\nThe uncommitted changes in this checkout (`git status`, `git diff`) are an earlier run'"'"'s unfinished work on this issue. Read them first and carry on from them; do not start over or explore again.\n\n' )
 $( [ -n "$FEEDBACK" ] && [ "$MODE" != discovery ] && [ "$MODE" != part ] && printf '## Round %s: the last round came back with this. Fix it\n\nThis branch already carries the earlier rounds'"'"' work: keep it and fix only what is below.\n\n%s\n\n' "$ROUND" "$FEEDBACK" )
-$( [ -n "$FEEDBACK" ] && [ "$MODE" = part ] && printf '## Earlier progress on this issue\n\nEarlier pull requests, already merged into main, did part of this issue. Their account of its "done when" items is below. Do only what is still open; do not redo or rework what is met. Finish **all** remaining in-lane items in this PR so the issue can close (`Fixes`), rather than peeling off another small slice.\n\n%s\n\n' "$FEEDBACK" )
+$( [ -n "$FEEDBACK" ] && [ "$MODE" = part ] && printf '## Earlier progress on this issue\n\nEarlier pull requests, already merged into main, did part of this issue. Their account of its "done when" items is below. Do only what is still open; do not redo or rework what is met. Finish remaining in-lane items within the repository diff cap so the issue can close (`Fixes`) when feasible; if the remaining work exceeds the configured diff cap and `allow-large-diff` is not set, land one cohesive slice within the cap and leave the rest open in `.done-when`.\n\n%s\n\n' "$FEEDBACK" )
 EOF
 if [ "$MODE" = discovery ]; then
   DISCOVERY_ADDENDUM=$(python3 - "$RUNNER_TEMP/lib" "$WORK" "$RUNNER_TEMP/archetypes" <<'INNER_DISCOVERY'
@@ -583,9 +596,11 @@ every in-lane item is met or $HANDIN_BY UTC approaches. Never stop early (e.g. a
 a few minutes) just because a partial hand-in is permitted.
 
 A partial (\`Refs\`) hand-in is a **last resort**, allowed ONLY when (a) $HANDIN_BY UTC is
-approaching after substantial, cohesive progress, or (b) specific items are genuinely blocked
-outside this lane (an operator ruling, unavailable hardware, or another repository) — and even
-then, finish **all** unblocked in-lane items in this same PR. Checks you can satisfy must pass,
+approaching after substantial, cohesive progress, (b) specific items are genuinely blocked
+outside this lane (an operator ruling, unavailable hardware, or another repository), or (c)
+finishing all remaining edits would exceed the repository's configured PR diff cap without
+\`allow-large-diff\` — and even then, finish **all** unblocked in-lane items that fit cleanly
+within the cap. Checks you can satisfy must pass,
 every existing test must still pass, nothing half-built may be left behind, and \`.done-when\`
 must say honestly which items are met and what is left. Never hand in premature micro-slices or
 zero-progress PRs (unwired dead code, test-only bug-pinning scratchpads with no production fix,
@@ -676,7 +691,11 @@ say "running driver for agent:$AGENT ($PI_MODEL)"
 USAGE_REC=$RUNNER_TEMP/usage-$ISSUE.json
 TIMEOUT_BIN=$(command -v gtimeout || command -v timeout || true)
 [ -n "$TIMEOUT_BIN" ] || fail "neither gtimeout nor timeout found on PATH" provider-error
+SKIP_DIFF_LIMITS=0
+[ "$MODE" = merge ] && SKIP_DIFF_LIMITS=1
 ISSUE="$ISSUE" ROUND="$ROUND" MODE="$MODE" PI_THINKING="$PI_THINKING" PI_TIER="$AGENT" \
+  SHIPYARD_ALLOW_LARGE_DIFF="$ALLOW_LARGE_DIFF" SHIPYARD_SKIP_DIFF_LIMITS="$SKIP_DIFF_LIMITS" \
+  SHIPYARD_MAX_CHANGED_FILES="$DIFF_MAX_FILES" SHIPYARD_MAX_DIFF_LINES="$DIFF_MAX_LINES" \
   "$TIMEOUT_BIN" -k 30 "$BUDGET_S" env -u SHIPYARD_API_TOKEN -u GH_TOKEN -u GITHUB_TOKEN -u GH_READ_TOKEN -u APP_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN -u DISPATCH_TOKEN -u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0 python3 "$HERE/run-driver" "$RUNNER_TEMP/driver-$ISSUE.json" "$BRIEF" "$ACTIONS" "$FINAL" "$USAGE_REC"
 RC=$?
 rm -f "$RUNNER_TEMP/driver-$ISSUE.json"
@@ -846,7 +865,10 @@ CHECK_CHANGED="$HERE/check-changed"
 [ -x "$CHECK_CHANGED" ] || CHECK_CHANGED="$TOOLS/agent/check-changed"
 env -u SHIPYARD_API_TOKEN -u GH_TOKEN -u GITHUB_TOKEN -u GH_READ_TOKEN -u APP_TOKEN -u GH_ENTERPRISE_TOKEN -u DISPATCH_TOKEN \
   -u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0 \
-  VIVI_BASE="$MAIN" CARGO_BUILD_JOBS=8 "$CHECK_CHANGED" main > "$PROOF" 2>&1 \
+  VIVI_BASE="$MAIN" CARGO_BUILD_JOBS=8 \
+  SHIPYARD_ALLOW_LARGE_DIFF="$ALLOW_LARGE_DIFF" SHIPYARD_SKIP_DIFF_LIMITS="$SKIP_DIFF_LIMITS" \
+  SHIPYARD_MAX_CHANGED_FILES="$DIFF_MAX_FILES" SHIPYARD_MAX_DIFF_LINES="$DIFF_MAX_LINES" \
+  "$CHECK_CHANGED" main > "$PROOF" 2>&1 \
   || { tail -c 2000 "$PROOF"; end_round "the proof failed:
 \`\`\`
 $(tail -n 15 "$PROOF")

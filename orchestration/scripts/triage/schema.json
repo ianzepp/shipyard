@@ -29,8 +29,8 @@
     },
     "prerequisites": {"type": "array", "items": {"type": "integer"}, "description": "Open issue numbers that must land before this one can (an ordering, not a mere relation). Empty when none."},
     "operator_question": {"type": "string", "description": "A decision only the operator can make before anything else can happen (a ruling, a policy trade-off, a baseline to choose, what the issue even wants), written as a question with the options and your recommendation. Empty when there is none. Uncertainty you could resolve by reading or by the case results is not an operator question. One line each for the question, the options and the recommendation."},
-    "tree_check": {"type": "string", "description": "What you verified in the live tree and its history, one bullet per fact: path, symbol, refusal, case result or SHA. At most six bullets."},
-    "cross_check": {"type": "string", "description": "Duplicates, successors, contradictions and overlapping open issues, one line each by number; or none found."},
+    "tree_check": {"type": "string", "minLength": 1, "pattern": "\\S", "description": "What you verified in the live tree and its history, one bullet per fact: path, symbol, refusal, case result or SHA. At most six bullets."},
+    "cross_check": {"type": "string", "minLength": 1, "pattern": "\\S", "description": "Duplicates, successors, contradictions and overlapping open issues, one line each by number; or none found."},
     "scope_note": {"type": "string", "description": "When it will be worked: what already landed (SHAs) and exactly what remains, or the spec question the plan must settle. Never instruct the agent or planner to split the issue into sub-jobs or partial PRs. Empty otherwise. Terse: one-line bullets, no prose."},
     "refs": {"type": "string", "description": "For done or superseded: the landing SHAs and/or successor issues. Empty otherwise."},
     "priority": {

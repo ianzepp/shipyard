@@ -314,6 +314,40 @@ class AdvisorTests(unittest.TestCase):
             self.assertEqual(cto.main(), 0)
             batch.assert_not_called()
 
+    def test_cto_grants_allow_large_diff_and_agent_t0_and_ignores_disallowed(self):
+        opinion = (
+            "Approved bulk sweep. Do not emit `<!-- cto-grant: status:ignore -->`.\n"
+            "```markdown\n<!-- cto-grant: agent:t0 -->\n```\n"
+            "<!-- cto-grant: allow-large-diff, status:ignore -->\n"
+            "<!-- cto-outcome: ready -->"
+        )
+        self.assertEqual(cto.parse_cto_grants(opinion), ["allow-large-diff"])
+        self.assertEqual(
+            cto.parse_cto_grants("Approved.\n<!-- cto-grant: allow-large-diff, agent:t0 -->\n"),
+            ["allow-large-diff", "agent:t0"],
+        )
+
+        issue = {"labels": [{"name": "needs:cto"}, {"name": "agent:t2"}]}
+        added = []
+        removed = []
+        with mock.patch.object(cto, "gh_json", return_value=issue), \
+             mock.patch.object(cto, "add_labels", side_effect=lambda lbs, ex: added.extend(lbs)), \
+             mock.patch.object(cto, "remove_labels", side_effect=lambda lbs, ex: removed.extend(lbs)):
+            self.assertEqual(cto.apply_labels("ready", ["allow-large-diff", "agent:t0", "status:ignore"]), "ready")
+        self.assertIn("allow-large-diff", added)
+        self.assertIn("agent:t0", added)
+        self.assertNotIn("status:ignore", added)
+        self.assertIn("agent:t2", removed)
+
+        # Grants are not applied on close/needs-human outcomes
+        added.clear()
+        with mock.patch.object(cto, "gh_json", return_value=issue), \
+             mock.patch.object(cto, "add_labels", side_effect=lambda lbs, ex: added.extend(lbs)), \
+             mock.patch.object(cto, "remove_labels"):
+            self.assertEqual(cto.apply_labels("needs-human", ["allow-large-diff", "agent:t0"]), "needs-human")
+        self.assertNotIn("allow-large-diff", added)
+        self.assertNotIn("agent:t0", added)
+
     def test_catalog_and_skip(self):
         labels = tomllib.loads((HERE.parents[1] / 'labels.toml').read_text())['labels']
         label = next(x for x in labels if x['name'] == 'cto-report')

@@ -273,9 +273,9 @@ def main():
 
     with open(prompt_file, encoding="utf-8", errors="replace") as pf:
         base_prompt = pf.read()
-    # Triage must reject unusable answers while correction and fallback are
+    # Triage and plan must reject schema-invalid answers while correction and fallback are
     # still available. Other callers keep their existing required-key checks.
-    triage_schema = json.loads(schema_text) if role == "triage" and not raw_mode else None
+    strict_schema = json.loads(schema_text) if role in ("triage", "plan") and not raw_mode else None
     candidates, skipped_cooled = filter_cooled_candidates(candidates)
     for sc, rem_s in skipped_cooled:
         print(f"pi-json: skipping {sc.route}/{sc.model} (cooldown {rem_s}s remaining)", file=sys.stderr)
@@ -422,9 +422,9 @@ def main():
                 why = ""
                 if not isinstance(obj, dict):
                     why = f"not a JSON object ({len(reply_text)} bytes)"
-                elif triage_schema is not None:
+                elif strict_schema is not None:
                     try:
-                        validate_schema(obj, triage_schema)
+                        validate_schema(obj, strict_schema)
                     except ValueError as exc:
                         why = str(exc)
                 else:
@@ -453,7 +453,7 @@ def main():
                         time.sleep(5)
                         continue
                     print("pi-json: not enough invocation time for invalid-reply retry", file=sys.stderr)
-                if triage_schema is None:
+                if strict_schema is None:
                     sys.stderr.write(reply_text[-1500:])
                 if has_fallback:
                     print(f"pi-json: {model} invalid reply; falling back to next candidate", file=sys.stderr)

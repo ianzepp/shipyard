@@ -376,13 +376,33 @@ class RunStatusRejectTests(unittest.TestCase):
         with mock.patch.object(self.mod, "gh_json", return_value=[[{"state": "closed"}], []]):
             self.assertFalse(self.mod.has_open_blocking_deps())
 
-    def test_apply_escalation_no_downgrade_and_strips_arbitrary_agent_labels(self):
+    def test_apply_escalation_no_downgrade_caps_at_t1_and_strips_arbitrary_agent_labels(self):
+        schema = json.loads((HERE / "schema.json").read_text())
+        self.assertEqual(schema["properties"]["escalate_tier"]["enum"], ["none", "t1"])
+
         # Never downgrade agent:t0 -> agent:t1
         existing_t0 = {"status:reject", "agent:t0"}
         with mock.patch.object(self.mod, "gh") as gh_mock:
             self.assertIsNone(self.mod.apply_escalation("t1", existing_t0))
+            self.assertIsNone(self.mod.apply_escalation("t0", existing_t0))
         gh_mock.assert_not_called()
         self.assertIn("agent:t0", existing_t0)
+
+        # Clamps t0 request to agent:t1 (independent of priority; agent:t0 requires operator or needs:cto)
+        calls = []
+        existing_p1 = {"status:reject", "priority:p1", "agent:t2"}
+        with mock.patch.object(self.mod, "gh", side_effect=lambda *a, **kw: (calls.append(a), "{}")[1]):
+            res = self.mod.apply_escalation("t0", existing_p1)
+        self.assertEqual(res, "agent:t1")
+        self.assertIn("agent:t1", existing_p1)
+        self.assertNotIn("agent:t0", existing_p1)
+        self.assertFalse(any("labels[]=agent:t0" in a for a in calls))
+
+        # Already at agent:t1 is a no-op (never escalates to agent:t0)
+        with mock.patch.object(self.mod, "gh") as gh_mock:
+            self.assertIsNone(self.mod.apply_escalation("t0", {"status:reject", "agent:t1"}))
+            self.assertIsNone(self.mod.apply_escalation("t1", {"status:reject", "agent:t1"}))
+        gh_mock.assert_not_called()
 
         # Escalating to t1 strips arbitrary agent:* labels (e.g. agent:custom-foo)
         calls = []

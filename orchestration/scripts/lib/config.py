@@ -845,6 +845,11 @@ DEFAULT_CIRCUIT_BREAKER_LIMITS = {
     "max_stage_runs": 8,
 }
 
+DEFAULT_AGENT_DIFF_LIMITS = {
+    "max_changed_files": 100,
+    "max_diff_lines": 5000,
+}
+
 
 def circuit_breaker_limits(repo_root: str | Path | None = None, *, cfg: dict | None = None) -> dict[str, int]:
     """Return per-issue automation loop caps from [repo] with built-in defaults."""
@@ -852,6 +857,50 @@ def circuit_breaker_limits(repo_root: str | Path | None = None, *, cfg: dict | N
     limits = {key: repo.get(key, default) for key, default in DEFAULT_CIRCUIT_BREAKER_LIMITS.items()}
     if any(type(value) is not int or value <= 0 for value in limits.values()):
         raise ValueError("circuit breaker limits must be positive integers")
+    return limits
+
+
+def _read_trusted_repo_config(root: Path | None, trusted_ref: str) -> dict[str, Any]:
+    if root is None:
+        return {}
+    for rel in (".github/shipyard/config.toml", ".github/shipyard.toml", ".shipyard/config.toml"):
+        result = subprocess.run(
+            ["git", "show", "--no-ext-diff", "--no-textconv", "--end-of-options", f"{trusted_ref}:{rel}"],
+            cwd=root,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        if result.returncode == 0:
+            return tomllib.loads(result.stdout.decode("utf-8"))
+    return {}
+
+
+def agent_diff_limits(
+    repo_root: str | Path | None = None,
+    *,
+    cfg: dict | None = None,
+    trusted_ref: str | None = None,
+    allow_network: bool = True,
+) -> dict[str, int]:
+    """Return PR diff size caps from [agent] (0 disables a cap)."""
+    if cfg is not None:
+        data = cfg
+    elif trusted_ref is not None:
+        root = Path(repo_root) if repo_root is not None else find_repo_root()
+        repo_cfg = _read_trusted_repo_config(root, trusted_ref)
+        if allow_network or os.environ.get("SHIPYARD_ORG_CONFIG_DIR", "").strip():
+            data = layer_org_config(repo_cfg)
+        else:
+            data = repo_cfg
+    else:
+        data = load_repo_config(repo_root)
+    agent = data.get("agent", {})
+    if not isinstance(agent, dict):
+        raise ValueError("agent must be a table")
+    limits = {key: agent.get(key, default) for key, default in DEFAULT_AGENT_DIFF_LIMITS.items()}
+    if any(type(value) is not int or value < 0 for value in limits.values()):
+        raise ValueError("agent diff limits must be non-negative integers")
     return limits
 
 

@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""Enforce configured PR changed-file and diff-line caps before agent hand-in."""
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import config as shipyard_config
+
+HANDIN_FILES = frozenset({
+    ".commit-message",
+    ".done-when",
+    ".pr-notes.md",
+    ".discovery-report.md",
+})
+
+LOCKFILE_RE = re.compile(
+    r"(?:^|/)(?:Cargo\.lock|package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|"
+    r"pnpm-lock\.yaml|Pipfile\.lock|poetry\.lock|uv\.lock|Gemfile\.lock|go\.sum)$"
+)
+
+
+def is_ignored_handin(path: str) -> bool:
+    return path in HANDIN_FILES
+
+
+def is_lockfile(path: str) -> bool:
+    return bool(LOCKFILE_RE.search(path))
+
+
+def _parse_env_int(name: str) -> int | None:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    val = int(raw)
+    if val < 0:
+        raise ValueError(f"{name} must be non-negative")
+    return val
+
+
+def count_untracked_lines(root: Path, rel_path: str) -> int:
+    full = root / rel_path
+    try:
+        if full.is_symlink() or not full.is_file():
+            return 0
+        data = full.read_bytes()
+    except OSError:
+        return 0
+    if b"\x00" in data[:8192]:
+        return 0
+    if not data:
+        return 0
+    return data.count(b"\n") + (0 if data.endswith(b"\n") else 1)
+
+
+def _split_z(raw: bytes) -> list[str]:
+    if not raw:
+        return []
+    return [part.decode("utf-8", "replace") for part in raw.split(b"\x00") if part]
+
+
+def measure_diff(root: Path, base: str) -> tuple[int, int]:
+    """Return (changed_files, changed_lines) against `base`, including untracked files."""
+    tracked_raw = subprocess.check_output(
+        ["git", "diff", "--name-only", "-z", base],
+        cwd=root,
+    )
+    untracked_raw = subprocess.check_output(
+        ["git", "ls-files", "--others", "--exclude-standard", "-z"],
+        cwd=root,
+    )
+    tracked_files = [p for p in _split_z(tracked_raw) if not is_ignored_handin(p)]
+    untracked_files = [p for p in _split_z(untracked_raw) if not is_ignored_handin(p)]
+    all_files = sorted(set(tracked_files) | set(untracked_files))
+
+    numstat_raw = subprocess.check_output(
+        ["git", "diff", "--numstat", "-z", base],
+        cwd=root,
+    )
+    total_lines = 0
+    tokens = numstat_raw.split(b"\x00")
+    idx = 0
+    while idx < len(tokens):
+        rec = tokens[idx]
+        idx += 1
+        if not rec:
+            continue
+        text = rec.decode("utf-8", "replace")
+        parts = text.split("\t", 2)
+        if len(parts) != 3:
+            continue
+        added, deleted, path = parts
+        if path == "":
+            # Rename/copy record in `--numstat -z`: two following NUL-separated paths (old, new).
+            old_path = tokens[idx].decode("utf-8", "replace") if idx < len(tokens) else ""
+            new_path = tokens[idx + 1].decode("utf-8", "replace") if idx + 1 < len(tokens) else ""
+            idx += 2
+            if is_ignored_handin(new_path) or is_lockfile(new_path) or is_lockfile(old_path):
+                continue
+        else:
+            if is_ignored_handin(path) or is_lockfile(path):
+                continue
+        if added.isdigit():
+            total_lines += int(added)
+        if deleted.isdigit():
+            total_lines += int(deleted)
+
+    for rel in untracked_files:
+        if is_lockfile(rel):
+            continue
+        total_lines += count_untracked_lines(root, rel)
+
+    return len(all_files), total_lines
+
+
+def resolve_limits(root: Path, base: str) -> tuple[int, int]:
+    """Resolve (max_files, max_lines) from pre-resolved env vars or trusted `base` tree (never worktree/network)."""
+    env_files = _parse_env_int("SHIPYARD_MAX_CHANGED_FILES")
+    env_lines = _parse_env_int("SHIPYARD_MAX_DIFF_LINES")
+    if env_files is not None and env_lines is not None:
+        return env_files, env_lines
+    limits = shipyard_config.agent_diff_limits(root, trusted_ref=base, allow_network=False)
+    return (
+        limits["max_changed_files"] if env_files is None else env_files,
+        limits["max_diff_lines"] if env_lines is None else env_lines,
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    if (
+        os.environ.get("SHIPYARD_SKIP_DIFF_LIMITS") == "1"
+        or os.environ.get("SHIPYARD_ALLOW_LARGE_DIFF") == "1"
+        or os.environ.get("VIVI_HEAD")
+        or os.environ.get("CHECK_CHANGED_DRY") == "1"
+    ):
+        return 0
+    if not args:
+        print("usage: check-diff-limits <base-ref>", file=sys.stderr)
+        return 2
+    base = args[0]
+    root = Path(
+        subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip()
+    )
+    max_files, max_lines = resolve_limits(root, base)
+    if max_files == 0 and max_lines == 0:
+        return 0
+
+    file_count, line_count = measure_diff(root, base)
+    breaches: list[str] = []
+    if max_files > 0 and file_count > max_files:
+        breaches.append(f"{file_count} changed files > limit {max_files}")
+    if max_lines > 0 and line_count > max_lines:
+        breaches.append(f"{line_count} changed lines > limit {max_lines}")
+    if breaches:
+        detail = "; ".join(breaches)
+        print(
+            f"check-changed: diff limit exceeded ({detail}). "
+            "Narrow or slice this PR to stay within the repository cap, or stop without changes "
+            "if the task genuinely requires the `allow-large-diff` label (operator or CTO approval)."
+        )
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

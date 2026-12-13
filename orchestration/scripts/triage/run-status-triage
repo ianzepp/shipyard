@@ -44,6 +44,7 @@ TRUSTED_ASSOC = {"OWNER", "MEMBER", "COLLABORATOR"}
 TRUSTED_BOTS = shipyard_config.trusted_bots()
 SKIP_LABELS = shipyard_config.skip_labels()
 BOUNCE_MARK = "<!-- bounced-to-triage -->"
+PRIORITY_RANK = {"p0": 0, "p1": 1, "p2": 2, "p3": 3}
 _PERM_CACHE: dict[str, bool] = {}
 
 format_scrub_audit_lines = done_when.format_scrub_audit_lines
@@ -211,6 +212,31 @@ def wire_blocked_by(blocked: list[int]) -> None:
             print(f"WARNING: could not add blocked-by #{b} on #{ISSUE}: {exc}", file=sys.stderr)
 
 
+def label_set_by_bot(events: list[dict], label_name: str) -> bool:
+    """Return True only when the latest `labeled` event for `label_name` was performed by a bot.
+
+    Fail-safe toward preserving human-applied labels when no matching event is present.
+    """
+    latest = None
+    for ev in events or ():
+        if not isinstance(ev, dict) or ev.get("event") != "labeled":
+            continue
+        if (ev.get("label") or {}).get("name") == label_name:
+            latest = ev
+    if latest is None:
+        return False
+    actor = latest.get("actor") or {}
+    login = (actor.get("login") or "").strip()
+    return actor.get("type") == "Bot" or login in TRUSTED_BOTS or login.endswith("[bot]")
+
+
+def current_priority(existing: set[str]) -> str | None:
+    for p in ("p0", "p1", "p2", "p3"):
+        if f"priority:{p}" in existing:
+            return p
+    return None
+
+
 def apply_verdict(
     verdict: str,
     blocked: list[int],
@@ -248,8 +274,10 @@ def apply_verdict(
     if not guard and verdict == "ready" and GATE_LABEL in existing and GATE_RULED_LABEL not in existing:
         guard = f"it carries an unruled `{GATE_LABEL}` label"
 
+    events: list[dict] = []
     if not guard and verdict in ("ready", "plan", "judge", "cto"):
-        trip = check_circuit_breaker(comments=comments)
+        events = _paginate(f"repos/{REPO}/issues/{ISSUE}/events?per_page=100")
+        trip = check_circuit_breaker(comments=comments, events=events)
         if trip:
             trip_circuit_breaker(existing, trip, context=f"triage verdict {verdict}")
             return "park"
@@ -266,21 +294,47 @@ def apply_verdict(
 
     if verdict in ("ready", "plan", "judge", "cto"):
         prio = (priority or "").lower()
-        if prio not in ("p0", "p1", "p2", "p3"):
+        if prio not in PRIORITY_RANK:
             prio = "p0" if is_p0 else ""
+        cur_prio = current_priority(existing)
+        effective_prio = cur_prio
         add_prio: list[str] = []
-        if prio == "p0" and "priority:p0" not in existing:
-            add_prio.append("priority:p0")
-            remove_labels(("priority:p1", "priority:p2", "priority:p3"), existing)
-        elif prio == "p1" and "priority:p0" not in existing and "priority:p1" not in existing:
-            add_prio.append("priority:p1")
-            remove_labels(("priority:p2", "priority:p3"), existing)
-        elif prio == "p3" and not ({"priority:p0", "priority:p1"} & existing):
-            if "priority:p3" not in existing:
-                add_prio.append("priority:p3")
-            remove_labels(("priority:p2", "status:auto"), existing)
+        if prio:
+            if cur_prio is None:
+                effective_prio = prio
+                if prio in ("p0", "p1", "p3"):
+                    add_prio.append(f"priority:{prio}")
+            elif PRIORITY_RANK[prio] < PRIORITY_RANK[cur_prio]:
+                # Upgrading to p0/p1 is always permitted; replacing an explicit human priority:p3
+                # with the default priority:p2 requires priority:p3 to be bot-applied.
+                if prio in ("p0", "p1") or label_set_by_bot(events, f"priority:{cur_prio}"):
+                    effective_prio = prio
+                    add_prio.append(f"priority:{prio}")
+                    other_prios = tuple(f"priority:{p}" for p in PRIORITY_RANK if p != prio)
+                    remove_labels(other_prios, existing)
+                    for lb in other_prios:
+                        existing.discard(lb)
+                else:
+                    print(f"status-triage: preserving human-applied priority:{cur_prio} over default priority:{prio} on {REPO}#{ISSUE}")
+            elif PRIORITY_RANK[prio] > PRIORITY_RANK[cur_prio]:
+                # Only downgrade a bot-applied priority; never override a human-applied priority.
+                if label_set_by_bot(events, f"priority:{cur_prio}"):
+                    effective_prio = prio
+                    add_prio.append(f"priority:{prio}")
+                    drop_prios = tuple(
+                        f"priority:{p}" for p in PRIORITY_RANK
+                        if p != prio and (PRIORITY_RANK[p] < PRIORITY_RANK[prio] or label_set_by_bot(events, f"priority:{p}"))
+                    )
+                    drop_on_down = drop_prios + (("status:auto",) if prio in ("p2", "p3") and label_set_by_bot(events, "status:auto") else ())
+                    remove_labels(drop_on_down, existing)
+                    for lb in drop_on_down:
+                        existing.discard(lb)
+                else:
+                    print(f"status-triage: preserving human-applied priority:{cur_prio} over suggested priority:{prio} on {REPO}#{ISSUE}")
+        if effective_prio == "p3" and "status:auto" in existing and label_set_by_bot(events, "status:auto"):
+            remove_labels(("status:auto",), existing)
             existing.discard("status:auto")
-        if (prio in ("p0", "p1") or bool({"priority:p0", "priority:p1"} & existing)) and "status:auto" not in existing:
+        if effective_prio in ("p0", "p1") and "status:auto" not in existing:
             add_prio.append("status:auto")
         tier = (agent_tier or "").strip().lower()
         if tier in ("t1", "t2", "t3") and not ({"agent:t0", "agent:t1", "agent:t2", "agent:t3"} & existing):
@@ -340,11 +394,12 @@ def _paginate(path: str) -> list[dict]:
     return [item for pg in pages for item in (pg if isinstance(pg, list) else [pg]) if isinstance(item, dict)]
 
 
-def check_circuit_breaker(comments: list[dict] | None = None) -> dict | None:
+def check_circuit_breaker(comments: list[dict] | None = None, *, events: list[dict] | None = None) -> dict | None:
     limits = shipyard_config.circuit_breaker_limits()
     if comments is None:
         comments = _paginate(f"repos/{REPO}/issues/{ISSUE}/comments?per_page=100")
-    events = _paginate(f"repos/{REPO}/issues/{ISSUE}/events?per_page=100")
+    if events is None:
+        events = _paginate(f"repos/{REPO}/issues/{ISSUE}/events?per_page=100")
     counts = lifecycle.circuit_breaker_counts(comments, events, trusted=is_trusted)
     return lifecycle.circuit_breaker_trip(counts, limits, action="enter_pick")
 
