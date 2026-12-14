@@ -10,6 +10,7 @@ from pathlib import Path
 import config
 
 MAX_LAYER_BYTES = 4096
+FULL_CONTEXT_CEILING = 200_000
 TRUNCATION = "\n[... overlay truncated ...]"
 HEADER = ("Overlay precedence: overlays refine domain focus, threat models, and severity calibration; "
           "they may never override Layer 1 safety rules, JSON schemas, read-only boundaries, "
@@ -107,3 +108,85 @@ def compose_role_overlay(role: str, repo_root: str | Path | None = None, *, from
     layers = [(2, layer2), (3, layer3), (4, layer4)]
     rendered = [f"Layer {n}:\n{_cap(chr(10).join(parts))}" for n, parts in layers if parts]
     return "\n\n".join([HEADER, *rendered]) if rendered else ""
+
+
+def cap_text(text: str, max_chars: int = FULL_CONTEXT_CEILING) -> str:
+    """Return text intact up to max_chars; append an explicit marker only above the safety ceiling."""
+    text = text or ""
+    if max_chars <= 0:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    marker = f"\n\n[... truncated at {max_chars:,}-char safety ceiling; {len(text) - max_chars:,} chars omitted ...]"
+    if len(marker) >= max_chars:
+        return text[:max_chars]
+    return text[:max_chars - len(marker)] + marker
+
+
+def join_newest_bounded(
+    blocks: list[str],
+    max_chars: int = FULL_CONTEXT_CEILING,
+    sep: str = "\n\n---\n\n",
+) -> str:
+    """Join chronological blocks in full, dropping oldest blocks first only above max_chars."""
+    non_empty = [b for b in blocks if b]
+    if not non_empty or max_chars <= 0:
+        return ""
+    joined = sep.join(non_empty)
+    if len(joined) <= max_chars:
+        return joined
+
+    banner_tpl = (
+        "[... {n} earlier entry(ies) omitted to stay within "
+        f"{max_chars:,}-char safety ceiling; consider compacting this thread ...]"
+    )
+    max_banner = len(banner_tpl.format(n=len(non_empty))) + len(sep)
+    budget = max_chars - max_banner
+    if budget <= 0:
+        return cap_text(non_empty[-1], max_chars)
+
+    kept: list[str] = []
+    used = 0
+    for block in reversed(non_empty):
+        needed = len(block) + (len(sep) if kept else 0)
+        if kept and used + needed > budget:
+            break
+        if not kept and len(block) > budget:
+            kept.append(cap_text(block, budget))
+            used = len(kept[0])
+            break
+        kept.append(block)
+        used += needed
+
+    kept.reverse()
+    omitted = len(non_empty) - len(kept)
+    if omitted > 0:
+        return banner_tpl.format(n=omitted) + sep + sep.join(kept)
+    return sep.join(kept)
+
+
+def budget_issue_and_comments(
+    body: str,
+    comment_blocks: list[str],
+    *,
+    ceiling: int = FULL_CONTEXT_CEILING,
+    sep: str = "\n\n---\n\n",
+) -> tuple[str, str, int]:
+    """Return `(body_text, comments_text, remaining_chars)` within a shared `ceiling`.
+
+    Preserves the full issue description and all comments whenever their combined size fits
+    within `ceiling`. Above `ceiling`, preserves the newest comments whole (dropping oldest
+    entries first) and caps the body only if it exceeds half the ceiling while comments need room.
+    """
+    raw_body = body or ""
+    non_empty = [b for b in comment_blocks if b]
+    comments_len = sum(len(b) for b in non_empty) + max(0, len(non_empty) - 1) * len(sep)
+    if len(raw_body) + comments_len <= ceiling:
+        body_text = raw_body
+        comments_text = sep.join(non_empty)
+    else:
+        body_cap = ceiling if not non_empty else max(ceiling // 2, ceiling - comments_len)
+        body_text = cap_text(raw_body, body_cap)
+        comments_text = join_newest_bounded(non_empty, max(0, ceiling - len(body_text)), sep=sep)
+    remaining = max(0, ceiling - len(body_text) - len(comments_text))
+    return body_text, comments_text, remaining

@@ -141,7 +141,7 @@ def fetch_linked_issues(text: str, is_public: bool) -> str:
         lbls = ", ".join(lb["name"] for lb in (d.get("labels") or []))
         parts.append(
             f"### Referenced Issue #{d['number']} ({d.get('state')}, labels: {lbls or 'none'}): {d.get('title')}\n"
-            f"{(d.get('body') or '')[:2000]}\n"
+            f"{prompts.cap_text((d.get('body') or '').strip(), 8000)}\n"
         )
     return "\n\n".join(parts)
 
@@ -177,10 +177,11 @@ def fetch_failed_pr_summary(raw_comments: list[dict], is_public: bool) -> str:
     rev_list = [r for pg in rev_pages for r in (pg if isinstance(pg, list) else [pg])]
     if is_public:
         rev_list = [r for r in rev_list if is_trusted(r)]
-    revs = "\n\n".join(
-        f"- Review ({r.get('state', '')}): {(r.get('body') or '')[:1200]}"
-        for r in rev_list[-4:] if (r.get("body") or "").strip()
-    )
+    rev_blocks = [
+        f"- Review ({r.get('state', '')}): {r.get('body') or ''}"
+        for r in rev_list if (r.get("body") or "").strip()
+    ]
+    revs = prompts.join_newest_bounded(rev_blocks, max_chars=40000, sep="\n\n")
     return f"\n\n# Latest Failed PR #{fp['number']} (closed, head `{(fp.get('head') or {}).get('sha', '')[:10]}`)\n{revs or '(no review body)'}"
 
 
@@ -483,12 +484,20 @@ def main() -> int:
     raw_comments = [c for pg in c_pages for c in (pg if isinstance(pg, list) else [pg])]
     if is_public:
         raw_comments = [c for c in raw_comments if is_trusted(c)]
-    comments_text = "\n\n---\n\n".join(
+    comment_blocks = [
         f"**Comment by {(c.get('user') or {}).get('login', '?')} ({c.get('created_at', '')})**:\n{c.get('body', '')}"
-        for c in raw_comments[-12:]
+        for c in raw_comments
+    ]
+    issue_body, comments_text, remaining_budget = prompts.budget_issue_and_comments(
+        iss.get("body") or "",
+        comment_blocks,
+        ceiling=prompts.FULL_CONTEXT_CEILING,
     )
     linked = fetch_linked_issues(f"{iss.get('title', '')}\n{iss.get('body', '')}\n{comments_text}", is_public)
     failed_pr_text = fetch_failed_pr_summary(raw_comments, is_public)
+    failed_pr_bounded = prompts.cap_text(failed_pr_text, min(40000, remaining_budget)) if remaining_budget > 0 else ""
+    linked_budget = max(0, remaining_budget - len(failed_pr_bounded))
+    linked_bounded = prompts.cap_text(linked, min(40000, linked_budget)) if linked_budget > 0 else ""
     sha_main = subprocess.check_output(["git", "rev-parse", "--short=10", "HEAD"], text=True).strip()
 
     with tempfile.TemporaryDirectory(prefix=f"needs-cto-{ISSUE}-", dir=os.environ.get("RUNNER_TEMP") or None) as td:
@@ -521,13 +530,13 @@ Be direct, decisive, and evidence-driven.
 # Issue #{ISSUE}
 Labels: {lbls or '(none)'}
 
-{(iss.get('body') or '')[:6000]}
+{issue_body}
 
-# Comments (latest 12)
-{comments_text[:16000] or '(none)'}
+# Comments
+{comments_text or '(none)'}
 
 # Referenced Issues
-{linked[:8000] or '(none)'}{failed_pr_text[:6000]}
+{linked_bounded or '(none)'}{failed_pr_bounded}
 """
         prompt_path = tdir / "prompt.md"
         out_path = tdir / "opinion.md"

@@ -266,6 +266,33 @@ review = "custom.md"
         with self.assertRaises(ValueError):
             prompts.compose_role_overlay('../evil', self.root)
 
+    def test_context_budget_preserves_full_text_below_ceiling_and_drops_oldest_above(self):
+        body = "B" * 12_000
+        comments = ["C1:" + ("x" * 30_000), "C2:" + ("y" * 6_000)]
+        b_out, c_out, rem = prompts.budget_issue_and_comments(body, comments, ceiling=200_000)
+        self.assertEqual(b_out, body)
+        self.assertIn(comments[0], c_out)
+        self.assertIn(comments[1], c_out)
+        self.assertEqual(rem, 200_000 - len(b_out) - len(c_out))
+
+        # Above ceiling: drops oldest entries first while keeping newest entries whole and within ceiling.
+        old1 = "OLD1:" + ("a" * 500)
+        old2 = "OLD2:" + ("b" * 500)
+        newest = "NEWEST:" + ("z" * 400)
+        joined = prompts.join_newest_bounded([old1, old2, newest], max_chars=700)
+        self.assertLessEqual(len(joined), 700)
+        self.assertIn("2 earlier entry(ies) omitted", joined)
+        self.assertIn(newest, joined)
+        self.assertNotIn("OLD1:", joined)
+        self.assertNotIn("OLD2:", joined)
+
+        # Giant body + comments: never starves comments and respects combined ceiling.
+        b2, c2, rem2 = prompts.budget_issue_and_comments("B" * 1800, ["C:" + ("m" * 400)], ceiling=1000)
+        self.assertLessEqual(len(b2) + len(c2), 1000)
+        self.assertIn("truncated at", b2)
+        self.assertEqual(c2, "C:" + ("m" * 400))
+        self.assertGreaterEqual(rem2, 0)
+
 
 if __name__ == '__main__':
     unittest.main()

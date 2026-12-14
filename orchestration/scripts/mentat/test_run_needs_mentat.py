@@ -54,6 +54,49 @@ class RunNeedsMentatTest(unittest.TestCase):
         for lb in ("needs:mentat", "status:pick", "status:claimed", "status:reject", "blocked-on"):
             self.assertIn(lb, removed)
 
+    def test_full_issue_body_and_long_comments_not_truncated_below_200k(self):
+        from unittest import mock
+
+        long_body = "EPIC_START\n" + ("b" * 12_000) + "\nEPIC_END"
+        long_pass1 = "PASS1_START\n" + ("p" * 28_000) + "\nPASS1_END"
+        long_followup = "FOLLOWUP_START\n" + ("f" * 6_000) + "\nFOLLOWUP_END"
+        issue = {
+            "number": 42,
+            "state": "open",
+            "title": "Long epic",
+            "body": long_body,
+            "author_association": "OWNER",
+            "user": {"login": "ianzepp"},
+            "labels": [{"name": "epic"}, {"name": "needs:mentat"}],
+        }
+        comments = [
+            {"user": {"login": "shipyard-agents[bot]"}, "author_association": "NONE", "created_at": "2026-12-14T13:51:17Z", "body": long_pass1},
+            {"user": {"login": "ianzepp"}, "author_association": "OWNER", "created_at": "2026-12-14T14:24:02Z", "body": long_followup},
+        ]
+        captured_prompt = {}
+
+        def fake_run(cmd, **_kwargs):
+            prompt_path = Path(cmd[cmd.index("--raw") + 1])
+            out_path = Path(cmd[cmd.index("--raw") + 2])
+            captured_prompt["text"] = prompt_path.read_text(encoding="utf-8")
+            out_path.write_text("## Root Cause\n" + ("x" * 120) + "\n<!-- mentat-outcome: memo -->\n", encoding="utf-8")
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(mod, "MODELS_TOML", Path("/nonexistent")), \
+             mock.patch.object(mod, "TRUSTED_BOTS", {"shipyard-agents[bot]"}), \
+             mock.patch.object(mod, "repo_is_public", return_value=False), \
+             mock.patch.object(mod, "gh_json", side_effect=[issue, [comments], issue]), \
+             mock.patch.object(mod, "gh", return_value=""), \
+             mock.patch.object(mod, "delete_label"), \
+             mock.patch.object(mod.subprocess, "check_output", return_value="abcdef1234\n"), \
+             mock.patch.object(mod.subprocess, "run", side_effect=fake_run):
+            rc = mod.main()
+
+        self.assertEqual(rc, 0)
+        prompt_text = captured_prompt["text"]
+        for marker in ("EPIC_START", "EPIC_END", "PASS1_START", "PASS1_END", "FOLLOWUP_START", "FOLLOWUP_END"):
+            self.assertIn(marker, prompt_text)
+
 
 if __name__ == "__main__":
     unittest.main()
