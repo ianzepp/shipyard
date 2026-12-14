@@ -192,7 +192,7 @@ def fetch_referenced_issues(text: str, self_issue: int, *, public_repo: bool, li
             continue
         kind = "PR" if data.get("pull_request") else "Issue"
         lbls = ", ".join(l["name"] for l in (data.get("labels") or []))
-        body_excerpt = (data.get("body") or "").strip()[:1200]
+        body_excerpt = prompts.cap_text((data.get("body") or "").strip(), 8000)
         chunks.append(
             f"### {kind} #{num} [{data.get('state', '?')}] ({lbls})\n"
             f"**{data.get('title', '')}**\n\n{body_excerpt}"
@@ -271,13 +271,19 @@ def main() -> int:
     pages_raw = gh_json("api", "--paginate", "--slurp", f"repos/{REPO}/issues/{ISSUE}/comments?per_page=100") or []
     comments_raw = [c for pg in pages_raw for c in (pg if isinstance(pg, list) else [pg]) if isinstance(c, dict)]
     trusted_comments = [c for c in comments_raw if is_trusted(c)]
-    comments_text = "\n\n---\n\n".join(
-        f"**{(c.get('user') or {}).get('login', '?')}** ({c.get('created_at', '')}):\n{(c.get('body') or '')[:3000]}"
-        for c in trusted_comments[-15:]
+    comment_blocks = [
+        f"**{(c.get('user') or {}).get('login', '?')}** ({c.get('created_at', '')}):\n{c.get('body') or ''}"
+        for c in trusted_comments
+    ]
+    issue_body, comments_text, remaining_budget = prompts.budget_issue_and_comments(
+        iss.get("body") or "",
+        comment_blocks,
+        ceiling=prompts.FULL_CONTEXT_CEILING,
     )
     ref_context = fetch_referenced_issues(
         (iss.get("body") or "") + "\n" + comments_text, ISSUE, public_repo=public_repo, limit=5
     )
+    ref_context_text = prompts.cap_text(ref_context, min(40000, remaining_budget)) if remaining_budget > 0 else ""
 
     sha_main = subprocess.check_output(["git", "rev-parse", "--short=10", "HEAD"], text=True).strip()
     labels_s = ", ".join(sorted(labels)) or "(none)"
@@ -307,13 +313,13 @@ End on the final line with EXACTLY ONE machine-readable tag:
 - `<!-- mentat-outcome: needs-human -->` — Irreducible product/language/policy tradeoff requiring an operator ruling.
 
 # Issue #{ISSUE} Description
-{(iss.get('body') or '')[:8000]}
+{issue_body}
 
-# Trusted Issue Comments (latest 15)
-{comments_text[:18000] or '(none)'}
+# Trusted Issue Comments
+{comments_text or '(none)'}
 
 # Referenced Issues / PRs
-{ref_context[:8000] or '(none)'}
+{ref_context_text or '(none)'}
 """
         prompt_path = tdir / "prompt.md"
         out_path = tdir / "analysis.md"

@@ -228,32 +228,42 @@ def main() -> int:
     pr_num = failed_pr["number"] if failed_pr else 0
     pr_sha = (failed_pr.get("head") or {}).get("sha", "") if failed_pr else ""
     pr_diff = ""
-    pr_reviews = ""
-    pr_comments = ""
+    pr_review_blocks: list[str] = []
+    pr_comment_blocks: list[str] = []
     if pr_num:
         pr_diff = gh("api", "-H", "Accept: application/vnd.github.diff", f"repos/{REPO}/pulls/{pr_num}", check=False)
         rev_pages = gh_json("api", "--paginate", "--slurp", f"repos/{REPO}/pulls/{pr_num}/reviews", check=False) or []
         revs = [r for pg in rev_pages for r in (pg if isinstance(pg, list) else [pg])]
         if is_public:
             revs = [r for r in revs if is_trusted(r)]
-        pr_reviews = "\n\n---\n\n".join(
+        pr_review_blocks = [
             f"**Review ({r.get('submitted_at', '')}, {r.get('state', '')})**:\n{r.get('body', '')}"
-            for r in revs[-8:] if (r.get("body") or "").strip()
-        )
+            for r in revs if (r.get("body") or "").strip()
+        ]
         cm_pages = gh_json("api", "--paginate", "--slurp", f"repos/{REPO}/issues/{pr_num}/comments", check=False) or []
         pr_cms = [c for pg in cm_pages for c in (pg if isinstance(pg, list) else [pg])]
         if is_public:
             pr_cms = [c for c in pr_cms if is_trusted(c)]
-        pr_comments = "\n\n---\n\n".join(
+        pr_comment_blocks = [
             f"**PR comment by {(c.get('user') or {}).get('login', '?')} ({c.get('created_at', '')})**:\n{c.get('body', '')}"
-            for c in pr_cms[-8:]
-        )
+            for c in pr_cms
+        ]
 
     sha_main = subprocess.check_output(["git", "rev-parse", "--short=10", "HEAD"], text=True).strip()
-    issue_comments_text = "\n\n---\n\n".join(
+    issue_comment_blocks = [
         f"**Comment by {(c.get('user') or {}).get('login', '?')} ({c.get('created_at', '')})**:\n{c.get('body', '')}"
-        for c in raw_comments[-10:]
+        for c in raw_comments
+    ]
+    issue_body, issue_comments_text, remaining_budget = prompts.budget_issue_and_comments(
+        iss.get("body") or "",
+        issue_comment_blocks,
+        ceiling=prompts.FULL_CONTEXT_CEILING,
     )
+    pr_reviews = prompts.join_newest_bounded(pr_review_blocks, max_chars=min(60000, remaining_budget))
+    rem_after_reviews = max(0, remaining_budget - len(pr_reviews))
+    pr_comments = prompts.join_newest_bounded(pr_comment_blocks, max_chars=min(40000, rem_after_reviews))
+    rem_after_comments = max(0, rem_after_reviews - len(pr_comments))
+    diff_excerpt_cap = min(40000, rem_after_comments) if rem_after_comments > 0 else 0
 
     with tempfile.TemporaryDirectory(prefix=f"needs-judge-{ISSUE}-", dir=os.environ.get("RUNNER_TEMP") or None) as td:
         tdir = Path(td)
@@ -263,11 +273,16 @@ def main() -> int:
             diff_file.write_text(pr_diff)
             diff_note = f"- `{diff_file}` — full diff of closed PR #{pr_num} ({len(pr_diff):,} bytes)"
 
+        diff_excerpt = (
+            prompts.cap_text(pr_diff, diff_excerpt_cap)
+            if pr_diff and diff_excerpt_cap > 0
+            else ("(omitted from prompt; read failed-pr.diff above)" if pr_diff else "(diff unavailable)")
+        )
         pr_section = (
             f"# Failed PR #{pr_num} (closed, head `{pr_sha[:10]}`)\n\n"
-            f"## Reviewer Findings on PR #{pr_num}\n{pr_reviews[:14000] or '(none)'}\n\n"
-            f"## PR #{pr_num} Discussion\n{pr_comments[:8000] or '(none)'}\n\n"
-            f"## Failed PR Diff Excerpt (first 25 KB)\n```diff\n{(pr_diff or '(diff unavailable)')[:25000]}\n```"
+            f"## Reviewer Findings on PR #{pr_num}\n{pr_reviews or '(none)'}\n\n"
+            f"## PR #{pr_num} Discussion\n{pr_comments or '(none)'}\n\n"
+            f"## Failed PR Diff Excerpt\n```diff\n{diff_excerpt}\n```"
             if pr_num else "# Failed PR\n(No closed unmerged PR found; judge based on the issue thread and codebase.)"
         )
 
@@ -296,10 +311,10 @@ End on the final line with EXACTLY ONE machine-readable tag:
 - `<!-- judge-outcome: needs-human -->` — ONLY if there is an irreducible product/language/policy tradeoff that only a human operator can decide (state options + recommendation).
 
 # Issue #{ISSUE} Description
-{(iss.get('body') or '')[:5000]}
+{issue_body}
 
-# Issue Comments (latest 10)
-{issue_comments_text[:12000] or '(none)'}
+# Issue Comments
+{issue_comments_text or '(none)'}
 
 {pr_section}
 """
