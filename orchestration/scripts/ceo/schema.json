@@ -104,7 +104,7 @@
     },
     "create_issue_ops": {
       "type": "array",
-      "description": "Create split-off or rewritten follow-up issues (use sparingly, max 6 per cycle).",
+      "description": "Create split-off or rewritten follow-up issues (use sparingly, max 6 per cycle). Size each created issue to a single 35B–70B worker pass: one subsystem/layer boundary, one coherent test matrix, and 1–4 observable Done-when checks.",
       "items": {
         "type": "object",
         "additionalProperties": false,
