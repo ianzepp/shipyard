@@ -103,6 +103,12 @@ class RenderCallersTests(unittest.TestCase):
                    "    #   LLM_ENV: ${{ secrets.SHIPYARD_LLM_ENV }}\n")
         self.assertEqual(files["status-stuck.yml"], checked_in.replace("    secrets: inherit\n", mapping))
 
+    def test_stuck_caller_can_read_commit_statuses(self):
+        caller = bootstrap.render_callers('["runner"]', "main", include_ceo=False, include_audit=False)["status-stuck.yml"]
+        permissions = re.search(r"^permissions:\n((?:  [^\n]+\n)+)", caller, re.MULTILINE)
+        self.assertIsNotNone(permissions)
+        self.assertRegex(permissions.group(1), r"(?m)^  statuses: read$")
+
     def test_auditor_caller_keeps_checked_in_content(self):
         source = (HERE.parent / ".github/workflows/needs-auditor.yml").read_text()
         self.assertIn("    secrets: inherit\n", source)
@@ -239,7 +245,8 @@ class PRReconcileCallerTests(unittest.TestCase):
                                           include_pr_reconcile=True)["pr-reconcile.yml"]
         permissions = re.search(r"^permissions:\n((?:  [^\n]+\n)+)", caller, re.MULTILINE)
         self.assertIsNotNone(permissions)
-        for key in ("actions: write", "checks: read", "contents: write", "issues: write", "pull-requests: write"):
+        for key in ("actions: write", "checks: read", "contents: write", "issues: write", "pull-requests: write",
+                    "statuses: read"):
             self.assertRegex(permissions.group(1), rf"(?m)^  {re.escape(key)}$")
         self.assertEqual(len(re.findall(r"(?m)^permissions:$", caller)), 1)
 
