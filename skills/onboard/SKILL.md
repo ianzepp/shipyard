@@ -292,5 +292,6 @@ Config resolution is `SHIPYARD_CONFIG`, `.github/shipyard/config.toml`, `.github
 | --- | --- | --- |
 | Label transition does not trigger downstream workflow | Job wrote with `GITHUB_TOKEN` (GitHub suppresses Actions recursion) | Verify `APP_ID` + `APP_PRIVATE_KEY` (or `AGENT_TOKEN`) secrets exist on the repo/org |
 | `403 Resource not accessible by integration` on reads | Caller workflow missing `issues` / `pull-requests` permissions | Re-run `./orchestration/bootstrap` so callers declare `issues: write` and `pull-requests: read` |
+| `403 Resource not accessible by integration` on `/commits/<sha>/statuses` in a private repo | `pr-reconcile.yml` or `status-stuck.yml` caller missing `statuses: read` | Add `statuses: read` to the caller's `permissions`, or re-run `./orchestration/bootstrap` |
 | Public repo skips automation on bot-labeled issue | Bot login not in `trusted_bots` | Add `<app-slug>[bot]` to `.github/shipyard/config.toml` and `SHIPYARD_TRUSTED_BOTS` in runner `.env` |
 | `Status Claimed` / `Agent` fails to find `models.toml` | `MODELS_TOML` not set and not in `$LANE_DIR/../../cache/models.toml` | Export `MODELS_TOML` in the runner's `.env` |
